@@ -1,0 +1,63 @@
+# Проверка на каждый PR и выпуск на каждое слияние в main — тем же
+# порядком, что у Sema Agent и значка у часов: номер 1.0.N (version.sh),
+# к выпуску приложены SemaDesk-macos.zip и SHA256SUMS. По ним приложение
+# находит и проверяет обновление (src/update.rs).
+#
+# Sema Server собирается из репозитория sema на версии из server.ref и едет
+# внутри приложения: ветка или метка обязаны быть опубликованы, иначе
+# сборка их не найдёт. Пока встроенной Сёме нужна неслитая ветка, выпуски
+# включаются переменной репозитория SEMA_DESK_RELEASES=on (или запуском
+# вручную) — иначе каждое слияние падало бы на сборке сервера.
+name: ci
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  check:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust из rust-toolchain.toml
+        run: rustup toolchain install
+      - name: Тесты
+        run: cargo test --locked
+      - name: Сборка
+        run: cargo build --locked
+
+  release:
+    if: >-
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'workflow_dispatch' ||
+       (github.event_name == 'push' && vars.SEMA_DESK_RELEASES == 'on'))
+    needs: check
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - name: Rust из rust-toolchain.toml
+        run: rustup toolchain install
+      - name: SemaDesk.app (arm64 + x86_64) со встроенным Sema Server
+        env:
+          SEMA_RELEASE: "1"
+        run: ./scripts/bundle-mac.sh
+      - name: Проверка сумм
+        run: cd build/dist && shasum -a 256 -c SHA256SUMS
+      - name: Выпуск
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SEMA_RELEASE: "1"
+        run: |
+          v=$(./version.sh)
+          gh release create "v$v" build/dist/SemaDesk-macos.zip build/dist/SHA256SUMS \
+            --title "Sema Desk $v" \
+            --notes "Desk $v · Server $(cat build/server/VERSION)"

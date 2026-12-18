@@ -1,0 +1,1832 @@
+//! Окно Sema Desk: рисует документ UI-DSL компонентами GPUI.
+//!
+//! Правила рисовальщика (макет 13 на странице «Макеты · Десктоп»):
+//! приложение не знает предметной области; незнакомый блок не роняет экран,
+//! а показывается строкой «пока виден только в браузере»; свои действия —
+//! только со знаком `$`, всё остальное делает Сёма через `/api/action`.
+
+use crate::api::{ActionRequest, Client, Fetched};
+use crate::dsl;
+use crate::server::Embedded;
+use gpui_kit::component::button::{Button, ButtonVariants};
+use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::switch::Switch;
+use gpui_kit::component::*;
+use gpui_kit::prelude::FluentBuilder as _;
+use gpui_kit::*;
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+/// Палитра — та же, что у веб-клиента (`style.css`, светлая тема).
+mod pal {
+    pub const BG: u32 = 0xFBFAF7;
+    pub const CARD: u32 = 0xFFFFFF;
+    pub const MENU: u32 = 0xF4F2EC;
+    pub const SURFACE: u32 = 0xEFEDE6;
+    pub const TEXT: u32 = 0x17181C;
+    pub const MUTED: u32 = 0x585B64;
+    pub const FAINT: u32 = 0x686B74;
+    pub const BORDER: u32 = 0xE3E0D8;
+    pub const SUBTLE: u32 = 0xEFECE4;
+    pub const ACCENT: u32 = 0x1F4FD8;
+    pub const ACCENT_BG: u32 = 0xE8EDFC;
+    pub const OK: u32 = 0x2A7449;
+    pub const INFO: u32 = 0x2A5FCC;
+    pub const WARN: u32 = 0x9C6100;
+    pub const ALERT: u32 = 0xBE3320;
+    pub const OK_BG: u32 = 0xE4F1E9;
+    pub const INFO_BG: u32 = 0xE7EDFB;
+    pub const WARN_BG: u32 = 0xFBF0DC;
+    pub const ALERT_BG: u32 = 0xFBE7E3;
+    pub const SHELF: u32 = 0xFFF9EE;
+    pub const SHELF_LINE: u32 = 0xEBDCBF;
+}
+
+/// Кнопки, переключатели и поля библиотеки — в цветах Сёмы: основная
+/// кнопка синяя, как в браузере, опасная — красная.
+pub fn apply_theme(cx: &mut App) {
+    Theme::update(cx, |t| {
+        t.colors.primary = c(pal::ACCENT);
+        t.colors.primary_hover = rgb(0x1A45C0).into();
+        t.colors.primary_active = rgb(0x163BA6).into();
+        t.colors.primary_foreground = c(pal::CARD);
+        t.colors.danger = c(pal::ALERT);
+        t.colors.danger_hover = rgb(0xA52C1B).into();
+        t.colors.danger_active = rgb(0x8E2617).into();
+        t.colors.danger_foreground = c(pal::CARD);
+        t.colors.button_primary = c(pal::ACCENT);
+        t.colors.button_primary_hover = rgb(0x1A45C0).into();
+        t.colors.button_primary_active = rgb(0x163BA6).into();
+        t.colors.button_primary_foreground = c(pal::CARD);
+        t.colors.button_danger = c(pal::ALERT);
+        t.colors.button_danger_hover = rgb(0xA52C1B).into();
+        t.colors.button_danger_active = rgb(0x8E2617).into();
+        t.colors.button_danger_foreground = c(pal::CARD);
+        t.colors.caret = c(pal::ACCENT);
+        t.colors.selection = c(pal::ACCENT_BG);
+        t.colors.ring = c(pal::ACCENT);
+        t.colors.border = c(pal::BORDER);
+        t.colors.input = c(pal::BORDER);
+        t.colors.switch = rgb(0xCFCBC1).into();
+        t.colors.background = c(pal::CARD);
+        t.colors.foreground = c(pal::TEXT);
+        t.colors.accent = c(pal::SURFACE);
+        t.colors.accent_foreground = c(pal::TEXT);
+    });
+}
+
+fn c(hex: u32) -> Hsla {
+    rgb(hex).into()
+}
+
+fn eid(s: impl Into<String>) -> ElementId {
+    ElementId::Name(SharedString::from(s.into()))
+}
+
+fn s(v: &str) -> SharedString {
+    SharedString::from(v.to_string())
+}
+
+/// Цвет уровня: ok | info | warn | alert. Старые строки несут цвет точки
+/// словом или #RRGGBB — его тоже понимаем.
+fn level_color(level: &str) -> Option<u32> {
+    match level {
+        "ok" | "green" | "#28C840" => Some(pal::OK),
+        "info" | "blue" | "#007AFF" => Some(pal::INFO),
+        "warn" | "orange" | "#FEBC2E" => Some(pal::WARN),
+        "alert" | "red" | "#FF3B30" => Some(pal::ALERT),
+        "gray" | "grey" => Some(pal::FAINT),
+        _ => None,
+    }
+}
+
+fn level_bg(level: &str) -> u32 {
+    match level {
+        "ok" | "green" => pal::OK_BG,
+        "warn" | "orange" => pal::WARN_BG,
+        "alert" | "red" => pal::ALERT_BG,
+        "info" | "blue" | "purple" => pal::INFO_BG,
+        _ => pal::SURFACE,
+    }
+}
+
+/// Поле, которое вводится текстом (своя сущность InputState).
+fn text_like(kind: &str) -> bool {
+    matches!(kind, "text" | "secure" | "textarea" | "stepper" | "slider" | "number" | "")
+}
+
+enum Phase {
+    Starting(String),
+    Ready,
+    Failed(String),
+}
+
+enum Pending {
+    Confirm { action: dsl::Action, params: HashMap<String, String> },
+    Prompt { action: dsl::Action, params: HashMap<String, String>, input: Entity<InputState> },
+}
+
+pub struct Desk {
+    phase: Phase,
+    server: Option<Arc<Mutex<Embedded>>>,
+    client: Option<Client>,
+    doc: Option<dsl::Document>,
+    etag: Option<String>,
+    screen: String,
+    filter: String,
+    busy: bool,
+    error: Option<String>,
+    info: Option<String>,
+    pending: Option<Pending>,
+    /// Раскрытие разделов, выбранное человеком: id → раскрыт.
+    sections: HashMap<String, bool>,
+    /// Формы, у которых показаны редкие поля («Ещё N полей»).
+    more: HashSet<String>,
+    inputs: HashMap<String, Entity<InputState>>,
+    values: HashMap<String, String>,
+    composer: Option<Entity<InputState>>,
+    server_version: String,
+    phrase: Option<String>,
+    phrase_shown: bool,
+    /// Вышедший выпуск Sema Desk новее этой сборки.
+    update: Option<crate::update::Release>,
+    update_busy: bool,
+    update_error: Option<String>,
+    /// Выпуск, отложенный кнопкой «Позже»: до следующего не напоминать.
+    update_later: Option<String>,
+    _quit: Option<Subscription>,
+}
+
+impl Desk {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        // Библиотека перезагружает тему из своего реестра в конце первого
+        // цикла событий — поверх цветов, поставленных в main. Окно
+        // открывается позже, и здесь цвета Сёмы уже не перетираются.
+        apply_theme(cx);
+        let quit = cx.on_app_quit(|this: &mut Desk, _cx| {
+            if let Some(server) = this.server.take() {
+                if let Ok(mut s) = server.lock() {
+                    s.stop();
+                }
+            }
+            async {}
+        });
+        let task = cx.background_executor().spawn(async move { crate::server::start() });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| this.started(res, cx));
+        })
+        .detach();
+        Desk {
+            phase: Phase::Starting("Запускаю Сёму…".into()),
+            server: None,
+            client: None,
+            doc: None,
+            etag: None,
+            screen: String::new(),
+            filter: String::new(),
+            busy: false,
+            error: None,
+            info: None,
+            pending: None,
+            sections: HashMap::new(),
+            more: HashSet::new(),
+            inputs: HashMap::new(),
+            values: HashMap::new(),
+            composer: None,
+            server_version: String::new(),
+            phrase: None,
+            phrase_shown: false,
+            update: None,
+            update_busy: false,
+            update_error: None,
+            update_later: None,
+            _quit: Some(quit),
+        }
+    }
+
+    fn started(&mut self, res: anyhow::Result<Embedded>, cx: &mut Context<Self>) {
+        match res {
+            Ok(emb) => {
+                self.client = Some(Client::new(emb.base.clone(), emb.token.clone()));
+                self.server_version = emb.version.clone();
+                self.phrase = emb.fresh_phrase.clone();
+                self.server = Some(Arc::new(Mutex::new(emb)));
+                self.phase = Phase::Ready;
+                // SEMA_DESK_SCREEN — открыть при запуске экран по адресу
+                // (для разработки и проверок), иначе — тот, что выберет Сёма.
+                let first = std::env::var("SEMA_DESK_SCREEN").unwrap_or_default();
+                self.navigate(first, cx);
+                self.start_poll(cx);
+                crate::update::mark_started();
+                self.start_update_watch(cx);
+            }
+            Err(e) => self.phase = Phase::Failed(format!("{e:#}")),
+        }
+        cx.notify();
+    }
+
+    fn retry(&mut self, cx: &mut Context<Self>) {
+        self.phase = Phase::Starting("Запускаю Сёму…".into());
+        let task = cx.background_executor().spawn(async move { crate::server::start() });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| this.started(res, cx));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // ── переходы и действия ────────────────────────────────────────────
+
+    fn forget_screen_state(&mut self) {
+        self.inputs.clear();
+        self.values.clear();
+        self.more.clear();
+        self.composer = None;
+        self.pending = None;
+        self.error = None;
+        self.info = None;
+        self.etag = None;
+    }
+
+    fn navigate(&mut self, screen: String, cx: &mut Context<Self>) {
+        if screen != self.screen {
+            self.forget_screen_state();
+        }
+        self.filter.clear();
+        self.load(screen, cx);
+    }
+
+    fn load(&mut self, screen: String, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else { return };
+        self.busy = true;
+        cx.notify();
+        let filter = self.filter.clone();
+        let want = screen.clone();
+        let task = cx.background_executor().spawn(async move { client.screen(&want, &filter, None) });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match res {
+                    Ok(Fetched::Changed(doc, tag)) => {
+                        this.etag = tag;
+                        this.apply(doc, screen);
+                    }
+                    Ok(Fetched::Same) => {}
+                    Err(e) => this.error = Some(format!("{e:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn apply(&mut self, doc: dsl::Document, asked: String) {
+        let built = if doc.screen.is_empty() { asked } else { doc.screen.clone() };
+        if std::env::var("SEMA_DESK_DEBUG").is_ok() {
+            eprintln!("экран: спросил {built:?}, active {:?}, screen {:?}", doc.active, doc.screen);
+        }
+        if built != self.screen {
+            self.inputs.clear();
+            self.values.clear();
+            self.composer = None;
+        }
+        self.screen = built;
+        self.filter = doc.active_filter.clone();
+        self.doc = Some(doc);
+    }
+
+    /// Экран перечитывается раз в пять секунд, пока человек ничего не
+    /// делает: по ETag сервер отвечает «не изменился», и перерисовывать
+    /// нечего. Провод живого обновления (`/api/ws`) — следующий шаг.
+    fn start_poll(&mut self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            let job = match this.update(cx, |this, _| this.poll_job()) {
+                Ok(job) => job,
+                Err(_) => break,
+            };
+            let Some((client, screen, filter, etag)) = job else { continue };
+            let asked = screen.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { client.screen(&screen, &filter, etag.as_deref()) })
+                .await;
+            if this
+                .update(cx, |this, cx| {
+                    if this.busy || this.screen != asked {
+                        return;
+                    }
+                    if let Ok(Fetched::Changed(doc, tag)) = res {
+                        this.etag = tag;
+                        this.apply(doc, asked);
+                        cx.notify();
+                    }
+                })
+                .is_err()
+            {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    /// Выпуски Sema Desk на GitHub: первая проверка через минуту после
+    /// запуска, дальше раз в шесть часов. Ставит человек кнопкой.
+    fn start_update_watch(&mut self, cx: &mut Context<Self>) {
+        let first = if std::env::var("SEMA_DESK_UPDATE_URL").is_ok_and(|v| !v.is_empty()) { 3 } else { 60 };
+        cx.spawn(async move |this, cx| {
+            let mut wait = Duration::from_secs(first);
+            loop {
+                cx.background_executor().timer(wait).await;
+                wait = Duration::from_secs(6 * 3600);
+                let res = cx.background_executor().spawn(async move { crate::update::check() }).await;
+                let alive = this.update(cx, |this, cx| {
+                    match res {
+                        Ok(Some(r)) => {
+                            let go = crate::update::auto() && r.installable() && !this.update_busy;
+                            this.update = Some(r);
+                            if go {
+                                this.install_update(cx);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(e) => eprintln!("Sema Desk: проверка обновлений: {e:#}"),
+                    }
+                    cx.notify();
+                });
+                if alive.is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    fn install_update(&mut self, cx: &mut Context<Self>) {
+        let Some(r) = self.update.clone() else { return };
+        self.update_busy = true;
+        self.update_error = None;
+        cx.notify();
+        let task = cx.background_executor().spawn(async move { crate::update::stage(&r) });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| {
+                let done = res.and_then(|staged| crate::update::install_and_restart(&staged));
+                match done {
+                    Ok(()) => cx.quit(),
+                    Err(e) => {
+                        this.update_busy = false;
+                        this.update_error = Some(format!("{e:#}"));
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    fn poll_job(&self) -> Option<(Client, String, String, Option<String>)> {
+        if self.busy || self.pending.is_some() || !matches!(self.phase, Phase::Ready) {
+            return None;
+        }
+        Some((self.client.clone()?, self.screen.clone(), self.filter.clone(), self.etag.clone()))
+    }
+
+    fn run(
+        &mut self,
+        a: dsl::Action,
+        params: HashMap<String, String>,
+        confirmed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.info = None;
+        if !confirmed && !a.confirm.is_empty() {
+            self.pending = Some(Pending::Confirm { action: a, params });
+            cx.notify();
+            return;
+        }
+        if !a.prompt.is_empty() && !params.contains_key("value") {
+            let start = a.value.clone();
+            let secure = a.secure;
+            let input = cx.new(|cx| InputState::new(window, cx).masked(secure).default_value(start));
+            self.pending = Some(Pending::Prompt { action: a, params, input });
+            cx.notify();
+            return;
+        }
+        match a.action.as_str() {
+            "$goto" => self.navigate(a.target, cx),
+            "$open" => open_path(&a.target),
+            "$file" => self.open_file(a.target, cx),
+            "$more" => {
+                let screen = self.screen.clone();
+                self.load(screen, cx)
+            }
+            other if other.starts_with('$') => {
+                self.info = Some(format!("«{}» Sema Desk пока не умеет — это действие есть в браузере.", a.label));
+                cx.notify();
+            }
+            _ => self.post(a, params, cx),
+        }
+    }
+
+    fn post(&mut self, a: dsl::Action, params: HashMap<String, String>, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else { return };
+        let req = ActionRequest {
+            action: a.action.clone(),
+            target: a.target.clone(),
+            screen: self.screen.clone(),
+            filter: self.filter.clone(),
+            params,
+        };
+        self.busy = true;
+        self.pending = None;
+        self.error = None;
+        cx.notify();
+        let current = self.screen.clone();
+        let task = cx.background_executor().spawn(async move { client.action(&req) });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.busy = false;
+                match res {
+                    Ok(doc) => {
+                        // форма отправлена: введённое ушло на сервер, поля
+                        // строятся заново по ответу
+                        this.inputs.clear();
+                        this.values.clear();
+                        this.composer = None;
+                        this.etag = None;
+                        this.apply(doc, current);
+                    }
+                    Err(e) => this.error = Some(format!("{e:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn open_file(&mut self, id: String, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else { return };
+        let task = cx.background_executor().spawn(async move {
+            let (bytes, name) = client.file(&id)?;
+            let dir = std::env::temp_dir().join("SemaDesk");
+            std::fs::create_dir_all(&dir)?;
+            let safe: String = name.chars().filter(|c| !matches!(c, '/' | '\\' | ':')).collect();
+            let path = dir.join(if safe.is_empty() { format!("file-{id}") } else { safe });
+            std::fs::write(&path, bytes)?;
+            anyhow::Ok(path)
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(path) => open_path(&path.to_string_lossy()),
+                    Err(e) => this.error = Some(format!("{e:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    // ── поля форм ──────────────────────────────────────────────────────
+
+    fn field_key(form: &str, name: &str) -> String {
+        format!("{form}/{name}")
+    }
+
+    /// Сущности полей ввода заводятся до рисования: в рисовании окна
+    /// документ только читается.
+    fn ensure_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(doc) = self.doc.clone() else { return };
+        fn walk(desk: &mut Desk, comps: &[dsl::Component], path: &str, window: &mut Window, cx: &mut Context<Desk>) {
+            for (i, comp) in comps.iter().enumerate() {
+                let p = format!("{path}.{i}");
+                if comp.kind == "form" {
+                    let form = form_key(comp, &p);
+                    for f in &comp.fields {
+                        let key = Desk::field_key(&form, &f.name);
+                        if f.kind == "timespan" {
+                            let (from, to) = f.value.split_once('-').unwrap_or(("", ""));
+                            for (suffix, v) in [("_from", from), ("_to", to)] {
+                                let k = format!("{key}{suffix}");
+                                if !desk.inputs.contains_key(&k) {
+                                    let v = v.trim().to_string();
+                                    let e = cx.new(|cx| InputState::new(window, cx).default_value(v));
+                                    desk.inputs.insert(k, e);
+                                }
+                            }
+                        } else if text_like(&f.kind) {
+                            if !desk.inputs.contains_key(&key) {
+                                let v = f.value.clone();
+                                let secure = f.kind == "secure";
+                                let e = cx.new(|cx| InputState::new(window, cx).masked(secure).default_value(v));
+                                desk.inputs.insert(key, e);
+                            }
+                        } else if f.kind == "checks" {
+                            let on: Vec<&str> = f.value.split(',').map(str::trim).collect();
+                            for o in &f.options {
+                                let k = format!("{key}.{o}");
+                                desk.values.entry(k).or_insert_with(|| on.contains(&o.as_str()).to_string());
+                            }
+                        } else {
+                            desk.values.entry(key).or_insert_with(|| f.value.clone());
+                        }
+                    }
+                }
+                walk(desk, &comp.children, &p, window, cx);
+            }
+        }
+        walk(self, &doc.components, "c", window, cx);
+        if doc.composer.is_some() && self.composer.is_none() {
+            let ph = doc.composer.as_ref().map(|c| c.placeholder.clone()).unwrap_or_default();
+            self.composer = Some(cx.new(|cx| InputState::new(window, cx).placeholder(ph)));
+        }
+    }
+
+    fn collect(&self, form: &str, fields: &[dsl::Field], cx: &App) -> HashMap<String, String> {
+        let mut params = HashMap::new();
+        for f in fields {
+            let key = Self::field_key(form, &f.name);
+            let input = |k: &str| self.inputs.get(k).map(|e| e.read(cx).value().to_string()).unwrap_or_default();
+            match f.kind.as_str() {
+                "timespan" => {
+                    params.insert(format!("{}_from", f.name), input(&format!("{key}_from")));
+                    params.insert(format!("{}_to", f.name), input(&format!("{key}_to")));
+                }
+                "checks" => {
+                    for o in &f.options {
+                        let v = self.values.get(&format!("{key}.{o}")).cloned().unwrap_or_else(|| "false".into());
+                        params.insert(format!("{}.{o}", f.name), v);
+                    }
+                }
+                "toggle" => {
+                    let on = matches!(self.values.get(&key).map(String::as_str), Some("true" | "on" | "1"));
+                    params.insert(f.name.clone(), on.to_string());
+                }
+                k if text_like(k) => {
+                    params.insert(f.name.clone(), input(&key));
+                }
+                _ => {
+                    params.insert(f.name.clone(), self.values.get(&key).cloned().unwrap_or_default());
+                }
+            }
+        }
+        params
+    }
+}
+
+fn form_key(comp: &dsl::Component, path: &str) -> String {
+    if comp.id.is_empty() { path.to_string() } else { comp.id.clone() }
+}
+
+fn open_path(path: &str) {
+    #[cfg(target_os = "macos")]
+    let _ = std::process::Command::new("open").arg(path).spawn();
+    #[cfg(target_os = "windows")]
+    let _ = std::process::Command::new("explorer").arg(path).spawn();
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+}
+
+// ── рисование ───────────────────────────────────────────────────────────
+
+fn text(v: &str, size: f32, color: u32) -> Div {
+    div().text_size(px(size)).text_color(c(color)).child(s(v))
+}
+
+fn capsule(v: &str, level: &str) -> Div {
+    let fg = level_color(level).unwrap_or(pal::MUTED);
+    div()
+        .flex_none()
+        .px(px(8.))
+        .py(px(2.))
+        .rounded(px(10.))
+        .bg(c(level_bg(level)))
+        .text_size(px(11.))
+        .text_color(c(fg))
+        .child(s(v))
+}
+
+fn dot(color: u32) -> Div {
+    div().flex_none().size(px(8.)).rounded_full().bg(c(color))
+}
+
+impl Desk {
+    fn button(&self, a: &dsl::Action, id: String, small: bool, cx: &mut Context<Self>) -> AnyElement {
+        let act = a.clone();
+        let mut b = Button::new(eid(id)).label(s(if a.label.is_empty() { "Открыть" } else { &a.label }));
+        b = match a.style.as_str() {
+            "primary" => b.primary(),
+            "destructive" | "danger" => b.danger(),
+            _ => b.outline(),
+        };
+        if small {
+            b = b.small();
+        }
+        b.disabled(self.busy)
+            .on_click(cx.listener(move |this, _, window, cx| this.run(act.clone(), HashMap::new(), false, window, cx)))
+            .into_any_element()
+    }
+
+    fn sidebar(&self, doc: &dsl::Document, cx: &mut Context<Self>) -> AnyElement {
+        let mut items: Vec<AnyElement> = Vec::new();
+        let active = if doc.active.is_empty() { self.screen.clone() } else { doc.active.clone() };
+        let mut ordered: Vec<&dsl::Screen> = doc.screens.iter().filter(|s| s.pinned).collect();
+        ordered.extend(doc.screens.iter().filter(|s| !s.pinned));
+        for (i, scr) in ordered.into_iter().enumerate() {
+            if !scr.group.is_empty() {
+                items.push(
+                    div()
+                        .pt(px(if i == 0 { 4. } else { 14. }))
+                        .pb(px(4.))
+                        .px(px(10.))
+                        .child(text(&scr.group.to_uppercase(), 11., pal::FAINT).font_weight(FontWeight::SEMIBOLD))
+                        .into_any_element(),
+                );
+            } else if scr.divider {
+                items.push(div().my(px(6.)).h(px(1.)).bg(c(pal::BORDER)).into_any_element());
+            }
+            self.nav_item(scr, &active, 0, &mut items, cx);
+        }
+        let version = if self.server_version.is_empty() {
+            format!("Desk {}", crate::update::VERSION)
+        } else {
+            format!("Desk {} · Server {}", crate::update::VERSION, self.server_version)
+        };
+        v_flex()
+            .flex_none()
+            .w(px(232.))
+            .h_full()
+            .bg(c(pal::MENU))
+            .border_r_1()
+            .border_color(c(pal::BORDER))
+            .child(
+                h_flex()
+                    .gap(px(8.))
+                    .px(px(16.))
+                    .pt(px(14.))
+                    .pb(px(10.))
+                    .items_center()
+                    .child(
+                        div()
+                            .size(px(24.))
+                            .rounded(px(6.))
+                            .bg(c(pal::TEXT))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(text("С", 13., pal::CARD).font_weight(FontWeight::BOLD)),
+                    )
+                    .child(
+                        v_flex()
+                            .child(text("Сёма", 13., pal::TEXT).font_weight(FontWeight::SEMIBOLD))
+                            .when(!doc.owner.is_empty(), |d| d.child(text(&doc.owner, 11., pal::FAINT))),
+                    ),
+            )
+            .child(
+                div()
+                    .id("menu")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .px(px(8.))
+                    .pb(px(8.))
+                    .child(v_flex().gap(px(1.)).children(items)),
+            )
+            .child(
+                v_flex()
+                    .px(px(16.))
+                    .py(px(10.))
+                    .border_t_1()
+                    .border_color(c(pal::BORDER))
+                    .child(text(&version, 11., pal::FAINT)),
+            )
+            .into_any_element()
+    }
+
+    fn nav_item(
+        &self,
+        scr: &dsl::Screen,
+        active: &str,
+        depth: usize,
+        out: &mut Vec<AnyElement>,
+        cx: &mut Context<Self>,
+    ) {
+        // Подсветку решает сервер (`active`): пока Сёма не настроена, на
+        // любой адрес он отвечает мастером первого запуска, и подсвечивать
+        // спрошенный раздел было бы неправдой.
+        let selected = scr.id == active;
+        let inside = contains_screen(scr, active);
+        if !scr.no_self || scr.children.is_empty() {
+            let id = scr.id.clone();
+            let mut row = h_flex()
+                .id(eid(format!("nav-{}-{}", depth, scr.id)))
+                .gap(px(8.))
+                .items_center()
+                .pl(px(10. + depth as f32 * 14.))
+                .pr(px(8.))
+                .h(px(30.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .text_size(px(13.))
+                .text_color(c(pal::TEXT))
+                .hover(|st| st.bg(c(pal::SURFACE)))
+                .on_click(cx.listener(move |this, _, _, cx| this.navigate(id.clone(), cx)))
+                .child(div().flex_1().min_w(px(0.)).overflow_hidden().whitespace_nowrap().child(s(&scr.title)));
+            if selected {
+                row = row.bg(c(pal::CARD)).font_weight(FontWeight::MEDIUM);
+            }
+            if let Some(col) = level_color(&scr.level) {
+                if scr.badge.is_empty() {
+                    row = row.child(dot(col));
+                }
+            }
+            if !scr.badge.is_empty() {
+                row = row.child(text(&scr.badge, 12., level_color(&scr.level).unwrap_or(pal::FAINT)));
+            }
+            out.push(row.into_any_element());
+        } else {
+            out.push(
+                div()
+                    .pl(px(10. + depth as f32 * 14.))
+                    .h(px(28.))
+                    .flex()
+                    .items_center()
+                    .child(text(&scr.title, 13., pal::MUTED))
+                    .into_any_element(),
+            );
+        }
+        if !scr.children.is_empty() && (scr.open || inside || scr.no_self) {
+            for ch in &scr.children {
+                self.nav_item(ch, active, depth + 1, out, cx);
+            }
+        }
+    }
+
+    fn panel(&self, doc: &dsl::Document, cx: &mut Context<Self>) -> AnyElement {
+        let mut items: Vec<AnyElement> = Vec::new();
+        let mut group = String::new();
+        for (i, it) in doc.panel.iter().enumerate() {
+            if it.kind == "heading" {
+                items.push(
+                    div()
+                        .pt(px(12.))
+                        .pb(px(4.))
+                        .px(px(10.))
+                        .child(text(&it.title.to_uppercase(), 11., pal::FAINT).font_weight(FontWeight::SEMIBOLD))
+                        .into_any_element(),
+                );
+                continue;
+            }
+            if !it.group.is_empty() && it.group != group {
+                group = it.group.clone();
+                items.push(
+                    div()
+                        .pt(px(12.))
+                        .pb(px(4.))
+                        .px(px(10.))
+                        .child(text(&group.to_uppercase(), 11., pal::FAINT).font_weight(FontWeight::SEMIBOLD))
+                        .into_any_element(),
+                );
+            }
+            let selected = it.id == doc.active_panel || it.id == self.screen;
+            let id = it.id.clone();
+            let mut row = v_flex()
+                .id(eid(format!("panel-{i}")))
+                .pl(px(10. + it.depth as f32 * 14.))
+                .pr(px(8.))
+                .py(px(6.))
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(|st| st.bg(c(pal::SURFACE)))
+                .on_click(cx.listener(move |this, _, _, cx| this.navigate(id.clone(), cx)))
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .items_center()
+                        .child(div().flex_1().min_w(px(0.)).text_size(px(13.)).child(s(&it.title)))
+                        .when(!it.meta.is_empty(), |d| d.child(text(&it.meta, 11., pal::FAINT)))
+                        .when_some(level_color(&it.level), |d, col| d.child(dot(col))),
+                )
+                .when(!it.subtitle.is_empty(), |d| d.child(text(&it.subtitle, 12., pal::MUTED)));
+            if selected {
+                row = row.bg(c(pal::CARD));
+            }
+            items.push(row.into_any_element());
+        }
+        v_flex()
+            .flex_none()
+            .w(px(248.))
+            .h_full()
+            .border_r_1()
+            .border_color(c(pal::BORDER))
+            .when(!doc.panel_title.is_empty(), |d| {
+                d.child(div().px(px(16.)).pt(px(16.)).pb(px(4.)).child(
+                    text(&doc.panel_title, 13., pal::TEXT).font_weight(FontWeight::SEMIBOLD),
+                ))
+            })
+            .child(
+                div()
+                    .id("panel")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .px(px(8.))
+                    .py(px(8.))
+                    .child(v_flex().gap(px(1.)).children(items)),
+            )
+            .into_any_element()
+    }
+
+    fn tabs(&self, list: &[dsl::Filter], active: &str, prefix: &str, filter: bool, cx: &mut Context<Self>) -> AnyElement {
+        let mut row = h_flex().gap(px(4.)).flex_wrap();
+        for (i, t) in list.iter().enumerate() {
+            let on = t.id == active || (!filter && t.id == self.screen);
+            let id = t.id.clone();
+            let mut tab = h_flex()
+                .id(eid(format!("{prefix}-{i}")))
+                .gap(px(6.))
+                .items_center()
+                .h(px(28.))
+                .px(px(10.))
+                .rounded(px(8.))
+                .cursor_pointer()
+                .text_size(px(13.))
+                .text_color(c(if on { pal::TEXT } else { pal::MUTED }))
+                .hover(|st| st.bg(c(pal::SURFACE)))
+                .child(s(&t.title))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if filter {
+                        this.filter = id.clone();
+                        let screen = this.screen.clone();
+                        this.load(screen, cx);
+                    } else {
+                        this.navigate(id.clone(), cx);
+                    }
+                }));
+            if on {
+                tab = tab.bg(c(pal::CARD)).border_1().border_color(c(pal::BORDER)).font_weight(FontWeight::MEDIUM);
+            }
+            if !t.badge.is_empty() {
+                tab = tab.child(capsule(&t.badge, &t.level));
+            }
+            row = row.child(tab);
+        }
+        row.into_any_element()
+    }
+
+    fn bars(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut out = Vec::new();
+        if let Some(phrase) = &self.phrase {
+            let shown = self.phrase_shown;
+            let body = if shown {
+                text(phrase, 15., pal::TEXT).font_family("Menlo").into_any_element()
+            } else {
+                text(
+                    "Sema Desk завёл ключ шифрования этой Сёмы и положил его в хранилище ключей системы. Запишите фразу восстановления: без неё копию базы не открыть.",
+                    13.,
+                    pal::TEXT,
+                )
+                .into_any_element()
+            };
+            out.push(
+                h_flex()
+                    .gap(px(12.))
+                    .items_center()
+                    .p(px(12.))
+                    .rounded(px(8.))
+                    .bg(c(pal::WARN_BG))
+                    .child(div().flex_1().min_w(px(0.)).child(body))
+                    .child(if shown {
+                        Button::new("phrase-done")
+                            .primary()
+                            .small()
+                            .label("Записал")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.phrase = None;
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    } else {
+                        Button::new("phrase-show")
+                            .outline()
+                            .small()
+                            .label("Показать фразу")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.phrase_shown = true;
+                                cx.notify();
+                            }))
+                            .into_any_element()
+                    })
+                    .into_any_element(),
+            );
+        }
+        if let Some(r) = self.update.clone().filter(|r| self.update_later.as_ref() != Some(&r.version)) {
+            let msg = match &self.update_error {
+                Some(e) => format!("Sema Desk {} не встал: {e}", r.version),
+                None => format!(
+                    "Вышла Sema Desk {} — у вас {}. Сёма внутри обновится вместе с приложением, данные останутся на месте.",
+                    r.version,
+                    crate::update::VERSION
+                ),
+            };
+            let level = if self.update_error.is_some() { "alert" } else { "info" };
+            let main = if r.installable() {
+                Button::new("update-install")
+                    .primary()
+                    .small()
+                    .label(if self.update_busy { "Скачиваю…" } else { "Обновить и перезапустить" })
+                    .disabled(self.update_busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.install_update(cx)))
+                    .into_any_element()
+            } else {
+                let page = r.page.clone();
+                Button::new("update-page")
+                    .primary()
+                    .small()
+                    .label("Открыть страницу выпуска")
+                    .on_click(move |_, _, _| open_path(&page))
+                    .into_any_element()
+            };
+            let later = r.version.clone();
+            out.push(
+                h_flex()
+                    .gap(px(12.))
+                    .items_center()
+                    .p(px(12.))
+                    .rounded(px(8.))
+                    .bg(c(level_bg(level)))
+                    .child(div().flex_1().min_w(px(0.)).child(text(&msg, 13., pal::TEXT)))
+                    .child(main)
+                    .child(Button::new("update-later").outline().small().label("Позже").disabled(self.update_busy).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.update_later = Some(later.clone());
+                            this.update_error = None;
+                            cx.notify();
+                        }),
+                    ))
+                    .into_any_element(),
+            );
+        }
+        match &self.pending {
+            Some(Pending::Confirm { action, params }) => {
+                let a = action.clone();
+                let p = params.clone();
+                let ok = if action.confirm_ok.is_empty() { action.label.clone() } else { action.confirm_ok.clone() };
+                let danger = !matches!(action.style.as_str(), "primary");
+                let mut yes = Button::new("confirm-ok").small().label(s(&ok));
+                yes = if danger { yes.danger() } else { yes.primary() };
+                out.push(
+                    h_flex()
+                        .gap(px(12.))
+                        .items_center()
+                        .p(px(12.))
+                        .rounded(px(8.))
+                        .bg(c(pal::CARD))
+                        .border_1()
+                        .border_color(c(pal::BORDER))
+                        .child(div().flex_1().min_w(px(0.)).child(text(&action.confirm, 13., pal::TEXT)))
+                        .child(
+                            Button::new("confirm-cancel").outline().small().label("Отмена").on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.pending = None;
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(yes.on_click(cx.listener(move |this, _, window, cx| {
+                            this.pending = None;
+                            this.run(a.clone(), p.clone(), true, window, cx)
+                        })))
+                        .into_any_element(),
+                );
+            }
+            Some(Pending::Prompt { action, params, input }) => {
+                let a = action.clone();
+                let p = params.clone();
+                let field = input.clone();
+                out.push(
+                    h_flex()
+                        .gap(px(12.))
+                        .items_center()
+                        .p(px(12.))
+                        .rounded(px(8.))
+                        .bg(c(pal::CARD))
+                        .border_1()
+                        .border_color(c(pal::BORDER))
+                        .child(text(&action.prompt, 13., pal::TEXT))
+                        .child(div().flex_1().min_w(px(120.)).child(Input::new(input)))
+                        .child(
+                            Button::new("prompt-cancel").outline().small().label("Отмена").on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    this.pending = None;
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                        .child(Button::new("prompt-ok").primary().small().label(s(&action.label)).on_click(
+                            cx.listener(move |this, _, window, cx| {
+                                let mut params = p.clone();
+                                params.insert("value".into(), field.read(cx).value().to_string());
+                                this.pending = None;
+                                this.run(a.clone(), params, true, window, cx)
+                            }),
+                        ))
+                        .into_any_element(),
+                );
+            }
+            None => {}
+        }
+        for (msg, level, key) in [(&self.error, "alert", "error"), (&self.info, "info", "info")] {
+            if let Some(m) = msg {
+                let k = key;
+                out.push(
+                    h_flex()
+                        .gap(px(12.))
+                        .items_center()
+                        .p(px(12.))
+                        .rounded(px(8.))
+                        .bg(c(level_bg(level)))
+                        .child(div().flex_1().min_w(px(0.)).child(text(m, 13., level_color(level).unwrap_or(pal::TEXT))))
+                        .child(Button::new(eid(format!("{k}-close"))).outline().small().label("Закрыть").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                if k == "error" {
+                                    this.error = None;
+                                } else {
+                                    this.info = None;
+                                }
+                                cx.notify();
+                            }),
+                        ))
+                        .into_any_element(),
+                );
+            }
+        }
+        out
+    }
+
+    fn ready(&self, doc: &dsl::Document, cx: &mut Context<Self>) -> AnyElement {
+        let heading = if doc.heading.is_empty() { &doc.title } else { &doc.heading };
+        let mut toolbar = h_flex().gap(px(8.)).items_center().flex_none();
+        if self.busy {
+            toolbar = toolbar.child(text("Сёма думает…", 12., pal::FAINT));
+        }
+        if let Some(st) = &doc.status {
+            toolbar = toolbar.child(capsule(&st.text, if st.level.is_empty() { &st.color } else { &st.level }));
+        }
+        for (i, a) in doc.toolbar_actions.iter().enumerate() {
+            toolbar = toolbar.child(self.button(a, format!("tool-{i}"), false, cx));
+        }
+        for (i, a) in doc.toolbar_menu.iter().enumerate() {
+            toolbar = toolbar.child(self.button(a, format!("toolmenu-{i}"), false, cx));
+        }
+        let mut crumb: Option<AnyElement> = None;
+        let mut comps: Vec<AnyElement> = Vec::new();
+        for (i, comp) in doc.components.iter().enumerate() {
+            if comp.kind == "crumb" && crumb.is_none() {
+                crumb = Some(self.crumb(comp, cx));
+                continue;
+            }
+            comps.push(self.comp(comp, format!("c.{i}"), cx));
+        }
+        if comps.is_empty() && crumb.is_none() {
+            comps.push(text("Здесь пока пусто.", 13., pal::MUTED).into_any_element());
+        }
+        let header = v_flex()
+            .px(px(28.))
+            .pt(px(18.))
+            .pb(px(10.))
+            .gap(px(4.))
+            .when_some(crumb, |d, cr| d.child(cr))
+            .child(
+                h_flex()
+                    .gap(px(16.))
+                    .items_start()
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .gap(px(4.))
+                            .child(text(heading, 20., pal::TEXT).font_weight(FontWeight::SEMIBOLD))
+                            .when(!doc.subheading.is_empty(), |d| d.child(text(&doc.subheading, 12., pal::MUTED))),
+                    )
+                    .child(toolbar),
+            );
+        let mut main = v_flex().flex_1().min_w(px(0.)).h_full().child(header);
+        if !doc.tabs.is_empty() {
+            main = main.child(div().px(px(24.)).pb(px(6.)).child(self.tabs(&doc.tabs, &doc.active_tab, "tab", false, cx)));
+        }
+        if !doc.subtabs.is_empty() {
+            main = main
+                .child(div().px(px(24.)).pb(px(6.)).child(self.tabs(&doc.subtabs, &doc.active_subtab, "subtab", false, cx)));
+        }
+        if !doc.filters.is_empty() {
+            main = main
+                .child(div().px(px(24.)).pb(px(6.)).child(self.tabs(&doc.filters, &doc.active_filter, "filter", true, cx)));
+        }
+        let bars = self.bars(cx);
+        main = main.child(
+            div()
+                .id("content")
+                .flex_1()
+                .min_h(px(0.))
+                .overflow_y_scroll()
+                .child(v_flex().px(px(28.)).pt(px(6.)).pb(px(28.)).gap(px(12.)).children(bars).children(comps)),
+        );
+        if let (Some(comp), Some(input)) = (&doc.composer, &self.composer) {
+            let submit = comp.submit.clone();
+            let field = comp.field.clone();
+            let state = input.clone();
+            main = main.child(
+                h_flex()
+                    .gap(px(8.))
+                    .px(px(28.))
+                    .py(px(12.))
+                    .border_t_1()
+                    .border_color(c(pal::BORDER))
+                    .child(div().flex_1().child(Input::new(input)))
+                    .child(
+                        Button::new("composer-send")
+                            .primary()
+                            .label(s(if submit.label.is_empty() { "Отправить" } else { &submit.label }))
+                            .disabled(self.busy)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                let v = state.read(cx).value().to_string();
+                                if v.trim().is_empty() {
+                                    return;
+                                }
+                                let mut params = HashMap::new();
+                                params.insert(field.clone(), v);
+                                this.run(submit.clone(), params, false, window, cx)
+                            })),
+                    ),
+            );
+        }
+        if let Some(n) = &doc.notice {
+            main = main.child(
+                div().px(px(28.)).py(px(8.)).border_t_1().border_color(c(pal::BORDER)).child(text(&n.text, 12., pal::MUTED)),
+            );
+        }
+        let mut row = h_flex().size_full().child(self.sidebar(doc, cx));
+        if !doc.panel.is_empty() {
+            row = row.child(self.panel(doc, cx));
+        }
+        row.child(main).into_any_element()
+    }
+
+    fn crumb(&self, comp: &dsl::Component, cx: &mut Context<Self>) -> AnyElement {
+        let label = if comp.text.is_empty() { comp.name().to_string() } else { comp.text.clone() };
+        let act = comp.actions.first().cloned();
+        let mut d = h_flex()
+            .id("crumb")
+            .text_size(px(12.))
+            .text_color(c(pal::ACCENT))
+            .child(s(&format!("‹ {label}")));
+        if let Some(a) = act {
+            d = d
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, window, cx| this.run(a.clone(), HashMap::new(), false, window, cx)));
+        }
+        d.into_any_element()
+    }
+
+    // ── компоненты ─────────────────────────────────────────────────────
+
+    fn comp(&self, comp: &dsl::Component, path: String, cx: &mut Context<Self>) -> AnyElement {
+        match comp.kind.as_str() {
+            "text" => self.text_block(comp),
+            "header" => div()
+                .pt(px(8.))
+                .child(text(if comp.text.is_empty() { comp.name() } else { &comp.text }, 15., pal::TEXT).font_weight(FontWeight::SEMIBOLD))
+                .into_any_element(),
+            "group" => div()
+                .pt(px(8.))
+                .child(
+                    text(&(if comp.text.is_empty() { comp.name() } else { &comp.text }).to_uppercase(), 11., pal::FAINT)
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
+                .into_any_element(),
+            "divider" => div().h(px(1.)).bg(c(pal::BORDER)).into_any_element(),
+            "section" | "shelf" | "rowgroup" => self.section(comp, path, cx),
+            "row" => self.row(comp, path, cx),
+            "form" => self.form(comp, path, cx),
+            "button" => {
+                let a = comp.actions.first().cloned().unwrap_or_else(|| dsl::Action {
+                    label: if comp.text.is_empty() { comp.name().to_string() } else { comp.text.clone() },
+                    ..Default::default()
+                });
+                h_flex().child(self.button(&a, format!("{path}.b"), false, cx)).into_any_element()
+            }
+            "step" => self.step(comp, path, cx),
+            "metric" => self.metric(comp),
+            "figs" => {
+                let kids: Vec<AnyElement> =
+                    comp.children.iter().enumerate().map(|(i, ch)| self.comp(ch, format!("{path}.{i}"), cx)).collect();
+                h_flex()
+                    .gap(px(12.))
+                    .flex_wrap()
+                    .children(kids)
+                    .children(comp.facts.iter().map(|f| self.fact(f)))
+                    .into_any_element()
+            }
+            "alarm" => self.alarm(comp, path, cx),
+            "chipset" => h_flex()
+                .gap(px(6.))
+                .flex_wrap()
+                .children(comp.badges.iter().map(|b| capsule(&b.text, if b.level.is_empty() { &b.color } else { &b.level })))
+                .into_any_element(),
+            "table" => self.table(comp, path, cx),
+            "bubble" => self.bubble(comp),
+            "thinking" => text(
+                &format!("{} {}", if comp.title.is_empty() { "Сёма думает" } else { &comp.title }, comp.meta),
+                13.,
+                pal::MUTED,
+            )
+            .italic()
+            .into_any_element(),
+            "toolcard" => self.section(comp, path, cx),
+            "crumb" => self.crumb(comp, cx),
+            other => self.unknown(other, comp),
+        }
+    }
+
+    fn unknown(&self, kind: &str, comp: &dsl::Component) -> AnyElement {
+        v_flex()
+            .gap(px(2.))
+            .p(px(10.))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(c(pal::SUBTLE))
+            .when(!comp.name().is_empty(), |d| d.child(text(comp.name(), 13., pal::TEXT)))
+            .child(text(&format!("Блок «{kind}» Sema Desk пока не рисует — он виден в браузере."), 12., pal::FAINT))
+            .into_any_element()
+    }
+
+    fn text_block(&self, comp: &dsl::Component) -> AnyElement {
+        match comp.style.as_str() {
+            "callout" => v_flex()
+                .gap(px(2.))
+                .p(px(12.))
+                .rounded(px(8.))
+                .bg(c(pal::INFO_BG))
+                .when(!comp.title.is_empty(), |d| d.child(text(&comp.title, 13., pal::TEXT).font_weight(FontWeight::SEMIBOLD)))
+                .child(text(&comp.text, 13., pal::TEXT))
+                .into_any_element(),
+            "error" => text(&comp.text, 13., pal::ALERT).into_any_element(),
+            "secondary" => text(&comp.text, 13., pal::MUTED).line_height(px(19.)).into_any_element(),
+            _ => text(&comp.text, 13., pal::TEXT).line_height(px(19.)).into_any_element(),
+        }
+    }
+
+    fn fact(&self, f: &dsl::Prop) -> AnyElement {
+        h_flex()
+            .gap(px(4.))
+            .when(!f.label.is_empty(), |d| d.child(text(&f.label, 12., pal::FAINT)))
+            .child(text(&f.value, 12., pal::TEXT))
+            .into_any_element()
+    }
+
+    fn section(&self, comp: &dsl::Component, path: String, cx: &mut Context<Self>) -> AnyElement {
+        let key = if comp.id.is_empty() { path.clone() } else { comp.id.clone() };
+        let open = self.sections.get(&key).copied().unwrap_or(!comp.collapsed || comp.expanded);
+        let collapsible = comp.collapsed || self.sections.contains_key(&key);
+        let (bg, line) = match (comp.kind.as_str(), comp.style.as_str()) {
+            ("shelf", _) => (pal::SHELF, pal::SHELF_LINE),
+            (_, "danger") => (pal::ALERT_BG, pal::ALERT_BG),
+            _ => (pal::CARD, pal::BORDER),
+        };
+        let title = comp.name().to_string();
+        let mut head = h_flex().gap(px(8.)).items_center().px(px(14.)).py(px(10.));
+        if !title.is_empty() {
+            head = head.child(text(&title, 13., pal::TEXT).font_weight(FontWeight::SEMIBOLD));
+        }
+        if !comp.caption.is_empty() && comp.kind != "rowgroup" {
+            head = head.child(div().flex_1().min_w(px(0.)).child(text(&comp.caption, 12., pal::MUTED)));
+        } else {
+            head = head.child(div().flex_1());
+        }
+        if !comp.badge.is_empty() {
+            head = head.child(capsule(&comp.badge, &comp.level));
+        }
+        for (i, a) in comp.actions.iter().enumerate().take(2) {
+            head = head.child(self.button(a, format!("{path}.h{i}"), true, cx));
+        }
+        if collapsible {
+            head = head.child(text(if open { "Свернуть" } else { "Показать" }, 12., pal::ACCENT));
+        }
+        let head = if collapsible {
+            let k = key.clone();
+            head.id(eid(format!("{path}.head")))
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    let now = this.sections.get(&k).copied();
+                    let was = now.unwrap_or(false);
+                    this.sections.insert(k.clone(), !was);
+                    cx.notify();
+                }))
+                .into_any_element()
+        } else {
+            head.into_any_element()
+        };
+        let show_head = !title.is_empty() || collapsible || !comp.actions.is_empty();
+        let mut card = v_flex().rounded(px(10.)).bg(c(bg)).border_1().border_color(c(line)).overflow_hidden();
+        if show_head {
+            card = card.child(head);
+        }
+        if open {
+            if !comp.subtitle.is_empty() && !comp.title.is_empty() {
+                card = card.child(div().px(px(14.)).pb(px(8.)).child(text(&comp.subtitle, 12., pal::MUTED)));
+            }
+            if !comp.text.is_empty() {
+                card = card.child(div().px(px(14.)).pb(px(10.)).child(text(&comp.text, 13., pal::TEXT)));
+            }
+            if comp.children.is_empty() && !comp.lazy.is_empty() {
+                card = card.child(
+                    div()
+                        .px(px(14.))
+                        .pb(px(12.))
+                        .child(text("Этот раздел Sema Desk пока открывает только в браузере.", 12., pal::FAINT)),
+                );
+            }
+            for (i, ch) in comp.children.iter().enumerate() {
+                let el = self.comp(ch, format!("{path}.{i}"), cx);
+                let wrapped = if ch.kind == "row" {
+                    div().border_t_1().border_color(c(pal::SUBTLE)).child(el)
+                } else {
+                    div().px(px(14.)).py(px(8.)).child(el)
+                };
+                card = card.child(wrapped);
+            }
+        }
+        card.into_any_element()
+    }
+
+    fn row(&self, comp: &dsl::Component, path: String, cx: &mut Context<Self>) -> AnyElement {
+        let toggle = comp.actions.iter().find(|a| a.label == "toggle").cloned();
+        let goto = comp
+            .actions
+            .iter()
+            .find(|a| a.action == "$goto" && a.style != "primary" && a.label != "toggle")
+            .cloned();
+        let buttons: Vec<dsl::Action> = comp
+            .actions
+            .iter()
+            .filter(|a| a.label != "toggle" && Some(*a) != goto.as_ref())
+            .take(3)
+            .cloned()
+            .collect();
+        let mut lead: Option<AnyElement> = None;
+        if !comp.avatar.is_empty() {
+            lead = Some(
+                div()
+                    .flex_none()
+                    .size(px(28.))
+                    .rounded_full()
+                    .bg(c(pal::FAINT))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(text(&comp.avatar, 12., pal::CARD))
+                    .into_any_element(),
+            );
+        } else if let Some(col) = level_color(if comp.level.is_empty() { &comp.dot } else { &comp.level }) {
+            lead = Some(dot(col).into_any_element());
+        }
+        let name = comp.name();
+        let mut body = v_flex().flex_1().min_w(px(0.)).gap(px(2.));
+        if !name.is_empty() {
+            body = body.child(text(name, 13., pal::TEXT).font_weight(FontWeight::MEDIUM));
+        }
+        if !comp.title.is_empty() && !comp.subtitle.is_empty() {
+            body = body.child(text(&comp.subtitle, 12., pal::MUTED));
+        }
+        if !comp.caption.is_empty() {
+            body = body.child(text(&comp.caption, 12., pal::MUTED));
+        }
+        if !comp.text.is_empty() {
+            body = body.child(text(&comp.text, 13., pal::TEXT));
+        }
+        if !comp.meta.is_empty() {
+            body = body.child(text(&comp.meta, 12., pal::FAINT));
+        }
+        if !comp.facts.is_empty() {
+            body = body.child(h_flex().gap(px(14.)).flex_wrap().children(comp.facts.iter().map(|f| self.fact(f))));
+        }
+        if let Some(p) = comp.progress {
+            let share = (p / 100.).clamp(0., 1.) as f32;
+            body = body.child(
+                div().mt(px(4.)).h(px(4.)).w(px(160.)).rounded(px(2.)).bg(c(pal::SURFACE)).child(
+                    div().h_full().w(px(160. * share)).rounded(px(2.)).bg(c(pal::ACCENT)),
+                ),
+            );
+        }
+        let mut row = h_flex().gap(px(12.)).items_center().px(px(14.)).py(px(9.)).w_full();
+        if comp.style == "empty" {
+            row = row.py(px(16.));
+        }
+        if let Some(l) = lead {
+            row = row.child(l);
+        }
+        row = row.child(body);
+        if !comp.badge.is_empty() {
+            row = row.child(capsule(&comp.badge, &comp.level));
+        }
+        for b in comp.badges.iter().take(2) {
+            row = row.child(capsule(&b.text, if b.level.is_empty() { &b.color } else { &b.level }));
+        }
+        for (i, sel) in comp.selects.iter().enumerate() {
+            row = row.child(self.inline_select(sel, format!("{path}.s{i}"), cx));
+        }
+        for (i, a) in buttons.iter().enumerate() {
+            row = row.child(self.button(a, format!("{path}.a{i}"), true, cx));
+        }
+        if !comp.toggle.is_empty() {
+            let on = comp.toggle == "on";
+            let act = toggle.clone();
+            row = row.child(Switch::new(eid(format!("{path}.t"))).checked(on).on_click(cx.listener(
+                move |this, _: &bool, window, cx| {
+                    if let Some(a) = act.clone() {
+                        this.run(a, HashMap::new(), false, window, cx);
+                    }
+                },
+            )));
+        }
+        if let Some(g) = goto {
+            row = row.child(text("›", 16., pal::FAINT));
+            return row
+                .id(eid(format!("{path}.row")))
+                .cursor_pointer()
+                .hover(|st| st.bg(c(pal::BG)))
+                .on_click(cx.listener(move |this, _, window, cx| this.run(g.clone(), HashMap::new(), false, window, cx)))
+                .into_any_element();
+        }
+        row.into_any_element()
+    }
+
+    /// Список прямо в строке: выбор применяется сразу. Пока — сегментами;
+    /// длинный список (наборы моделей) Sema Desk показывает значением.
+    fn inline_select(&self, sel: &dsl::Select, path: String, cx: &mut Context<Self>) -> AnyElement {
+        let doc_sets = self.doc.as_ref().map(|d| &d.option_sets);
+        let options: Vec<String> = if !sel.options_ref.is_empty() {
+            doc_sets.and_then(|m| m.get(&sel.options_ref)).cloned().unwrap_or_default()
+        } else {
+            sel.options.clone()
+        };
+        let mut row = h_flex().gap(px(4.)).items_center().flex_none();
+        if !sel.label.is_empty() {
+            row = row.child(text(&sel.label, 12., pal::FAINT));
+        }
+        if options.len() > 4 || options.is_empty() {
+            return row.child(capsule(if sel.value.is_empty() { "—" } else { &sel.value }, "")).into_any_element();
+        }
+        for (i, o) in options.iter().enumerate() {
+            let on = *o == sel.value;
+            let mut a = sel.action.clone();
+            let name = sel.name.clone();
+            let val = o.clone();
+            let mut b = Button::new(eid(format!("{path}.{i}"))).small().label(s(o));
+            b = if on { b.primary() } else { b.outline() };
+            a.label = o.clone();
+            row = row.child(b.disabled(self.busy).on_click(cx.listener(move |this, _, window, cx| {
+                let mut params = HashMap::new();
+                params.insert(name.clone(), val.clone());
+                this.run(a.clone(), params, false, window, cx)
+            })));
+        }
+        row.into_any_element()
+    }
+
+    fn form(&self, comp: &dsl::Component, path: String, cx: &mut Context<Self>) -> AnyElement {
+        let form = form_key(comp, &path);
+        let rows = comp.style == "rows";
+        let show_more = self.more.contains(&form);
+        let hidden = comp.fields.iter().filter(|f| f.more).count();
+        let mut col = v_flex().gap(px(12.));
+        if !comp.title.is_empty() {
+            col = col.child(text(&comp.title, 13., pal::TEXT).font_weight(FontWeight::SEMIBOLD));
+        }
+        for f in comp.fields.iter().filter(|f| !f.more || show_more) {
+            let control = self.control(&form, f, cx);
+            let label = v_flex()
+                .gap(px(2.))
+                .child(text(&f.label, 13., pal::TEXT))
+                .when(!f.hint.is_empty(), |d| d.child(text(&f.hint, 12., pal::MUTED)));
+            col = col.child(if rows {
+                h_flex()
+                    .gap(px(16.))
+                    .items_start()
+                    .py(px(4.))
+                    .child(div().w(px(300.)).flex_none().child(label))
+                    .child(div().flex_1().min_w(px(0.)).child(control))
+                    .into_any_element()
+            } else {
+                v_flex().gap(px(6.)).child(label).child(control).into_any_element()
+            });
+        }
+        if hidden > 0 && !show_more {
+            let f = form.clone();
+            col = col.child(
+                div()
+                    .id(eid(format!("{path}.more")))
+                    .cursor_pointer()
+                    .child(text(&format!("Ещё полей: {hidden}"), 12., pal::ACCENT))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.more.insert(f.clone());
+                        cx.notify();
+                    })),
+            );
+        }
+        let submit = comp.submit.clone().unwrap_or_else(|| dsl::Action {
+            action: String::new(),
+            label: "Сохранить".into(),
+            style: "primary".into(),
+            ..Default::default()
+        });
+        if !submit.action.is_empty() {
+            let fields = comp.fields.clone();
+            let f = form.clone();
+            let mut b = Button::new(eid(format!("{path}.submit")))
+                .label(s(if submit.label.is_empty() { "Сохранить" } else { &submit.label }))
+                .primary();
+            if submit.style == "destructive" {
+                b = b.danger();
+            }
+            col = col.child(h_flex().child(b.disabled(self.busy).on_click(cx.listener(move |this, _, window, cx| {
+                let params = this.collect(&f, &fields, cx);
+                this.run(submit.clone(), params, false, window, cx)
+            }))));
+        }
+        div().p(px(14.)).rounded(px(10.)).bg(c(pal::CARD)).border_1().border_color(c(pal::BORDER)).child(col).into_any_element()
+    }
+
+    fn control(&self, form: &str, f: &dsl::Field, cx: &mut Context<Self>) -> AnyElement {
+        let key = Self::field_key(form, &f.name);
+        match f.kind.as_str() {
+            "toggle" => {
+                let on = matches!(self.values.get(&key).map(String::as_str), Some("true" | "on" | "1"));
+                let k = key.clone();
+                Switch::new(eid(format!("f-{key}")))
+                    .checked(on)
+                    .on_click(cx.listener(move |this, v: &bool, _, cx| {
+                        this.values.insert(k.clone(), v.to_string());
+                        cx.notify();
+                    }))
+                    .into_any_element()
+            }
+            "segments" | "picker" | "chips" => {
+                let current = self.values.get(&key).cloned().unwrap_or_default();
+                let mut row = h_flex().gap(px(4.)).flex_wrap();
+                for (i, o) in f.options.iter().enumerate() {
+                    let label = f.option_labels.get(i).filter(|l| !l.is_empty()).unwrap_or(o);
+                    let on = *o == current;
+                    let off = f.disabled.contains(o);
+                    let k = key.clone();
+                    let val = o.clone();
+                    let mut b = Button::new(eid(format!("f-{key}-{i}"))).small().label(s(label));
+                    b = if on { b.primary() } else { b.outline() };
+                    row = row.child(b.disabled(off).on_click(cx.listener(move |this, _, _, cx| {
+                        this.values.insert(k.clone(), val.clone());
+                        cx.notify();
+                    })));
+                }
+                row.into_any_element()
+            }
+            "checks" => {
+                let mut row = h_flex().gap(px(4.)).flex_wrap();
+                for (i, o) in f.options.iter().enumerate() {
+                    let k = format!("{key}.{o}");
+                    let on = self.values.get(&k).map(|v| v == "true").unwrap_or(false);
+                    let label = f.option_labels.get(i).filter(|l| !l.is_empty()).unwrap_or(o);
+                    let mut b = Button::new(eid(format!("f-{key}-{i}"))).small().label(s(label));
+                    b = if on { b.primary() } else { b.outline() };
+                    row = row.child(b.on_click(cx.listener(move |this, _, _, cx| {
+                        let was = this.values.get(&k).map(|v| v == "true").unwrap_or(false);
+                        this.values.insert(k.clone(), (!was).to_string());
+                        cx.notify();
+                    })));
+                }
+                row.into_any_element()
+            }
+            "timespan" => {
+                let mut row = h_flex().gap(px(8.)).items_center();
+                for (n, suffix) in [("с", "_from"), ("до", "_to")] {
+                    if let Some(input) = self.inputs.get(&format!("{key}{suffix}")) {
+                        row = row.child(text(n, 12., pal::MUTED)).child(div().w(px(90.)).child(Input::new(input)));
+                    }
+                }
+                row.into_any_element()
+            }
+            _ => match self.inputs.get(&key) {
+                Some(input) => h_flex()
+                    .gap(px(6.))
+                    .items_center()
+                    .child(div().flex_1().max_w(px(420.)).child(Input::new(input)))
+                    .when(!f.unit.is_empty(), |d| d.child(text(&f.unit, 12., pal::MUTED)))
+                    .into_any_element(),
+                None => text(&f.value, 13., pal::MUTED).into_any_element(),
+            },
+        }
+    }
+
+    fn step(&self, comp: &dsl::Component, path: String, cx: &mut Context<Self>) -> AnyElement {
+        let open = comp.style == "open";
+        let done = comp.style == "done";
+        let (bg, fg) = if done {
+            (pal::OK_BG, pal::OK)
+        } else if open {
+            (pal::ACCENT, pal::CARD)
+        } else {
+            (pal::SURFACE, pal::MUTED)
+        };
+        let badge = div()
+            .flex_none()
+            .size(px(24.))
+            .rounded_full()
+            .bg(c(bg))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(text(if done { "✓" } else { &comp.text }, 12., fg).font_weight(FontWeight::SEMIBOLD));
+        let mut card = v_flex()
+            .gap(px(10.))
+            .p(px(14.))
+            .rounded(px(10.))
+            .bg(c(if open { pal::CARD } else { pal::BG }))
+            .border_1()
+            .border_color(c(pal::BORDER))
+            .child(
+                h_flex()
+                    .gap(px(10.))
+                    .items_center()
+                    .child(badge)
+                    .child(
+                        v_flex()
+                            .child(text(comp.name(), 13., pal::TEXT).font_weight(FontWeight::SEMIBOLD))
+                            .when(!comp.caption.is_empty(), |d| d.child(text(&comp.caption, 12., pal::MUTED))),
+                    ),
+            );
+        if open {
+            for (i, ch) in comp.children.iter().enumerate() {
+                card = card.child(self.comp(ch, format!("{path}.{i}"), cx));
+            }
+        }
+        card.into_any_element()
+    }
+
+    fn metric(&self, comp: &dsl::Component) -> AnyElement {
+        let stripe = level_color(&comp.level).unwrap_or(pal::BORDER);
+        let value = if comp.text.is_empty() { &comp.badge } else { &comp.text };
+        h_flex()
+            .min_w(px(180.))
+            .rounded(px(10.))
+            .bg(c(pal::CARD))
+            .border_1()
+            .border_color(c(pal::BORDER))
+            .overflow_hidden()
+            .child(div().w(px(3.)).h_full().bg(c(stripe)))
+            .child(
+                v_flex()
+                    .p(px(12.))
+                    .gap(px(2.))
+                    .child(text(comp.name(), 12., pal::MUTED))
+                    .child(
+                        h_flex()
+                            .gap(px(4.))
+                            .items_end()
+                            .child(text(value, 20., pal::TEXT).font_weight(FontWeight::SEMIBOLD))
+                            .when(!comp.unit.is_empty(), |d| d.child(text(&comp.unit, 12., pal::MUTED))),
+                    )
+                    .when(!comp.caption.is_empty(), |d| d.child(text(&comp.caption, 12., pal::FAINT))),
+            )
+            .into_any_element()
+    }
+
+    fn alarm(&self, comp: &dsl::Component, path: String, cx: &mut Context<Self>) -> AnyElement {
+        let level = if comp.level.is_empty() { "alert" } else { &comp.level };
+        let mut row = h_flex()
+            .gap(px(12.))
+            .items_center()
+            .p(px(12.))
+            .rounded(px(10.))
+            .bg(c(level_bg(level)))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .gap(px(2.))
+                    .child(text(comp.name(), 13., level_color(level).unwrap_or(pal::ALERT)).font_weight(FontWeight::SEMIBOLD))
+                    .when(!comp.text.is_empty(), |d| d.child(text(&comp.text, 13., pal::TEXT)))
+                    .when(!comp.caption.is_empty(), |d| d.child(text(&comp.caption, 12., pal::MUTED))),
+            );
+        for (i, a) in comp.actions.iter().enumerate().take(2) {
+            row = row.child(self.button(a, format!("{path}.a{i}"), true, cx));
+        }
+        row.into_any_element()
+    }
+
+    fn table(&self, comp: &dsl::Component, path: String, cx: &mut Context<Self>) -> AnyElement {
+        let mut t = v_flex().rounded(px(10.)).bg(c(pal::CARD)).border_1().border_color(c(pal::BORDER)).overflow_hidden();
+        if !comp.title.is_empty() {
+            t = t.child(div().px(px(14.)).py(px(10.)).child(text(&comp.title, 13., pal::TEXT).font_weight(FontWeight::SEMIBOLD)));
+        }
+        if !comp.columns.is_empty() {
+            t = t.child(
+                h_flex()
+                    .px(px(14.))
+                    .py(px(6.))
+                    .gap(px(12.))
+                    .bg(c(pal::BG))
+                    .children(comp.columns.iter().map(|col| div().flex_1().child(text(col, 11., pal::FAINT)))),
+            );
+        }
+        for (i, ch) in comp.children.iter().enumerate() {
+            if ch.cells.is_empty() {
+                t = t.child(div().border_t_1().border_color(c(pal::SUBTLE)).child(self.comp(ch, format!("{path}.{i}"), cx)));
+                continue;
+            }
+            let mut r = h_flex().px(px(14.)).py(px(8.)).gap(px(12.)).border_t_1().border_color(c(pal::SUBTLE));
+            r = r.child(div().flex_1().child(text(ch.name(), 13., pal::TEXT)));
+            for (j, cell) in ch.cells.iter().enumerate() {
+                let v = if let Some(sel) = &cell.select {
+                    self.inline_select(sel, format!("{path}.{i}.{j}"), cx)
+                } else {
+                    text(if cell.text.is_empty() { &cell.state } else { &cell.text }, 13., level_color(&cell.level).unwrap_or(pal::TEXT))
+                        .into_any_element()
+                };
+                r = r.child(div().flex_1().child(v));
+            }
+            t = t.child(r);
+        }
+        t.into_any_element()
+    }
+
+    fn bubble(&self, comp: &dsl::Component) -> AnyElement {
+        let mine = comp.role == "user";
+        let bubble = v_flex()
+            .max_w(px(620.))
+            .gap(px(4.))
+            .px(px(12.))
+            .py(px(8.))
+            .rounded(px(12.))
+            .bg(c(if mine { pal::ACCENT_BG } else { pal::CARD }))
+            .border_1()
+            .border_color(c(if mine { pal::ACCENT_BG } else { pal::BORDER }))
+            .child(text(&comp.text, 13., pal::TEXT).line_height(px(19.)))
+            .when(!comp.meta.is_empty(), |d| d.child(text(&comp.meta, 11., pal::FAINT)));
+        let row = h_flex().w_full();
+        if mine { row.justify_end().child(bubble) } else { row.child(bubble) }.into_any_element()
+    }
+}
+
+fn contains_screen(scr: &dsl::Screen, id: &str) -> bool {
+    scr.children.iter().any(|ch| ch.id == id || contains_screen(ch, id))
+}
+
+impl Render for Desk {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.ensure_inputs(window, cx);
+        let body = match &self.phase {
+            Phase::Starting(msg) => v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap(px(8.))
+                .child(text("Сёма", 20., pal::TEXT).font_weight(FontWeight::SEMIBOLD))
+                .child(text(msg, 13., pal::MUTED))
+                .into_any_element(),
+            Phase::Failed(msg) => v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap(px(12.))
+                .px(px(48.))
+                .child(text("Сёма не запустилась", 20., pal::TEXT).font_weight(FontWeight::SEMIBOLD))
+                .child(div().max_w(px(720.)).child(text(msg, 13., pal::MUTED)))
+                .child(
+                    Button::new("retry")
+                        .primary()
+                        .label("Попробовать снова")
+                        .on_click(cx.listener(|this, _, _, cx| this.retry(cx))),
+                )
+                .into_any_element(),
+            Phase::Ready => match self.doc.clone() {
+                Some(doc) => self.ready(&doc, cx),
+                None => v_flex()
+                    .size_full()
+                    .items_center()
+                    .justify_center()
+                    .child(text(if self.error.is_some() { "Экран не открылся" } else { "Открываю…" }, 13., pal::MUTED))
+                    .when_some(self.error.clone(), |d, e: String| d.child(text(&e, 12., pal::ALERT)))
+                    .into_any_element(),
+            },
+        };
+        div().size_full().bg(c(pal::BG)).text_color(c(pal::TEXT)).child(body)
+    }
+}

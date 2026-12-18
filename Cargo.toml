@@ -1,0 +1,31 @@
+[package]
+name = "sema-desk"
+version = "1.0.0"
+edition = "2024"
+description = "Sema Desk: настольное приложение Сёмы на GPUI с встроенным Sema Server"
+license = "AGPL-3.0-only"
+publish = false
+
+[dependencies]
+gpui-kit = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+ureq = { version = "3", features = ["json"] }
+anyhow = "1"
+dirs = "6"
+getrandom = "0.3"
+sha2 = "0.10"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+keyring = { version = "3", features = ["windows-native"] }
+
+[profile.release]
+lto = "thin"
+codegen-units = 4
+strip = true

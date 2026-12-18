@@ -1,0 +1,73 @@
+//! Sema Desk — настольное приложение Сёмы: окно на GPUI, а внутри
+//! полноценный Sema Server (из репозитория sema, собранный без Web).
+//! Приложение рисует UI-DSL, который присылает сервер, и не знает
+//! предметной области — так же, как веб-клиент.
+
+mod api;
+mod dsl;
+mod keystore;
+mod phrase;
+mod server;
+mod update;
+mod view;
+
+use gpui_kit::*;
+
+actions!(sema_desk, [Quit]);
+
+fn main() {
+    // `--version` отвечает до окна: так установщик обновления проверяет, что
+    // новый бинарник вообще запускается, прежде чем поставить его на место.
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        println!("{}", update::VERSION);
+        return;
+    }
+    watch_signals();
+    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(|cx: &mut App| {
+        gpui_kit::init(cx);
+        cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
+        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+        cx.set_menus(vec![Menu::new("Сёма").items([MenuItem::action("Выйти из Сёмы", Quit)])]);
+        let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(bounds)),
+            titlebar: Some(TitlebarOptions { title: Some("Сёма".into()), ..Default::default() }),
+            window_min_size: Some(size(px(900.), px(560.))),
+            ..Default::default()
+        };
+        gpui_kit::open_window(options, cx, |_, cx| cx.new(view::Desk::new)).detach_and_log_err(cx);
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
+        cx.activate(true);
+    });
+}
+
+/// SIGTERM, SIGINT и SIGHUP (выход из системы, Ctrl-C, systemd) не должны
+/// оставлять встроенную Сёму сиротой: она держит замок каталога данных, и
+/// следующий запуск ждал бы её. Сигналы блокируются до появления других
+/// потоков и принимаются одним потоком; встроенный сервер их снова видит —
+/// маску ему снимает `server::start` перед запуском.
+#[cfg(unix)]
+fn watch_signals() {
+    unsafe {
+        let mut set: libc::sigset_t = std::mem::zeroed();
+        libc::sigemptyset(&mut set);
+        for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP] {
+            libc::sigaddset(&mut set, sig);
+        }
+        libc::pthread_sigmask(libc::SIG_BLOCK, &set, std::ptr::null_mut());
+        std::thread::spawn(move || {
+            let mut sig = 0;
+            libc::sigwait(&set, &mut sig);
+            server::stop_on_signal();
+            std::process::exit(0);
+        });
+    }
+}
+
+#[cfg(not(unix))]
+fn watch_signals() {}
