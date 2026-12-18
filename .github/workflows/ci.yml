@@ -20,7 +20,7 @@ permissions:
 
 jobs:
   check:
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - name: Rust из rust-toolchain.toml
@@ -36,7 +36,7 @@ jobs:
       (github.event_name == 'workflow_dispatch' ||
        (github.event_name == 'push' && vars.SEMA_DESK_RELEASES == 'on'))
     needs: check
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
         with:
