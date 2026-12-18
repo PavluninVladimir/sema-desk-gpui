@@ -719,7 +719,7 @@ impl Desk {
         out: &mut Vec<AnyElement>,
         cx: &mut Context<Self>,
     ) {
-        // Подсветку решает сервер (`active`): пока Сёма не настроена, на
+        // Подсветку решает сервер (`active`): пока Сёма не настроен, на
         // любой адрес он отвечает мастером первого запуска, и подсвечивать
         // спрошенный раздел было бы неправдой.
         let selected = scr.id == active;
@@ -890,7 +890,7 @@ impl Desk {
                 text(phrase, 15., pal::TEXT).font_family("Menlo").into_any_element()
             } else {
                 text(
-                    "Sema Desk завёл ключ шифрования этой Сёмы и положил его в хранилище ключей системы. Запишите фразу восстановления: без неё копию базы не открыть.",
+                    "Sema Desk завёл ключ шифрования этого Сёмы и положил его в хранилище ключей системы. Запишите фразу восстановления: без неё копию базы не открыть.",
                     13.,
                     pal::TEXT,
                 )
@@ -932,7 +932,7 @@ impl Desk {
             let msg = match &self.update_error {
                 Some(e) => format!("Sema Desk {} не встал: {e}", r.version),
                 None => format!(
-                    "Вышла Sema Desk {} — у вас {}. Сёма внутри обновится вместе с приложением, данные останутся на месте.",
+                    "Есть Sema Desk {} — у вас {}. Сёма внутри обновится вместе с приложением, данные останутся на месте.",
                     r.version,
                     crate::update::VERSION
                 ),
@@ -1807,7 +1807,7 @@ impl Render for Desk {
                 .justify_center()
                 .gap(px(12.))
                 .px(px(48.))
-                .child(text("Сёма не запустилась", 20., pal::TEXT).font_weight(FontWeight::SEMIBOLD))
+                .child(text("Сёма не запустился", 20., pal::TEXT).font_weight(FontWeight::SEMIBOLD))
                 .child(div().max_w(px(720.)).child(text(msg, 13., pal::MUTED)))
                 .child(
                     Button::new("retry")

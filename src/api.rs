@@ -82,7 +82,7 @@ impl Client {
         if let Some(tag) = etag {
             req = req.header("If-None-Match", tag);
         }
-        let mut resp = req.call().context("Сёма не ответила на запрос экрана")?;
+        let mut resp = req.call().context("Сёма не ответил на запрос экрана")?;
         let status = resp.status().as_u16();
         if status == 304 {
             return Ok(Fetched::Same);
@@ -105,7 +105,7 @@ impl Client {
             .header("Authorization", &format!("Bearer {}", self.token))
             .header("X-Sema-UI", &DICTIONARY.to_string())
             .send_json(req)
-            .context("Сёма не ответила на действие")?;
+            .context("Сёма не ответил на действие")?;
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
             let text = resp.body_mut().read_to_string().unwrap_or_default();

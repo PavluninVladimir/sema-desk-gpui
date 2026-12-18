@@ -1,4 +1,4 @@
-//! Встроенная Сёма: Sema Server, собранный из репозитория sema
+//! Встроенный Сёма: Sema Server, собранный из репозитория sema
 //! (`scripts/build-server.sh`), живёт дочерним процессом приложения.
 //! Слушает только петлю на свободном порту, пускает по пропуску, который
 //! приложение придумывает при каждом запуске (SEMA_DESK_TOKEN), а данные
@@ -20,7 +20,7 @@ const PID_FILE: &str = "desk-server.pid";
 const LOG_FILE: &str = "desk-server.log";
 const START_LIMIT: Duration = Duration::from_secs(60);
 
-/// Номер процесса встроенной Сёмы — для остановки по сигналу, когда до
+/// Номер процесса встроенного Сёмы — для остановки по сигналу, когда до
 /// окна и его состояния уже не добраться.
 static CHILD: AtomicI32 = AtomicI32::new(0);
 static PID_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
@@ -60,7 +60,7 @@ pub struct Embedded {
     pub fresh_phrase: Option<String>,
 }
 
-/// Каталог данных встроенной Сёмы. SEMA_DESK_DATA — для разработки.
+/// Каталог данных встроенного Сёмы. SEMA_DESK_DATA — для разработки.
 pub fn data_dir() -> Result<PathBuf> {
     if let Ok(v) = std::env::var("SEMA_DESK_DATA") {
         if !v.is_empty() {
@@ -107,7 +107,7 @@ fn new_token() -> Result<String> {
 }
 
 /// Сервер прошлого запуска, оставшийся без приложения (оно упало или его
-/// убили), держит замок каталога: новая Сёма на том же каталоге не
+/// убили), держит замок каталога: новый Сёма на том же каталоге не
 /// поднимется. Останавливаем его, только если это действительно наш сервер.
 #[cfg(unix)]
 fn stop_stale(data: &Path) {
@@ -180,7 +180,7 @@ pub fn start() -> Result<Embedded> {
     unsafe {
         use std::os::unix::process::CommandExt;
         // приложение держит сигналы заблокированными (main::watch_signals),
-        // а маска наследуется: без этого Сёма не услышала бы SIGTERM
+        // а маска наследуется: без этого Сёма не услышал бы SIGTERM
         cmd.pre_exec(|| {
             let mut set: libc::sigset_t = std::mem::zeroed();
             libc::sigemptyset(&mut set);
@@ -211,7 +211,7 @@ pub fn start() -> Result<Embedded> {
                 emb.child = None;
                 CHILD.store(0, Ordering::SeqCst);
                 return Err(anyhow!(
-                    "Сёма остановилась при запуске ({status}).\n{}\nЖурнал: {}",
+                    "Сёма остановился при запуске ({status}).\n{}\nЖурнал: {}",
                     log_tail(&log_path),
                     log_path.display()
                 ));
@@ -224,7 +224,7 @@ pub fn start() -> Result<Embedded> {
             }
         }
         if Instant::now() > until {
-            return Err(anyhow!("Сёма не ответила за минуту. Журнал: {}", log_path.display()));
+            return Err(anyhow!("Сёма не ответил за минуту. Журнал: {}", log_path.display()));
         }
         std::thread::sleep(Duration::from_millis(200));
     }
