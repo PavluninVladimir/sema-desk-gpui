@@ -29,8 +29,16 @@ else
 	if [ ! -d "$src/.git" ]; then
 		git clone --quiet --no-checkout "$repo" "$src"
 	fi
-	git -C "$src" fetch --quiet origin "$ref" 2>/dev/null || git -C "$src" fetch --quiet origin
-	git -C "$src" checkout --quiet --detach FETCH_HEAD
+	# Ветка или метка — по имени; не нашлась — так и сказать, а не собирать
+	# что попало: запасной общий fetch кладёт в FETCH_HEAD первую ветку.
+	if ! git -C "$src" fetch --quiet origin "$ref" 2>/dev/null; then
+		git -C "$src" fetch --quiet origin
+		git -C "$src" rev-parse --verify --quiet "$ref^{commit}" >/dev/null ||
+			{ echo "в $repo нет «${ref}» (server.ref): ветка удалена или не опубликована" >&2; exit 1; }
+		git -C "$src" checkout --quiet --detach "$ref"
+	else
+		git -C "$src" checkout --quiet --detach FETCH_HEAD
+	fi
 	from="$repo @ $ref ($(git -C "$src" rev-parse --short HEAD))"
 fi
 
