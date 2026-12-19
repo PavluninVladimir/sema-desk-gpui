@@ -6,6 +6,7 @@
 mod api;
 mod dsl;
 mod keystore;
+mod link;
 mod phrase;
 mod server;
 mod update;
@@ -13,7 +14,7 @@ mod view;
 
 use gpui_kit::*;
 
-actions!(sema_desk, [Quit]);
+actions!(sema_desk, [Quit, LinkSocket, LinkPort]);
 
 fn main() {
     // `--version` отвечает до окна: так установщик обновления проверяет, что
@@ -27,7 +28,9 @@ fn main() {
         gpui_kit::init(cx);
         cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
-        cx.set_menus(vec![Menu::new("Сёма").items([MenuItem::action("Выйти из Сёмы", Quit)])]);
+        cx.on_action(|_: &LinkSocket, cx: &mut App| view::switch_link(link::Link::Socket, cx));
+        cx.on_action(|_: &LinkPort, cx: &mut App| view::switch_link(link::Link::Port, cx));
+        set_menus(cx);
         let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
         let options = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
@@ -44,6 +47,21 @@ fn main() {
         .detach();
         cx.activate(true);
     });
+}
+
+/// Меню «Сёма». Галочка стоит у связи, выбранной для следующих запусков;
+/// переменная SEMA_DESK_LINK сильнее меню, и тогда пунктов связи нет.
+pub fn set_menus(cx: &mut App) {
+    let mut items = Vec::new();
+    #[cfg(unix)]
+    if !link::forced() {
+        let now = server::data_dir().map(|d| link::chosen(&d)).ok();
+        items.push(MenuItem::action("Связь с Сёмой: файл-сокет", LinkSocket).checked(now == Some(link::Link::Socket)));
+        items.push(MenuItem::action("Связь с Сёмой: порт 127.0.0.1", LinkPort).checked(now == Some(link::Link::Port)));
+        items.push(MenuItem::separator());
+    }
+    items.push(MenuItem::action("Выйти из Сёмы", Quit));
+    cx.set_menus(vec![Menu::new("Сёма").items(items)]);
 }
 
 /// SIGTERM, SIGINT и SIGHUP (выход из системы, Ctrl-C, systemd) не должны
