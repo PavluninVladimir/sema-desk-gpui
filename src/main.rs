@@ -14,7 +14,10 @@ mod view;
 
 use gpui_kit::*;
 
-actions!(sema_desk, [Quit, LinkSocket, LinkPort]);
+// UpdateInfo — строка меню без обработчика: macOS спрашивает, доступно ли
+// действие, и такую строку рисует серой. Флаг `disabled` у пункта gpui на
+// macOS не читает — доступность решает только наличие обработчика.
+actions!(sema_desk, [Quit, LinkSocket, LinkPort, CheckUpdate, InstallUpdate, UpdateInfo]);
 
 fn main() {
     // `--version` отвечает до окна: так установщик обновления проверяет, что
@@ -30,6 +33,8 @@ fn main() {
         cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
         cx.on_action(|_: &LinkSocket, cx: &mut App| view::switch_link(link::Link::Socket, cx));
         cx.on_action(|_: &LinkPort, cx: &mut App| view::switch_link(link::Link::Port, cx));
+        cx.on_action(|_: &CheckUpdate, cx: &mut App| view::check_update(cx));
+        cx.on_action(|_: &InstallUpdate, cx: &mut App| view::install_update(cx));
         set_menus(cx);
         let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
         let options = WindowOptions {
@@ -51,8 +56,19 @@ fn main() {
 
 /// Меню «Сёма». Галочка стоит у связи, выбранной для следующих запусков;
 /// переменная SEMA_DESK_LINK сильнее меню, и тогда пунктов связи нет.
+/// Обновление здесь же: номер этой сборки, «Проверить обновления…» и, когда
+/// вышел выпуск новее, «Обновить до …» — полоса в окне видна не всегда
+/// (Сёма ещё не поднялся или не запустился вовсе), а меню есть всегда.
 pub fn set_menus(cx: &mut App) {
     let mut items = Vec::new();
+    for (label, act) in view::update_lines(&view::update_menu(cx), update::VERSION) {
+        items.push(match act {
+            view::UpdAct::Check => MenuItem::action(label, CheckUpdate),
+            view::UpdAct::Install => MenuItem::action(label, InstallUpdate),
+            view::UpdAct::Info => MenuItem::action(label, UpdateInfo).disabled(true),
+        });
+    }
+    items.push(MenuItem::separator());
     #[cfg(unix)]
     if !link::forced() {
         let now = server::data_dir().map(|d| link::chosen(&d)).ok();
@@ -66,7 +82,7 @@ pub fn set_menus(cx: &mut App) {
 
 /// SIGTERM, SIGINT и SIGHUP (выход из системы, Ctrl-C, systemd) не должны
 /// оставлять встроенного Сёму сиротой: он держит замок каталога данных, и
-/// следующий запуск ждал бы её. Сигналы блокируются до появления других
+/// следующий запуск ждал бы его. Сигналы блокируются до появления других
 /// потоков и принимаются одним потоком; встроенный сервер их снова видит —
 /// маску ему снимает `server::start` перед запуском.
 #[cfg(unix)]
