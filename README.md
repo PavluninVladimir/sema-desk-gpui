@@ -1,3 +1,5 @@
+<img src="logo.png" width="72" height="72" alt="">
+
 # Sema Desk
 
 Настольное приложение Сёмы: окно на [GPUI](https://www.gpui.rs) с
@@ -23,6 +25,15 @@ SEMA_DESK_ARCH=host ./scripts/bundle-mac.sh             # SemaDesk.app и вып
 
 Нужны Rust из `rust-toolchain.toml` (rustup поставит сам) и Go для
 сервера. cgo нигде не нужен.
+
+## Значки приложения
+
+При сборке для macOS скрипт кладёт `Brand/SemaDesk.icns` в пакет до подписи.
+Для Windows Cargo встраивает `Brand/desktop/Sema.ico` в исполняемый файл
+через тот же компилятор ресурсов, что и GPUI. Для пакета Linux выполните
+`./scripts/stage-linux-icons.sh build/linux/usr/share`. Команда подготовит
+ярлык и набор значков hicolor. Ярлык рассчитан на установленную команду
+`sema-desk` в PATH.
 
 ## Как устроено
 

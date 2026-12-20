@@ -6,6 +6,10 @@ description = "Sema Desk: настольное приложение Сёмы н�
 license = "AGPL-3.0-only"
 publish = false
 
+[build-dependencies]
+# Тот же компилятор ресурсов, который GPUI использует для своего манифеста.
+embed-resource = "3.0.12"
+
 [dependencies]
 gpui-kit = "1"
 serde = { version = "1", features = ["derive"] }
