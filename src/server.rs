@@ -1,11 +1,12 @@
 //! Встроенный Сёма: Sema Server, собранный из репозитория sema
 //! (`scripts/build-server.sh`), живёт дочерним процессом приложения.
-//! Слушает только петлю на свободном порту, пускает по пропуску, который
-//! приложение придумывает при каждом запуске (SEMA_DESK_TOKEN), а данные
-//! держит в своём каталоге.
+//! Слушает файл-сокет в каталоге данных или петлю на свободном порту
+//! (`link.rs`), пускает по пропуску, который приложение придумывает при
+//! каждом запуске (SEMA_DESK_TOKEN), а данные держит в своём каталоге.
 
 use crate::api::Client;
 use crate::keystore;
+use crate::link::{self, Endpoint, Link};
 use anyhow::{anyhow, Context as _, Result};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
@@ -52,8 +53,10 @@ pub fn stop_on_signal() {
 
 pub struct Embedded {
     child: Option<Child>,
-    pub base: String,
+    pub at: Endpoint,
     pub token: String,
+    /// Связь вышла не той, что выбрана: почему (показывается в окне).
+    pub note: Option<String>,
     pub version: String,
     pub data: PathBuf,
     /// Фраза восстановления, заведённая при этом запуске.
@@ -145,6 +148,24 @@ fn log_tail(path: &Path) -> String {
     s.lines().rev().take(6).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n")
 }
 
+/// Запуск не удался: сервер остановился сам или не ответил.
+enum Fail {
+    Exited(anyhow::Error),
+    Other(anyhow::Error),
+}
+
+impl From<anyhow::Error> for Fail {
+    fn from(e: anyhow::Error) -> Self {
+        Fail::Other(e)
+    }
+}
+
+impl From<std::io::Error> for Fail {
+    fn from(e: std::io::Error) -> Self {
+        Fail::Other(e.into())
+    }
+}
+
 pub fn start() -> Result<Embedded> {
     let bin = server_binary()?;
     let data = data_dir()?;
@@ -155,18 +176,59 @@ pub fn start() -> Result<Embedded> {
         let _ = fs::set_permissions(&data, fs::Permissions::from_mode(0o700));
     }
     stop_stale(&data);
+    // ключ берётся один раз: при первом запуске он заводится здесь, и
+    // фраза восстановления не должна потеряться на повторной попытке
     let key = keystore::key()?;
-    let port = free_port()?;
+    let fresh = key.fresh.then(|| key.value.clone());
+    let want = link::chosen(&data);
+    let mut note = None;
+    let first = match want {
+        #[cfg(unix)]
+        Link::Socket => match link::socket_path(&data) {
+            Some(path) => Endpoint::Socket(path),
+            None => {
+                note = Some(format!(
+                    "Путь к каталогу данных длиннее, чем допускает файл-сокет — связь по порту 127.0.0.1. Каталог: {}",
+                    data.display()
+                ));
+                Endpoint::Port(free_port()?)
+            }
+        },
+        _ => Endpoint::Port(free_port()?),
+    };
+    let mut emb = match launch(&bin, &data, &key.value, first.clone()) {
+        Ok(emb) => emb,
+        // сервер не поднялся на сокете (например, собран до того, как
+        // научился слушать файл) — тот же Сёма по порту, и об этом сказано
+        Err(Fail::Exited(e)) if first.link() == Link::Socket => {
+            let emb = launch(&bin, &data, &key.value, Endpoint::Port(free_port()?)).map_err(|f| match f {
+                Fail::Exited(e) | Fail::Other(e) => e,
+            })?;
+            let _ = e;
+            note = Some(format!(
+                "Сёма не открыл файл-сокет, поэтому связь идёт по порту 127.0.0.1. Подробности — в журнале {}",
+                data.join(LOG_FILE).display()
+            ));
+            emb
+        }
+        Err(Fail::Exited(e)) | Err(Fail::Other(e)) => return Err(e),
+    };
+    emb.fresh_phrase = fresh;
+    emb.note = note;
+    Ok(emb)
+}
+
+fn launch(bin: &Path, data: &Path, key: &str, at: Endpoint) -> std::result::Result<Embedded, Fail> {
     let token = new_token()?;
     let log_path = data.join(LOG_FILE);
     let log = OpenOptions::new().create(true).append(true).open(&log_path)?;
-    let mut cmd = Command::new(&bin);
+    let mut cmd = Command::new(bin);
     cmd.arg("-config")
         .arg(data.join("config.yaml"))
-        .current_dir(&data)
-        .env("SEMA_DATA", &data)
-        .env("SEMA_LISTEN", format!("127.0.0.1:{port}"))
-        .env("SEMA_KEY", &key.value)
+        .current_dir(data)
+        .env("SEMA_DATA", data)
+        .env("SEMA_LISTEN", at.listen())
+        .env("SEMA_KEY", key)
         .env("SEMA_DESK_TOKEN", &token)
         .env_remove("SEMA_KEY_ENV")
         .env_remove("SEMA_TLS_LISTEN")
@@ -194,27 +256,27 @@ pub fn start() -> Result<Embedded> {
     if let Ok(mut g) = PID_PATH.lock() {
         *g = Some(data.join(PID_FILE));
     }
-    let base = format!("http://127.0.0.1:{port}");
     let mut emb = Embedded {
         child: Some(child),
-        base: base.clone(),
+        at: at.clone(),
         token: token.clone(),
+        note: None,
         version: String::new(),
-        data: data.clone(),
-        fresh_phrase: key.fresh.then(|| key.value.clone()),
+        data: data.to_path_buf(),
+        fresh_phrase: None,
     };
-    let client = Client::new(base, token);
+    let client = Client::new(&at, token);
     let until = Instant::now() + START_LIMIT;
     loop {
         if let Some(child) = emb.child.as_mut() {
             if let Some(status) = child.try_wait()? {
                 emb.child = None;
                 CHILD.store(0, Ordering::SeqCst);
-                return Err(anyhow!(
+                return Err(Fail::Exited(anyhow!(
                     "Сёма остановился при запуске ({status}).\n{}\nЖурнал: {}",
                     log_tail(&log_path),
                     log_path.display()
-                ));
+                )));
             }
         }
         if let Ok(h) = client.health() {
@@ -224,7 +286,7 @@ pub fn start() -> Result<Embedded> {
             }
         }
         if Instant::now() > until {
-            return Err(anyhow!("Сёма не ответил за минуту. Журнал: {}", log_path.display()));
+            return Err(Fail::Other(anyhow!("Сёма не ответил за минуту. Журнал: {}", log_path.display())));
         }
         std::thread::sleep(Duration::from_millis(200));
     }

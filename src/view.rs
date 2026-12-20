@@ -7,6 +7,7 @@
 
 use crate::api::{ActionRequest, Client, Fetched};
 use crate::dsl;
+use crate::link::{Endpoint, Link};
 use crate::server::Embedded;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState};
@@ -155,7 +156,23 @@ pub struct Desk {
     update_error: Option<String>,
     /// Выпуск, отложенный кнопкой «Позже»: до следующего не напоминать.
     update_later: Option<String>,
+    /// Опрос экрана и проверка выпусков запущены (один раз на окно).
+    watching: bool,
+    /// Связь со встроенным Сёмой в этом запуске — подпись внизу меню.
+    link_label: String,
     _quit: Option<Subscription>,
+}
+
+/// Окно Сёмы для действий из меню приложения: они приходят без окна.
+struct DeskHandle(WeakEntity<Desk>);
+
+impl Global for DeskHandle {}
+
+/// «Связь с Сёмой: …» из меню: запомнить выбор и перезапустить встроенного
+/// Сёму на новой связи.
+pub fn switch_link(link: Link, cx: &mut App) {
+    let Some(handle) = cx.try_global::<DeskHandle>().map(|h| h.0.clone()) else { return };
+    let _ = handle.update(cx, |desk, cx| desk.switch_link(link, cx));
 }
 
 impl Desk {
@@ -172,6 +189,7 @@ impl Desk {
             }
             async {}
         });
+        cx.set_global(DeskHandle(cx.weak_entity()));
         let task = cx.background_executor().spawn(async move { crate::server::start() });
         cx.spawn(async move |this, cx| {
             let res = task.await;
@@ -202,6 +220,8 @@ impl Desk {
             update_busy: false,
             update_error: None,
             update_later: None,
+            watching: false,
+            link_label: String::new(),
             _quit: Some(quit),
         }
     }
@@ -209,8 +229,14 @@ impl Desk {
     fn started(&mut self, res: anyhow::Result<Embedded>, cx: &mut Context<Self>) {
         match res {
             Ok(emb) => {
-                self.client = Some(Client::new(emb.base.clone(), emb.token.clone()));
+                self.client = Some(Client::new(&emb.at, emb.token.clone()));
                 self.server_version = emb.version.clone();
+                self.link_label = match &emb.at {
+                    Endpoint::Port(p) => format!("связь: порт 127.0.0.1:{p}"),
+                    #[cfg(unix)]
+                    Endpoint::Socket(_) => "связь: файл-сокет".into(),
+                };
+                let note = emb.note.clone();
                 self.phrase = emb.fresh_phrase.clone();
                 self.server = Some(Arc::new(Mutex::new(emb)));
                 self.phase = Phase::Ready;
@@ -218,9 +244,15 @@ impl Desk {
                 // (для разработки и проверок), иначе — тот, что выберет Сёма.
                 let first = std::env::var("SEMA_DESK_SCREEN").unwrap_or_default();
                 self.navigate(first, cx);
-                self.start_poll(cx);
+                self.info = note;
                 crate::update::mark_started();
-                self.start_update_watch(cx);
+                // после смены связи сервер новый, а опрос и проверка выпусков
+                // те же: второй круг опроса удвоил бы запросы
+                if !self.watching {
+                    self.watching = true;
+                    self.start_poll(cx);
+                    self.start_update_watch(cx);
+                }
             }
             Err(e) => self.phase = Phase::Failed(format!("{e:#}")),
         }
@@ -236,6 +268,63 @@ impl Desk {
         })
         .detach();
         cx.notify();
+    }
+
+    /// Запомнить выбранную связь и, если Сёма уже работает на другой,
+    /// перезапустить его: сервер останавливается начисто и поднимается
+    /// снова на том же каталоге данных.
+    fn switch_link(&mut self, link: Link, cx: &mut Context<Self>) {
+        let saved = crate::server::data_dir().and_then(|data| crate::link::save(&data, link));
+        if let Err(e) = saved {
+            self.error = Some(format!("Выбор связи не сохранился: {e:#}"));
+            cx.notify();
+            return;
+        }
+        crate::set_menus(cx);
+        let running = self.server.as_ref().and_then(|s| s.lock().ok().map(|s| s.at.link()));
+        if running == Some(link) || matches!(self.phase, Phase::Starting(_)) {
+            cx.notify();
+            return;
+        }
+        let old = self.server.take();
+        self.client = None;
+        self.phase = Phase::Starting(
+            match link {
+                Link::Socket => "Переключаю связь на файл-сокет…",
+                Link::Port => "Переключаю связь на порт 127.0.0.1…",
+            }
+            .into(),
+        );
+        let task = cx.background_executor().spawn(async move {
+            if let Some(mut s) = old.as_ref().and_then(|o| o.lock().ok()) {
+                s.stop();
+            }
+            crate::server::start()
+        });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| this.started(res, cx));
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Ссылка на сам Сёма (`/api/...`) открывается в браузере через
+    /// временную дверь: пропуска приложения у браузера нет.
+    fn open_in_browser(&mut self, path: String, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else { return };
+        let task = cx.background_executor().spawn(async move { client.door(&path) });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(url) => open_path(&url),
+                Err(e) => {
+                    this.error = Some(format!("{e:#}"));
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     // ── переходы и действия ────────────────────────────────────────────
@@ -420,6 +509,7 @@ impl Desk {
         }
         match a.action.as_str() {
             "$goto" => self.navigate(a.target, cx),
+            "$open" if a.target.starts_with("/api/") => self.open_in_browser(a.target, cx),
             "$open" => open_path(&a.target),
             "$file" => self.open_file(a.target, cx),
             "$more" => {
@@ -706,7 +796,8 @@ impl Desk {
                     .py(px(10.))
                     .border_t_1()
                     .border_color(c(pal::BORDER))
-                    .child(text(&version, 11., pal::FAINT)),
+                    .child(text(&version, 11., pal::FAINT))
+                    .when(!self.link_label.is_empty(), |d| d.child(text(&self.link_label, 11., pal::FAINT))),
             )
             .into_any_element()
     }

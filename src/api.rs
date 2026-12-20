@@ -2,6 +2,7 @@
 //! Тот же договор, что у браузера: приложение не знает предметной области.
 
 use crate::dsl::{Document, DICTIONARY};
+use crate::link::Endpoint;
 use anyhow::{anyhow, Context as _, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -41,13 +42,48 @@ pub enum Fetched {
 }
 
 impl Client {
-    pub fn new(base: impl Into<String>, token: impl Into<String>) -> Self {
-        let agent: ureq::Agent = ureq::Agent::config_builder()
+    /// Клиент встроенного Сёмы: по порту на петле или через файл-сокет.
+    pub fn new(at: &Endpoint, token: impl Into<String>) -> Self {
+        let config = ureq::Agent::config_builder()
             .timeout_global(Some(Duration::from_secs(120)))
             .http_status_as_error(false)
-            .build()
-            .into();
-        Client { base: base.into(), token: token.into(), agent, tz: local_timezone() }
+            .build();
+        let (base, agent) = match at {
+            Endpoint::Port(p) => (format!("http://127.0.0.1:{p}"), ureq::Agent::from(config)),
+            // у сокета нет адреса: имя хоста в запросе ничего не решает, а
+            // «localhost» сервер принимает как имя этой машины
+            #[cfg(unix)]
+            Endpoint::Socket(path) => (
+                "http://localhost".to_string(),
+                ureq::Agent::with_parts(
+                    config,
+                    unix::UnixConnector(path.clone()),
+                    ureq::unversioned::resolver::DefaultResolver::default(),
+                ),
+            ),
+        };
+        Client { base, token: token.into(), agent, tz: local_timezone() }
+    }
+
+    /// Ссылка для браузера на путь Сёмы (`/api/...`): у браузера нет пропуска
+    /// приложения, и Сёма открывает для него временную дверь на петле.
+    pub fn door(&self, path: &str) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Door {
+            url: String,
+        }
+        let mut resp = self
+            .agent
+            .post(&format!("{}/api/desk/door", self.base))
+            .header("Authorization", &format!("Bearer {}", self.token))
+            .send_json(serde_json::json!({ "path": path }))
+            .context("Сёма не ответил на просьбу открыть ссылку в браузере")?;
+        let status = resp.status().as_u16();
+        if !(200..300).contains(&status) {
+            let text = resp.body_mut().read_to_string().unwrap_or_default();
+            return Err(anyhow!("ссылка для браузера: HTTP {status} {}", text.trim()));
+        }
+        Ok(resp.body_mut().read_json::<Door>()?.url)
     }
 
     pub fn health(&self) -> Result<Health> {
@@ -148,4 +184,168 @@ fn local_timezone() -> String {
         .ok()
         .and_then(|p| p.to_str().and_then(|s| s.split("zoneinfo/").nth(1)).map(String::from))
         .unwrap_or_default()
+}
+
+/// HTTP поверх файла-сокета для ureq: та же работа, что у его TCP, только
+/// соединение открывается к файлу. Соединения переиспользуются, пока сервер
+/// их не закрыл (`is_open`).
+#[cfg(unix)]
+mod unix {
+    use std::io::{self, Read, Write};
+    use std::os::unix::net::UnixStream;
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use ureq::unversioned::transport::{
+        Buffers, ConnectionDetails, Connector, Either, LazyBuffers, NextTimeout, ShutdownHandle, Transport,
+    };
+    use ureq::Error;
+
+    #[derive(Debug)]
+    pub struct UnixConnector(pub PathBuf);
+
+    impl<In: Transport> Connector<In> for UnixConnector {
+        type Out = Either<In, UnixTransport>;
+
+        fn connect(&self, details: &ConnectionDetails, chained: Option<In>) -> Result<Option<Self::Out>, Error> {
+            if chained.is_some() {
+                return Ok(chained.map(Either::A));
+            }
+            let stream = Arc::new(Sock(UnixStream::connect(&self.0)?));
+            (details.register_shutdown)(Arc::downgrade(&stream) as std::sync::Weak<dyn ShutdownHandle>)?;
+            let config = details.config;
+            let buffers = LazyBuffers::new(config.input_buffer_size(), config.output_buffer_size());
+            Ok(Some(Either::B(UnixTransport { stream, buffers })))
+        }
+    }
+
+    #[derive(Debug)]
+    struct Sock(UnixStream);
+
+    impl ShutdownHandle for Sock {
+        fn shutdown(&self) {
+            let _ = self.0.shutdown(std::net::Shutdown::Both);
+        }
+    }
+
+    #[derive(Debug)]
+    pub struct UnixTransport {
+        stream: Arc<Sock>,
+        buffers: LazyBuffers,
+    }
+
+    /// Сколько осталось до срока; срок вышел — ошибка с его причиной.
+    fn left(t: NextTimeout) -> Result<Option<Duration>, Error> {
+        if t.after.is_not_happening() {
+            return Ok(None);
+        }
+        let d: Duration = *t.after;
+        if d.is_zero() {
+            return Err(Error::Timeout(t.reason));
+        }
+        Ok(Some(d))
+    }
+
+    fn io_err(e: io::Error, t: NextTimeout) -> Error {
+        match e.kind() {
+            io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => Error::Timeout(t.reason),
+            _ => e.into(),
+        }
+    }
+
+    impl Transport for UnixTransport {
+        fn buffers(&mut self) -> &mut dyn Buffers {
+            &mut self.buffers
+        }
+
+        fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), Error> {
+            let t = timeout.for_write();
+            self.stream.0.set_write_timeout(left(t)?)?;
+            let out = &self.buffers.output()[..amount];
+            (&self.stream.0).write_all(out).map_err(|e| io_err(e, t))
+        }
+
+        fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
+            let t = timeout.for_read();
+            self.stream.0.set_read_timeout(left(t)?)?;
+            let input = self.buffers.input_append_buf();
+            let n = loop {
+                match (&self.stream.0).read(input) {
+                    Ok(n) => break n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(io_err(e, t)),
+                }
+            };
+            self.buffers.input_appended(n);
+            Ok(n > 0)
+        }
+
+        /// Соединение из запаса годится, только если сервер его не закрыл и
+        /// ничего не прислал без спроса — как у TCP в ureq.
+        fn is_open(&mut self) -> bool {
+            let s = &self.stream.0;
+            if s.set_nonblocking(true).is_err() {
+                return false;
+            }
+            let mut buf = [0u8; 1];
+            let open = matches!((&*s).read(&mut buf), Err(e) if e.kind() == io::ErrorKind::WouldBlock);
+            s.set_nonblocking(false).is_ok() && open
+        }
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixListener;
+
+    /// Клиент через файл-сокет: запрос доходит до сервера, ответ читается,
+    /// второй запрос идёт по тому же соединению, а сломанный сервер — ошибка,
+    /// а не зависание.
+    #[test]
+    fn client_over_socket() {
+        let dir = std::env::temp_dir().join(format!("sd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("s.sock");
+        let ln = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (conn, _) = ln.accept().unwrap();
+            let mut r = BufReader::new(conn.try_clone().unwrap());
+            let mut w = conn;
+            let mut seen = Vec::new();
+            for _ in 0..2 {
+                let mut head = String::new();
+                loop {
+                    let mut line = String::new();
+                    if r.read_line(&mut line).unwrap() == 0 {
+                        return seen;
+                    }
+                    if line == "\r\n" {
+                        break;
+                    }
+                    head.push_str(&line);
+                }
+                seen.push(head);
+                let body = r#"{"ok":true,"version":"1.0.99"}"#;
+                write!(w, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}", body.len())
+                    .unwrap();
+            }
+            seen
+        });
+        let client = Client::new(&Endpoint::Socket(path.clone()), "sema_d_test");
+        for _ in 0..2 {
+            let h = client.health().unwrap();
+            assert!(h.ok);
+            assert_eq!(h.version, "1.0.99");
+        }
+        let seen = server.join().unwrap();
+        assert_eq!(seen.len(), 2, "второй запрос пошёл новым соединением");
+        assert!(seen[0].starts_with("GET /api/health HTTP/1.1"));
+        assert!(seen[0].to_lowercase().contains("host: localhost"));
+        let _ = std::fs::remove_file(&path);
+        assert!(client.health().is_err(), "сокета нет, а клиент ответил");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
