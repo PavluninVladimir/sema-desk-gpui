@@ -41,6 +41,7 @@ fi
 server_version=$(cat build/server/VERSION)
 
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+cp Brand/SemaDesk.icns "$app/Contents/Resources/"
 mv "$work/sema-desk" "$work/sema-server" "$app/Contents/MacOS/"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -52,6 +53,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 	<key>CFBundleDisplayName</key><string>Сёма</string>
 	<key>CFBundleExecutable</key><string>sema-desk</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>CFBundleIconFile</key><string>SemaDesk.icns</string>
 	<key>CFBundleShortVersionString</key><string>$version</string>
 	<key>CFBundleVersion</key><string>$version</string>
 	<key>SemaServerVersion</key><string>$server_version</string>

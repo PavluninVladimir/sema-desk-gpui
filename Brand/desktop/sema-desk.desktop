@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Sema Desk
+Name[ru]=Сёма
+Comment=Personal assistant
+Comment[ru]=Личный помощник
+Exec=sema-desk
+TryExec=sema-desk
+Icon=sema
+Terminal=false
+Categories=Office;
