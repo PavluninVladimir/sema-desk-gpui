@@ -103,12 +103,19 @@ impl Client {
     /// Экран по адресу. `etag` — от прошлого ответа: сервер ответит 304,
     /// и перерисовывать нечего.
     pub fn screen(&self, screen: &str, filter: &str, etag: Option<&str>) -> Result<Fetched> {
+        self.screen_query(screen, filter, "", etag)
+    }
+
+    pub fn screen_query(&self, screen: &str, filter: &str, search: &str, etag: Option<&str>) -> Result<Fetched> {
         let mut req = self
             .agent
             .get(&format!("{}/api/ui", self.base))
             .query("screen", screen)
             .header("Authorization", &format!("Bearer {}", self.token))
             .header("X-Sema-UI", &DICTIONARY.to_string());
+        if !search.is_empty() {
+            req = req.query("search", search);
+        }
         if !filter.is_empty() {
             req = req.query("filter", filter);
         }
@@ -144,7 +151,12 @@ impl Client {
             .context("Сёма не ответил на действие")?;
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
-            let text = resp.body_mut().read_to_string().unwrap_or_default();
+            let text = resp.body_mut().with_config().limit(BODY_LIMIT).read_to_string()?;
+            if status == 409 {
+                if let Ok(conflict) = serde_json::from_str::<crate::draft::Conflict>(&text) {
+                    return Err(conflict.into());
+                }
+            }
             return Err(anyhow!("{}", text.trim().trim_start_matches("bad request: ")));
         }
         Ok(resp.body_mut().with_config().limit(BODY_LIMIT).read_json()?)

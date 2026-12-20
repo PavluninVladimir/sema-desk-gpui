@@ -134,6 +134,8 @@ pub struct Desk {
     client: Option<Client>,
     doc: Option<dsl::Document>,
     etag: Option<String>,
+    request_generation: u64,
+    draft_notice: Option<String>,
     screen: String,
     filter: String,
     busy: bool,
@@ -164,6 +166,12 @@ pub struct Desk {
     watching: bool,
     /// Связь со встроенным Сёмой в этом запуске — подпись внизу меню.
     link_label: String,
+    centre: Option<Entity<Desk>>,
+    centre_open: bool,
+    centre_requested: bool,
+    centre_focus: FocusHandle,
+    centre_search: Option<Entity<InputState>>,
+    centre_term: String,
     _quit: Option<Subscription>,
 }
 
@@ -277,15 +285,18 @@ fn about_text(desk: &str, server: &str) -> String {
     )
 }
 
-/// «Настройки» (⌘,): экран настроек Сёмы в окне.
+/// «Настройки» (⌘,) открывают ту же панель, что и кнопка в заголовке.
 pub fn open_settings(cx: &mut App) {
     let Some(handle) = cx.try_global::<DeskHandle>().map(|h| h.0.clone()) else { return };
     if let Some(win) = cx.windows().into_iter().next() {
         let _ = win.update(cx, |_, window, _| window.activate_window());
     }
     let _ = handle.update(cx, |desk, cx| {
-        if matches!(desk.phase, Phase::Ready) {
-            desk.navigate("settings".into(), cx);
+        // Обработчик меню приходит без Window. Открываем панель в кадре
+        // основного окна, сохраняя исходный документ и незавершённый ввод.
+        if matches!(desk.phase, Phase::Ready) && desk.doc.as_ref().is_some_and(|doc| has_settings(&doc.screens)) {
+            desk.centre_requested = true;
+            cx.notify();
         }
     });
 }
@@ -395,12 +406,20 @@ impl Desk {
             let _ = this.update(cx, |this, cx| this.started(res, cx));
         })
         .detach();
+        let mut desk = Self::blank(cx);
+        desk._quit = Some(quit);
+        desk
+    }
+
+    fn blank(cx: &mut Context<Self>) -> Self {
         Desk {
             phase: Phase::Starting("Запускаю Сёму…".into()),
             server: None,
             client: None,
             doc: None,
             etag: None,
+            request_generation: 0,
+            draft_notice: None,
             screen: String::new(),
             filter: String::new(),
             busy: false,
@@ -423,7 +442,13 @@ impl Desk {
             update_asked: false,
             watching: false,
             link_label: String::new(),
-            _quit: Some(quit),
+            centre: None,
+            centre_open: false,
+            centre_requested: false,
+            centre_focus: cx.focus_handle(),
+            centre_search: None,
+            centre_term: String::new(),
+            _quit: None,
         }
     }
 
@@ -486,6 +511,9 @@ impl Desk {
             cx.notify();
             return;
         }
+        self.centre = None;
+        self.centre_requested = false;
+        self.centre_open = false;
         let old = self.server.take();
         self.client = None;
         self.phase = Phase::Starting(
@@ -537,7 +565,92 @@ impl Desk {
         self.pending = None;
         self.error = None;
         self.info = None;
+        self.draft_notice = None;
         self.etag = None;
+    }
+
+    // У панели свой документ и свои поля, но тот же клиент и процесс.
+    // Смена подключения сбрасывает обе области, сворачивание сохраняет ввод.
+    fn show_centre(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else { return };
+        if self.centre.is_none() {
+            let input = cx.new(|cx| InputState::new(window, cx).placeholder("Поиск по настройкам"));
+            let child = cx.new(|cx| {
+                let mut desk = Self::blank(cx);
+                desk.phase = Phase::Ready;
+                desk.client = Some(client);
+                desk.centre_search = Some(input);
+                desk.load("settings".into(), cx);
+                desk
+            });
+            // Заголовок с поиском или возвратом зависит от документа панели.
+            cx.observe(&child, |_, _, cx| cx.notify()).detach();
+            self.centre = Some(child);
+        }
+        self.centre_open = true;
+        if let Some(input) = self.centre.as_ref().and_then(|desk| desk.read(cx).centre_search.clone()) {
+            let handle = input.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+        }
+        cx.notify();
+    }
+
+    fn hide_centre(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.centre_open = false;
+        window.focus(&self.centre_focus, cx);
+        cx.notify();
+    }
+
+    fn find_setting(&mut self, cx: &mut Context<Self>) {
+        let Some(field) = &self.centre_search else { return };
+        let term = field.read(cx).value().trim().to_owned();
+        if self.screen != "settings" {
+            return;
+        }
+        self.centre_term = term;
+        self.error = None;
+        self.load("settings".into(), cx);
+    }
+
+    fn centre_view(&self, panel: &Entity<Desk>, cx: &mut Context<Self>) -> AnyElement {
+        let child = panel.read(cx);
+        let mut top = h_flex().p(px(12.)).gap(px(8.)).items_center();
+        let in_catalog = child.screen == "settings" || child.doc.is_none();
+        if in_catalog {
+            if let Some(input) = &child.centre_search {
+                top = top.child(div().flex_1().min_w(px(0.)).child(Input::new(input)));
+            }
+            let target = panel.clone();
+            top = top.child(Button::new("centre-find").label("Найти")
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    target.update(cx, |desk, cx| desk.find_setting(cx));
+                })));
+        } else {
+            let target = panel.clone();
+            top = top.child(Button::new("centre-back").label("К разделам").disabled(child.busy)
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    target.update(cx, |desk, cx| desk.navigate("settings".into(), cx));
+                })));
+        }
+        top = top.child(Button::new("centre-close").label("Закрыть")
+            .on_click(cx.listener(|this, _, win, cx| this.hide_centre(win, cx))));
+        v_flex().h_full().min_w(px(0.)).border_l_1().border_color(c(pal::BORDER))
+            .bg(c(pal::BG)).child(top).child(div().flex_1().min_h(px(0.)).child(panel.clone()))
+            .on_key_down(cx.listener(|this, ev: &KeyDownEvent, win, cx| {
+                if ev.keystroke.key == "escape" {
+                    this.hide_centre(win, cx);
+                    cx.stop_propagation();
+                } else if ev.keystroke.key == "enter" {
+                    if let Some(child) = this.centre.clone() {
+                        let focused = child.read(cx).centre_search.as_ref()
+                            .is_some_and(|field| field.read(cx).focus_handle(cx).is_focused(win));
+                        if focused {
+                            child.update(cx, |desk, cx| desk.find_setting(cx));
+                            cx.stop_propagation();
+                        }
+                    }
+                }
+            })).into_any_element()
     }
 
     fn navigate(&mut self, screen: String, cx: &mut Context<Self>) {
@@ -550,19 +663,22 @@ impl Desk {
 
     fn load(&mut self, screen: String, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else { return };
+        self.request_generation += 1;
+        let generation = self.request_generation;
         self.busy = true;
         cx.notify();
         let filter = self.filter.clone();
         let want = screen.clone();
-        let task = cx.background_executor().spawn(async move { client.screen(&want, &filter, None) });
+        let query = if want == "settings" { self.centre_term.clone() } else { String::new() };
+        let task = cx.background_executor().spawn(async move { client.screen_query(&want, &filter, &query, None) });
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |this, cx| {
+                if this.request_generation != generation { return; }
                 this.busy = false;
                 match res {
                     Ok(Fetched::Changed(doc, tag)) => {
-                        this.etag = tag;
-                        this.apply(doc, screen);
+                        this.sync_screen(doc, tag, screen, cx);
                     }
                     Ok(Fetched::Same) => {}
                     Err(e) => this.error = Some(format!("{e:#}")),
@@ -598,7 +714,7 @@ impl Desk {
                 Ok(job) => job,
                 Err(_) => break,
             };
-            let Some((client, screen, filter, etag)) = job else { continue };
+            let Some((client, screen, filter, etag, generation)) = job else { continue };
             let asked = screen.clone();
             let res = cx
                 .background_executor()
@@ -606,12 +722,11 @@ impl Desk {
                 .await;
             if this
                 .update(cx, |this, cx| {
-                    if this.busy || this.screen != asked {
+                    if this.busy || this.pending.is_some() || this.screen != asked || generation != this.request_generation {
                         return;
                     }
                     if let Ok(Fetched::Changed(doc, tag)) = res {
-                        this.etag = tag;
-                        this.apply(doc, asked);
+                        this.sync_screen(doc, tag, asked, cx);
                         cx.notify();
                     }
                 })
@@ -761,11 +876,29 @@ impl Desk {
         .detach();
     }
 
-    fn poll_job(&self) -> Option<(Client, String, String, Option<String>)> {
+    fn sync_screen(&mut self, mut doc: dsl::Document, tag: Option<String>, asked: String, cx: &App) {
+        self.draft_notice = None;
+        if self.screen == asked && (doc.screen.is_empty() || doc.screen == asked) {
+            if let Some(old) = &self.doc {
+                let (reset, notice) = crate::draft::sync(&old.components, &mut doc.components, |key| {
+                    self.inputs.get(key).map(|input| input.read(cx).value().to_string())
+                });
+                for key in reset {
+                    self.inputs.remove(&key);
+                }
+                self.draft_notice = notice;
+            }
+        }
+        // При ручном возврате исходной цифры нужна новая сверка и без записи сервера.
+        self.etag = if self.draft_notice.is_some() { None } else { tag };
+        self.apply(doc, asked);
+    }
+
+    fn poll_job(&self) -> Option<(Client, String, String, Option<String>, u64)> {
         if self.busy || self.pending.is_some() || !matches!(self.phase, Phase::Ready) {
             return None;
         }
-        Some((self.client.clone()?, self.screen.clone(), self.filter.clone(), self.etag.clone()))
+        Some((self.client.clone()?, self.screen.clone(), self.filter.clone(), self.etag.clone(), self.request_generation))
     }
 
     fn run(
@@ -816,27 +949,56 @@ impl Desk {
             filter: self.filter.clone(),
             params,
         };
+        self.request_generation += 1;
+        let generation = self.request_generation;
         self.busy = true;
         self.pending = None;
         self.error = None;
         cx.notify();
         let current = self.screen.clone();
+        let draft = req.params.keys().any(|k| k.starts_with("_rev.")).then(|| req.params.clone());
         let task = cx.background_executor().spawn(async move { client.action(&req) });
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |this, cx| {
+                if this.request_generation != generation { return; }
                 this.busy = false;
                 match res {
-                    Ok(doc) => {
-                        // форма отправлена: введённое ушло на сервер, поля
-                        // строятся заново по ответу
-                        this.inputs.clear();
-                        this.values.clear();
-                        this.composer = None;
+                    Ok(mut doc) => {
+                        this.draft_notice = None;
+                        if draft.is_some() && this.screen != current {
+                            cx.notify();
+                            return;
+                        }
+                        if let Some(posted) = &draft {
+                            if let Some(old) = &this.doc {
+                                let reset = crate::draft::reconcile(&old.components, &mut doc.components, |key| {
+                                    this.inputs.get(key).map(|input| input.read(cx).value().to_string())
+                                }, posted);
+                                for key in reset {
+                                    this.inputs.remove(&key);
+                                }
+                            }
+                        } else {
+                            this.inputs.clear();
+                            this.values.clear();
+                            this.composer = None;
+                        }
                         this.etag = None;
                         this.apply(doc, current);
                     }
-                    Err(e) => this.error = Some(format!("{e:#}")),
+                    Err(e) => {
+                        let retry = draft.as_ref().and_then(|params| e.downcast_ref::<crate::draft::Conflict>()?.retry(params));
+                        if let Some((message, params)) = retry.filter(|_| this.screen == current) {
+                            let mut action = a;
+                            action.confirm = message;
+                            action.confirm_ok = "Применить мои".into();
+                            action.style = "primary".into();
+                            this.pending = Some(Pending::Confirm { action, params });
+                        } else {
+                            this.error = Some(format!("{e:#}"));
+                        }
+                    }
                 }
                 cx.notify();
             });
@@ -944,7 +1106,7 @@ impl Desk {
                     params.insert(f.name.clone(), on.to_string());
                 }
                 k if text_like(k) => {
-                    params.insert(f.name.clone(), input(&key));
+                    crate::draft::collect(f, input(&key), &mut params);
                 }
                 _ => {
                     params.insert(f.name.clone(), self.values.get(&key).cloned().unwrap_or_default());
@@ -1425,6 +1587,10 @@ impl Desk {
             }
             None => {}
         }
+        if let Some(message) = &self.draft_notice {
+            out.push(div().p(px(12.)).rounded(px(8.)).bg(c(level_bg("info")))
+                .child(text(message, 13., pal::TEXT)).into_any_element());
+        }
         for (msg, level, key) in [(&self.error, "alert", "error"), (&self.info, "info", "info")] {
             if let Some(m) = msg {
                 let k = key;
@@ -1467,6 +1633,11 @@ impl Desk {
         }
         for (i, a) in doc.toolbar_menu.iter().enumerate() {
             toolbar = toolbar.child(self.button(a, format!("toolmenu-{i}"), false, cx));
+        }
+        if self.centre_search.is_none() && has_settings(&doc.screens) {
+            toolbar = toolbar.child(Button::new("centre-open").label("⚙ Настройки")
+                .track_focus(&self.centre_focus)
+                .on_click(cx.listener(|this, _, win, cx| this.show_centre(win, cx))));
         }
         let mut crumb: Option<AnyElement> = None;
         let mut comps: Vec<AnyElement> = Vec::new();
@@ -1554,6 +1725,9 @@ impl Desk {
             main = main.child(
                 div().px(px(28.)).py(px(8.)).border_t_1().border_color(c(pal::BORDER)).child(text(&n.text, 12., pal::MUTED)),
             );
+        }
+        if self.centre_search.is_some() {
+            return main.into_any_element();
         }
         let mut row = h_flex().size_full().child(self.sidebar(doc, cx));
         if !doc.panel.is_empty() {
@@ -1886,7 +2060,9 @@ impl Desk {
 
     fn form(&self, comp: &dsl::Component, path: String, cx: &mut Context<Self>) -> AnyElement {
         let form = form_key(comp, &path);
-        let rows = comp.style == "rows";
+        // В боковой панели и в рабочей области рядом с ней поле занимает
+        // всю строку. Иначе колонка подписи отнимает у ввода 300 пикселей.
+        let rows = form_in_rows(&comp.style, self.centre_open, self.centre_search.is_some());
         let show_more = self.more.contains(&form);
         let hidden = comp.fields.iter().filter(|f| f.more).count();
         let mut col = v_flex().gap(px(12.));
@@ -2166,12 +2342,44 @@ impl Desk {
     }
 }
 
+fn has_settings(screens: &[dsl::Screen]) -> bool {
+    screens.iter().any(|scr| scr.id == "settings" || contains_screen(scr, "settings"))
+}
+
+fn form_in_rows(style: &str, panel_open: bool, inside_panel: bool) -> bool {
+    style == "rows" && !panel_open && !inside_panel
+}
+
+#[cfg(test)]
+mod centre_tests {
+    use super::{dsl, form_in_rows, has_settings};
+
+    #[test]
+    fn form_label_stacks_on_both_sides_of_the_settings_divider() {
+        assert!(form_in_rows("rows", false, false));
+        assert!(!form_in_rows("rows", true, false));
+        assert!(!form_in_rows("rows", false, true));
+        assert!(!form_in_rows("stack", false, false));
+    }
+
+    #[test]
+    fn settings_entry_recognizes_top_level_and_nested_screens() {
+        let settings = dsl::Screen { id: "settings".into(), ..Default::default() };
+        assert!(has_settings(std::slice::from_ref(&settings)));
+        assert!(has_settings(&[dsl::Screen { children: vec![settings], ..Default::default() }]));
+        assert!(!has_settings(&[dsl::Screen { id: "tasks".into(), ..Default::default() }]));
+    }
+}
+
 fn contains_screen(scr: &dsl::Screen, id: &str) -> bool {
     scr.children.iter().any(|ch| ch.id == id || contains_screen(ch, id))
 }
 
 impl Render for Desk {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if std::mem::take(&mut self.centre_requested) {
+            self.show_centre(window, cx);
+        }
         self.ensure_inputs(window, cx);
         let body = match &self.phase {
             Phase::Starting(msg) => v_flex()
@@ -2207,6 +2415,17 @@ impl Render for Desk {
                     .when_some(self.error.clone(), |d, e: String| d.child(text(&e, 12., pal::ALERT)))
                     .into_any_element(),
             },
+        };
+        let body = if let Some(child) = self.centre.as_ref().filter(|_| self.centre_open) {
+            let panel = self.centre_view(child, cx);
+            if window.viewport_size().width < px(1180.) {
+                div().size_full().child(panel).into_any_element()
+            } else {
+                h_flex().size_full().child(div().flex_1().min_w(px(0.)).h_full().child(body))
+                    .child(div().flex_none().w(px(520.)).h_full().child(panel)).into_any_element()
+            }
+        } else {
+            body
         };
         div().size_full().bg(c(pal::BG)).text_color(c(pal::TEXT)).child(body)
     }

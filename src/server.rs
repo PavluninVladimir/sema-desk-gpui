@@ -4,6 +4,8 @@
 //! (`link.rs`), пускает по пропуску, который приложение придумывает при
 //! каждом запуске (SEMA_DESK_TOKEN), а данные держит в своём каталоге.
 
+mod profile;
+
 use crate::api::Client;
 use crate::keystore;
 use crate::link::{self, Endpoint, Link};
@@ -53,6 +55,7 @@ pub fn stop_on_signal() {
 
 pub struct Embedded {
     child: Option<Child>,
+    profile_lock: Option<fs::File>,
     pub at: Endpoint,
     pub token: String,
     /// Связь вышла не той, что выбрана: почему (показывается в окне).
@@ -113,23 +116,35 @@ fn new_token() -> Result<String> {
 /// убили), держит замок каталога: новый Сёма на том же каталоге не
 /// поднимется. Останавливаем его, только если это действительно наш сервер.
 #[cfg(unix)]
-fn stop_stale(data: &Path) {
+fn stop_stale(data: &Path, bin: &Path) {
     let pid_path = data.join(PID_FILE);
     let Ok(text) = fs::read_to_string(&pid_path) else { return };
     let Ok(pid) = text.trim().parse::<i32>() else { return };
-    let alive = unsafe { libc::kill(pid, 0) } == 0;
-    let ours = Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "comm="])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).contains("sema-server"))
-        .unwrap_or(false);
-    if alive && ours {
+    if pid <= 1 {
+        return;
+    }
+    // Старый клиент мог не держать замок. Завершать можно только
+    // осиротевшее ядро с тем же исполняемым файлом и каталогом.
+    let orphan = || {
+        let expected = format!("{} -config {}", bin.display(), data.join("config.yaml").display());
+        Command::new("ps")
+            .args(["-ww", "-p", &pid.to_string(), "-o", "ppid=", "-o", "command="])
+            .output()
+            .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout)
+                .trim().split_once(char::is_whitespace)
+                .is_some_and(|(parent, cmd)| parent == "1" && cmd.trim_start() == expected))
+    };
+    if orphan() {
+        // SAFETY: только положительный PID отдельного процесса, указателей нет.
         unsafe { libc::kill(pid, libc::SIGTERM) };
+        // SAFETY: сигнал 0 только проверяет существование процесса.
+        let running = || unsafe { libc::kill(pid, 0) } == 0;
         let until = Instant::now() + Duration::from_secs(10);
-        while Instant::now() < until && unsafe { libc::kill(pid, 0) } == 0 {
+        while Instant::now() < until && running() {
             std::thread::sleep(Duration::from_millis(100));
         }
-        if unsafe { libc::kill(pid, 0) } == 0 {
+        if running() && orphan() {
+            // SAFETY: принадлежность положительного PID проверена повторно.
             unsafe { libc::kill(pid, libc::SIGKILL) };
         }
     }
@@ -137,7 +152,7 @@ fn stop_stale(data: &Path) {
 }
 
 #[cfg(not(unix))]
-fn stop_stale(_data: &Path) {}
+fn stop_stale(_data: &Path, _bin: &Path) {}
 
 fn log_tail(path: &Path) -> String {
     let Ok(mut f) = fs::File::open(path) else { return String::new() };
@@ -175,7 +190,8 @@ pub fn start() -> Result<Embedded> {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&data, fs::Permissions::from_mode(0o700));
     }
-    stop_stale(&data);
+    let profile_lock = profile::acquire(&data)?;
+    stop_stale(&data, &bin);
     // ключ берётся один раз: при первом запуске он заводится здесь, и
     // фраза восстановления не должна потеряться на повторной попытке
     let key = keystore::key()?;
@@ -213,6 +229,7 @@ pub fn start() -> Result<Embedded> {
         }
         Err(Fail::Exited(e)) | Err(Fail::Other(e)) => return Err(e),
     };
+    emb.profile_lock = Some(profile_lock);
     emb.fresh_phrase = fresh;
     emb.note = note;
     Ok(emb)
@@ -258,6 +275,7 @@ fn launch(bin: &Path, data: &Path, key: &str, at: Endpoint) -> std::result::Resu
     }
     let mut emb = Embedded {
         child: Some(child),
+        profile_lock: None,
         at: at.clone(),
         token: token.clone(),
         note: None,
@@ -270,8 +288,11 @@ fn launch(bin: &Path, data: &Path, key: &str, at: Endpoint) -> std::result::Resu
     loop {
         if let Some(child) = emb.child.as_mut() {
             if let Some(status) = child.try_wait()? {
+                // try_wait уже забрал процесс. В stop больше
+                // нечего ждать, поэтому очищаем его PID до запасного запуска.
                 emb.child = None;
                 CHILD.store(0, Ordering::SeqCst);
+                let _ = fs::remove_file(data.join(PID_FILE));
                 return Err(Fail::Exited(anyhow!(
                     "Сёма остановился при запуске ({status}).\n{}\nЖурнал: {}",
                     log_tail(&log_path),
@@ -296,6 +317,8 @@ impl Embedded {
     /// Чистая остановка: сначала просьба (SIGTERM — сервер закрывает базу),
     /// через восемь секунд — принудительно.
     pub fn stop(&mut self) {
+        // Оставляем файл на месте. Дескриптор освободится после остановки ядра.
+        let _profile_lock = self.profile_lock.take();
         let Some(mut child) = self.child.take() else { return };
         CHILD.store(0, Ordering::SeqCst);
         #[cfg(unix)]
@@ -321,3 +344,6 @@ impl Drop for Embedded {
         self.stop();
     }
 }
+
+#[cfg(test)]
+mod workspace_launch;

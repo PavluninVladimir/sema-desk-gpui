@@ -168,6 +168,7 @@ pub struct Field {
     pub label: String,
     pub hint: String,
     pub value: String,
+    pub revision: String,
     pub disabled: Vec<String>,
     pub group: String,
     pub more: bool,
