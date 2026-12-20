@@ -246,6 +246,20 @@ mod unix {
         Ok(Some(d))
     }
 
+    /// Срок на чтение или запись. macOS отвечает EINVAL, если сервер уже
+    /// закрыл соединение: ответ к этому времени целиком лежит в сокете, и
+    /// без срока чтение не зависнет — оно отдаст ответ и конец, а запись
+    /// получит EPIPE. Без этого ответ сервера, закрывшего соединение сразу
+    /// после ответа, изредка становился ошибкой «Invalid argument».
+    pub(super) fn set_timeout(r: io::Result<()>) -> io::Result<()> {
+        match r {
+            Err(e) if e.raw_os_error() == Some(EINVAL) => Ok(()),
+            r => r,
+        }
+    }
+
+    const EINVAL: i32 = 22; // одинаков на macOS и Linux
+
     fn io_err(e: io::Error, t: NextTimeout) -> Error {
         match e.kind() {
             io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => Error::Timeout(t.reason),
@@ -260,14 +274,14 @@ mod unix {
 
         fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), Error> {
             let t = timeout.for_write();
-            self.stream.0.set_write_timeout(left(t)?)?;
+            set_timeout(self.stream.0.set_write_timeout(left(t)?))?;
             let out = &self.buffers.output()[..amount];
             (&self.stream.0).write_all(out).map_err(|e| io_err(e, t))
         }
 
         fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, Error> {
             let t = timeout.for_read();
-            self.stream.0.set_read_timeout(left(t)?)?;
+            set_timeout(self.stream.0.set_read_timeout(left(t)?))?;
             let input = self.buffers.input_append_buf();
             let n = loop {
                 match (&self.stream.0).read(input) {
@@ -347,5 +361,23 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         assert!(client.health().is_err(), "сокета нет, а клиент ответил");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Сервер ответил и закрыл соединение раньше, чем клиент поставил срок
+    /// чтения. macOS на такой сокет отвечает EINVAL; ответ при этом цел и
+    /// должен быть прочитан. Раньше это роняло `client_over_socket` через
+    /// раз и выпуск Sema Desk 20 декабря 2026.
+    #[test]
+    fn timeout_on_closed_peer_keeps_answer() {
+        use std::io::Read;
+        use std::os::unix::net::UnixStream;
+        let (mut a, mut b) = UnixStream::pair().unwrap();
+        b.write_all(b"HTTP/1.1 200 OK\r\n\r\n").unwrap();
+        drop(b);
+        super::unix::set_timeout(a.set_read_timeout(Some(std::time::Duration::from_secs(2)))).unwrap();
+        let mut got = String::new();
+        a.read_to_string(&mut got).unwrap();
+        assert_eq!(got, "HTTP/1.1 200 OK\r\n\r\n");
+        assert!(super::unix::set_timeout(Err(std::io::Error::from_raw_os_error(2))).is_err(), "чужая ошибка проглочена");
     }
 }
