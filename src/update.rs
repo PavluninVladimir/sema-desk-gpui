@@ -77,8 +77,28 @@ pub struct Release {
 impl Release {
     /// Можно ли поставить этот выпуск самому, без браузера.
     pub fn installable(&self) -> bool {
-        cfg!(target_os = "macos") && self.archive.is_some() && self.sums.is_some() && current_bundle().is_ok()
+        cfg!(target_os = "macos")
+            && self.archive.is_some()
+            && self.sums.is_some()
+            && current_bundle().is_ok_and(|b| !is_translocated(&b))
     }
+}
+
+/// Приложение, скачанное браузером и открытое на месте («Загрузки», образ
+/// диска), macOS запускает из временной копии только для чтения
+/// (App Translocation): рядом с ней не скачать новое, на её место не
+/// поставить. Перенос в «Программы» Finder'ом снимает это.
+pub fn translocated() -> bool {
+    current_bundle().is_ok_and(|b| is_translocated(&b))
+}
+
+/// Что сказать человеку про запуск из временной копии.
+pub const MOVE_TO_APPLICATIONS: &str =
+    "Sema Desk открыт на месте из «Загрузок», и macOS запустил его из копии только для чтения — \
+     перенесите SemaDesk.app в «Программы» и откройте оттуда, тогда обновления будут ставиться сами";
+
+fn is_translocated(bundle: &Path) -> bool {
+    bundle.components().any(|c| c.as_os_str() == "AppTranslocation")
 }
 
 fn agent() -> ureq::Agent {
@@ -214,6 +234,9 @@ pub fn stage(r: &Release) -> Result<Staged> {
         bail!("в выпуске {} нет {} или SHA256SUMS", r.version, asset_name());
     };
     let bundle = current_bundle()?;
+    if is_translocated(&bundle) {
+        bail!("{MOVE_TO_APPLICATIONS}");
+    }
     let parent = bundle.parent().ok_or_else(|| anyhow!("у приложения нет папки"))?;
     let stage = parent.join(".SemaDesk-update");
     if stage.exists() {
@@ -324,5 +347,14 @@ mod tests {
     #[test]
     fn archive_is_not_the_menubar_release() {
         assert_ne!(asset_name(), "sema-desk.zip");
+    }
+
+    #[test]
+    fn translocated_copy_is_recognized() {
+        assert!(is_translocated(Path::new(
+            "/private/var/folders/q7/x/T/AppTranslocation/E504C339/d/SemaDesk.app"
+        )));
+        assert!(!is_translocated(Path::new("/Applications/SemaDesk.app")));
+        assert!(!is_translocated(Path::new("/Users/me/Downloads/SemaDesk.app")));
     }
 }

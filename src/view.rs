@@ -156,6 +156,10 @@ pub struct Desk {
     update_error: Option<String>,
     /// Выпуск, отложенный кнопкой «Позже»: до следующего не напоминать.
     update_later: Option<String>,
+    /// Идёт проверка, начатая из меню.
+    update_checking: bool,
+    /// Итог последней проверки: Ok — GitHub ответил, Err — почему нет.
+    update_last: Option<Result<(), String>>,
     /// Опрос экрана и проверка выпусков запущены (один раз на окно).
     watching: bool,
     /// Связь со встроенным Сёмой в этом запуске — подпись внизу меню.
@@ -167,6 +171,107 @@ pub struct Desk {
 struct DeskHandle(WeakEntity<Desk>);
 
 impl Global for DeskHandle {}
+
+/// Обновление в меню «Сёма». Меню перестраивает `set_menus`, а его зовут и
+/// изнутри обработчиков окна (смена связи) — читать само окно оттуда нельзя,
+/// поэтому окно кладёт сюда копию своего состояния при каждой перемене.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct UpdateMenu {
+    /// Вышедший выпуск новее этой сборки.
+    pub version: Option<String>,
+    /// Ставится ли он сам, без браузера.
+    pub installable: bool,
+    /// Скачивается и ставится.
+    pub busy: bool,
+    /// Идёт проверка, начатая из меню.
+    pub checking: bool,
+    /// Итог последней проверки: Ok — GitHub ответил, Err — почему нет.
+    pub last: Option<Result<(), String>>,
+    /// Почему не встал выпуск, поставленный в этом запуске.
+    pub failed: Option<String>,
+    /// Запущен из временной копии macOS: само не обновится.
+    pub translocated: bool,
+}
+
+impl Global for UpdateMenu {}
+
+/// Что делает строка меню обновления.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum UpdAct {
+    Check,
+    Install,
+    /// Только надпись: строка серая.
+    Info,
+}
+
+pub fn update_menu(cx: &App) -> UpdateMenu {
+    cx.try_global::<UpdateMenu>().cloned().unwrap_or_default()
+}
+
+/// Строки обновления в меню «Сёма», сверху вниз.
+pub fn update_lines(st: &UpdateMenu, current: &str) -> Vec<(String, UpdAct)> {
+    let mut out = Vec::new();
+    let head = if st.version.is_none() && st.last == Some(Ok(())) {
+        format!("Sema Desk {current} — последняя версия")
+    } else {
+        format!("Sema Desk {current}")
+    };
+    out.push((head, UpdAct::Info));
+    if let Some(v) = &st.version {
+        if st.busy {
+            out.push((format!("Ставлю Sema Desk {v}…"), UpdAct::Info));
+        } else if st.installable {
+            out.push((format!("Обновить до {v} и перезапустить"), UpdAct::Install));
+        } else {
+            out.push((format!("Открыть страницу выпуска {v}"), UpdAct::Install));
+        }
+    }
+    if let Some(e) = &st.failed {
+        out.push((format!("Не встал: {}", short(e)), UpdAct::Info));
+    }
+    if st.translocated {
+        out.push(("Перенесите SemaDesk.app в «Программы» — отсюда не обновится".into(), UpdAct::Info));
+    }
+    if st.checking {
+        out.push(("Проверяю обновления…".into(), UpdAct::Info));
+    } else if !st.busy {
+        out.push(("Проверить обновления…".into(), UpdAct::Check));
+    }
+    if let Some(Err(e)) = &st.last {
+        out.push((format!("Не проверилось: {}", short(e)), UpdAct::Info));
+    }
+    out
+}
+
+/// Строка меню — одна строка: первая часть ошибки, не длиннее 60 знаков.
+fn short(e: &str) -> String {
+    let first = e.split([':', '\n']).next().unwrap_or(e).trim();
+    let mut out: String = first.chars().take(60).collect();
+    if first.chars().count() > 60 {
+        out.push('…');
+    }
+    out
+}
+
+/// «Проверить обновления…» из меню.
+pub fn check_update(cx: &mut App) {
+    let Some(handle) = cx.try_global::<DeskHandle>().map(|h| h.0.clone()) else { return };
+    let _ = handle.update(cx, |desk, cx| desk.check_update_now(cx));
+}
+
+/// «Обновить до …» из меню: поставить сам или открыть страницу выпуска.
+pub fn install_update(cx: &mut App) {
+    let Some(handle) = cx.try_global::<DeskHandle>().map(|h| h.0.clone()) else { return };
+    let _ = handle.update(cx, |desk, cx| {
+        let Some(r) = desk.update.clone() else { return };
+        if r.installable() {
+            desk.update_later = None;
+            desk.install_update(cx);
+        } else {
+            open_path(&r.page);
+        }
+    });
+}
 
 /// «Связь с Сёмой: …» из меню: запомнить выбор и перезапустить встроенного
 /// Сёму на новой связи.
@@ -190,6 +295,13 @@ impl Desk {
             async {}
         });
         cx.set_global(DeskHandle(cx.weak_entity()));
+        // Выпуски проверяются и тогда, когда встроенный Сёма не поднялся:
+        // новая версия бывает ровно тем, что чинит запуск.
+        Self::start_update_watch(cx);
+        if crate::update::translocated() {
+            cx.set_global(UpdateMenu { translocated: true, ..Default::default() });
+            crate::set_menus(cx);
+        }
         let task = cx.background_executor().spawn(async move { crate::server::start() });
         cx.spawn(async move |this, cx| {
             let res = task.await;
@@ -220,6 +332,8 @@ impl Desk {
             update_busy: false,
             update_error: None,
             update_later: None,
+            update_checking: false,
+            update_last: None,
             watching: false,
             link_label: String::new(),
             _quit: Some(quit),
@@ -246,12 +360,11 @@ impl Desk {
                 self.navigate(first, cx);
                 self.info = note;
                 crate::update::mark_started();
-                // после смены связи сервер новый, а опрос и проверка выпусков
-                // те же: второй круг опроса удвоил бы запросы
+                // после смены связи сервер новый, а опрос тот же: второй
+                // круг опроса удвоил бы запросы (выпуски проверяются с окна)
                 if !self.watching {
                     self.watching = true;
                     self.start_poll(cx);
-                    self.start_update_watch(cx);
                 }
             }
             Err(e) => self.phase = Phase::Failed(format!("{e:#}")),
@@ -424,8 +537,9 @@ impl Desk {
     }
 
     /// Выпуски Sema Desk на GitHub: первая проверка через минуту после
-    /// запуска, дальше раз в шесть часов. Ставит человек кнопкой.
-    fn start_update_watch(&mut self, cx: &mut Context<Self>) {
+    /// запуска, дальше раз в шесть часов. Ставит человек кнопкой на полосе
+    /// или пунктом меню «Сёма»; «Проверить обновления…» — не дожидаясь.
+    fn start_update_watch(cx: &mut Context<Self>) {
         let first = if std::env::var("SEMA_DESK_UPDATE_URL").is_ok_and(|v| !v.is_empty()) { 3 } else { 60 };
         cx.spawn(async move |this, cx| {
             let mut wait = Duration::from_secs(first);
@@ -433,21 +547,7 @@ impl Desk {
                 cx.background_executor().timer(wait).await;
                 wait = Duration::from_secs(6 * 3600);
                 let res = cx.background_executor().spawn(async move { crate::update::check() }).await;
-                let alive = this.update(cx, |this, cx| {
-                    match res {
-                        Ok(Some(r)) => {
-                            let go = crate::update::auto() && r.installable() && !this.update_busy;
-                            this.update = Some(r);
-                            if go {
-                                this.install_update(cx);
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(e) => eprintln!("Sema Desk: проверка обновлений: {e:#}"),
-                    }
-                    cx.notify();
-                });
-                if alive.is_err() {
+                if this.update(cx, |this, cx| this.got_release(res, cx)).is_err() {
                     break;
                 }
             }
@@ -455,10 +555,74 @@ impl Desk {
         .detach();
     }
 
+    /// «Проверить обновления…»: сразу, и отложенный «Позже» выпуск снова виден.
+    fn check_update_now(&mut self, cx: &mut Context<Self>) {
+        if self.update_checking || self.update_busy {
+            return;
+        }
+        self.update_checking = true;
+        self.update_later = None;
+        self.sync_update_menu(cx);
+        let task = cx.background_executor().spawn(async move { crate::update::check() });
+        cx.spawn(async move |this, cx| {
+            let res = task.await;
+            let _ = this.update(cx, |this, cx| {
+                this.update_checking = false;
+                this.got_release(res, cx);
+            });
+        })
+        .detach();
+    }
+
+    fn got_release(&mut self, res: anyhow::Result<Option<crate::update::Release>>, cx: &mut Context<Self>) {
+        match res {
+            Ok(Some(r)) => {
+                let go = crate::update::auto() && r.installable() && !self.update_busy;
+                self.update = Some(r);
+                self.update_last = Some(Ok(()));
+                if go {
+                    self.install_update(cx);
+                }
+            }
+            Ok(None) => {
+                self.update = None;
+                self.update_last = Some(Ok(()));
+            }
+            Err(e) => {
+                eprintln!("Sema Desk: проверка обновлений: {e:#}");
+                self.update_last = Some(Err(format!("{e:#}")));
+            }
+        }
+        self.sync_update_menu(cx);
+        cx.notify();
+    }
+
+    /// Положить состояние обновления для меню и перестроить меню, если оно
+    /// изменилось.
+    fn sync_update_menu(&self, cx: &mut Context<Self>) {
+        let st = UpdateMenu {
+            version: self.update.as_ref().map(|r| r.version.clone()),
+            installable: self.update.as_ref().is_some_and(|r| r.installable()),
+            busy: self.update_busy,
+            checking: self.update_checking,
+            last: self.update_last.clone(),
+            failed: self.update_error.clone(),
+            translocated: crate::update::translocated(),
+        };
+        if cx.try_global::<UpdateMenu>() != Some(&st) {
+            cx.set_global(st);
+            crate::set_menus(cx);
+        }
+    }
+
     fn install_update(&mut self, cx: &mut Context<Self>) {
         let Some(r) = self.update.clone() else { return };
+        if self.update_busy {
+            return;
+        }
         self.update_busy = true;
         self.update_error = None;
+        self.sync_update_menu(cx);
         cx.notify();
         let task = cx.background_executor().spawn(async move { crate::update::stage(&r) });
         cx.spawn(async move |this, cx| {
@@ -470,6 +634,7 @@ impl Desk {
                     Err(e) => {
                         this.update_busy = false;
                         this.update_error = Some(format!("{e:#}"));
+                        this.sync_update_menu(cx);
                         cx.notify();
                     }
                 }
@@ -1022,6 +1187,12 @@ impl Desk {
         if let Some(r) = self.update.clone().filter(|r| self.update_later.as_ref() != Some(&r.version)) {
             let msg = match &self.update_error {
                 Some(e) => format!("Sema Desk {} не встал: {e}", r.version),
+                None if crate::update::translocated() => format!(
+                    "Есть Sema Desk {} — у вас {}. {}.",
+                    r.version,
+                    crate::update::VERSION,
+                    crate::update::MOVE_TO_APPLICATIONS
+                ),
                 None => format!(
                     "Есть Sema Desk {} — у вас {}. Сёма внутри обновится вместе с приложением, данные останутся на месте.",
                     r.version,
@@ -1060,6 +1231,7 @@ impl Desk {
                         cx.listener(move |this, _, _, cx| {
                             this.update_later = Some(later.clone());
                             this.update_error = None;
+                            this.sync_update_menu(cx);
                             cx.notify();
                         }),
                     ))
@@ -1919,5 +2091,82 @@ impl Render for Desk {
             },
         };
         div().size_full().bg(c(pal::BG)).text_color(c(pal::TEXT)).child(body)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Не `super::*`: вместе с gpui_kit пришёл бы его `test`, и `#[test]`
+    // стал бы чужим макросом.
+    use super::{update_lines, UpdAct, UpdateMenu};
+
+    fn acts(st: &UpdateMenu) -> Vec<(String, UpdAct)> {
+        update_lines(st, "1.0.6")
+    }
+
+    #[test]
+    fn menu_always_offers_check() {
+        let lines = acts(&UpdateMenu::default());
+        assert_eq!(lines[0], ("Sema Desk 1.0.6".into(), UpdAct::Info));
+        assert_eq!(lines[1], ("Проверить обновления…".into(), UpdAct::Check));
+        assert_eq!(lines.len(), 2);
+    }
+
+    #[test]
+    fn menu_says_latest_after_clean_check() {
+        let st = UpdateMenu { last: Some(Ok(())), ..Default::default() };
+        assert_eq!(acts(&st)[0].0, "Sema Desk 1.0.6 — последняя версия");
+    }
+
+    #[test]
+    fn menu_offers_install_for_newer_release() {
+        let st = UpdateMenu {
+            version: Some("1.0.7".into()),
+            installable: true,
+            last: Some(Ok(())),
+            ..Default::default()
+        };
+        let lines = acts(&st);
+        assert_eq!(lines[0].0, "Sema Desk 1.0.6");
+        assert_eq!(lines[1], ("Обновить до 1.0.7 и перезапустить".into(), UpdAct::Install));
+        assert_eq!(lines[2].1, UpdAct::Check);
+    }
+
+    #[test]
+    fn menu_without_self_install_opens_page() {
+        let st = UpdateMenu { version: Some("1.0.7".into()), ..Default::default() };
+        assert_eq!(acts(&st)[1], ("Открыть страницу выпуска 1.0.7".into(), UpdAct::Install));
+    }
+
+    #[test]
+    fn menu_while_installing_has_no_actions() {
+        let st = UpdateMenu { version: Some("1.0.7".into()), installable: true, busy: true, ..Default::default() };
+        let lines = acts(&st);
+        assert!(lines.iter().all(|(_, a)| *a == UpdAct::Info), "{lines:?}");
+        assert_eq!(lines[1].0, "Ставлю Sema Desk 1.0.7…");
+    }
+
+    #[test]
+    fn menu_tells_to_move_translocated_app() {
+        let st = UpdateMenu { translocated: true, ..Default::default() };
+        let lines = acts(&st);
+        assert!(lines.iter().any(|(l, a)| l.contains("в «Программы»") && *a == UpdAct::Info), "{lines:?}");
+        assert!(lines.iter().any(|(_, a)| *a == UpdAct::Check), "проверять можно и отсюда: {lines:?}");
+    }
+
+    #[test]
+    fn menu_shows_short_errors() {
+        let st = UpdateMenu {
+            checking: true,
+            last: Some(Err("GitHub не ответил: io: timed out".into())),
+            failed: Some("подпись не сошлась\nподробности".into()),
+            version: Some("1.0.7".into()),
+            installable: true,
+            ..Default::default()
+        };
+        let labels: Vec<String> = acts(&st).into_iter().map(|(l, _)| l).collect();
+        assert!(labels.contains(&"Не встал: подпись не сошлась".to_string()), "{labels:?}");
+        assert!(labels.contains(&"Проверяю обновления…".to_string()), "{labels:?}");
+        assert!(labels.contains(&"Не проверилось: GitHub не ответил".to_string()), "{labels:?}");
     }
 }
