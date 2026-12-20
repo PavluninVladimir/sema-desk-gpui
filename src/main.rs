@@ -17,7 +17,10 @@ use gpui_kit::*;
 // UpdateInfo — строка меню без обработчика: macOS спрашивает, доступно ли
 // действие, и такую строку рисует серой. Флаг `disabled` у пункта gpui на
 // macOS не читает — доступность решает только наличие обработчика.
-actions!(sema_desk, [Quit, LinkSocket, LinkPort, CheckUpdate, InstallUpdate, UpdateInfo]);
+actions!(
+    sema_desk,
+    [Quit, LinkSocket, LinkPort, CheckUpdate, InstallUpdate, UpdateInfo, About, OpenSettings, Hide, HideOthers, ShowAll]
+);
 
 fn main() {
     // `--version` отвечает до окна: так установщик обновления проверяет, что
@@ -30,7 +33,17 @@ fn main() {
     gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(|cx: &mut App| {
         gpui_kit::init(cx);
         cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
-        cx.bind_keys([KeyBinding::new("cmd-q", Quit, None)]);
+        cx.on_action(|_: &About, cx: &mut App| view::about(cx));
+        cx.on_action(|_: &OpenSettings, cx: &mut App| view::open_settings(cx));
+        cx.on_action(|_: &Hide, cx: &mut App| cx.hide());
+        cx.on_action(|_: &HideOthers, cx: &mut App| cx.hide_other_apps());
+        cx.on_action(|_: &ShowAll, cx: &mut App| cx.unhide_other_apps());
+        cx.bind_keys([
+            KeyBinding::new("cmd-q", Quit, None),
+            KeyBinding::new("cmd-,", OpenSettings, None),
+            KeyBinding::new("cmd-h", Hide, None),
+            KeyBinding::new("alt-cmd-h", HideOthers, None),
+        ]);
         cx.on_action(|_: &LinkSocket, cx: &mut App| view::switch_link(link::Link::Socket, cx));
         cx.on_action(|_: &LinkPort, cx: &mut App| view::switch_link(link::Link::Port, cx));
         cx.on_action(|_: &CheckUpdate, cx: &mut App| view::check_update(cx));
@@ -54,26 +67,39 @@ fn main() {
     });
 }
 
-/// Меню «Сёма». Галочка стоит у связи, выбранной для следующих запусков;
-/// переменная SEMA_DESK_LINK сильнее меню, и тогда пунктов связи нет.
-/// Обновление здесь же: номер этой сборки, «Проверить обновления…» и, когда
-/// вышел выпуск новее, «Обновить до …» — полоса в окне видна не всегда
-/// (Сёма ещё не поднялся или не запустился вовсе), а меню есть всегда.
+/// Меню «Сёма» — как у любого приложения macOS: «О программе», обновления,
+/// «Настройки», «Службы», «Скрыть» и «Выйти». Связь со встроенным Сёмой —
+/// подменю; галочка стоит у связи, выбранной для следующих запусков, а
+/// переменная SEMA_DESK_LINK сильнее меню, и тогда подменю нет. Обновление
+/// здесь потому, что полоса в окне видна не всегда (Сёма ещё не поднялся
+/// или не запустился вовсе), а меню есть всегда.
 pub fn set_menus(cx: &mut App) {
-    let mut items = Vec::new();
-    for (label, act) in view::update_lines(&view::update_menu(cx), update::VERSION) {
+    let mut items = vec![MenuItem::action("О программе Сёма", About)];
+    for (label, act) in view::update_lines(&view::update_menu(cx)) {
         items.push(match act {
             view::UpdAct::Check => MenuItem::action(label, CheckUpdate),
             view::UpdAct::Install => MenuItem::action(label, InstallUpdate),
             view::UpdAct::Info => MenuItem::action(label, UpdateInfo).disabled(true),
         });
     }
+    items.push(MenuItem::action("Настройки", OpenSettings));
     items.push(MenuItem::separator());
     #[cfg(unix)]
     if !link::forced() {
         let now = server::data_dir().map(|d| link::chosen(&d)).ok();
-        items.push(MenuItem::action("Связь с Сёмой: файл-сокет", LinkSocket).checked(now == Some(link::Link::Socket)));
-        items.push(MenuItem::action("Связь с Сёмой: порт 127.0.0.1", LinkPort).checked(now == Some(link::Link::Port)));
+        items.push(MenuItem::submenu(Menu::new("Связь с Сёмой").items([
+            MenuItem::action("Файл-сокет", LinkSocket).checked(now == Some(link::Link::Socket)),
+            MenuItem::action("Порт 127.0.0.1", LinkPort).checked(now == Some(link::Link::Port)),
+        ])));
+        items.push(MenuItem::separator());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        items.push(MenuItem::os_submenu("Службы", SystemMenuType::Services));
+        items.push(MenuItem::separator());
+        items.push(MenuItem::action("Скрыть Сёму", Hide));
+        items.push(MenuItem::action("Скрыть остальные", HideOthers));
+        items.push(MenuItem::action("Показать все", ShowAll));
         items.push(MenuItem::separator());
     }
     items.push(MenuItem::action("Выйти из Сёмы", Quit));

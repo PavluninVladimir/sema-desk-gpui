@@ -158,8 +158,8 @@ pub struct Desk {
     update_later: Option<String>,
     /// Идёт проверка, начатая из меню.
     update_checking: bool,
-    /// Итог последней проверки: Ok — GitHub ответил, Err — почему нет.
-    update_last: Option<Result<(), String>>,
+    /// Проверку начал человек: итог сказать окном.
+    update_asked: bool,
     /// Опрос экрана и проверка выпусков запущены (один раз на окно).
     watching: bool,
     /// Связь со встроенным Сёмой в этом запуске — подпись внизу меню.
@@ -185,12 +185,6 @@ pub struct UpdateMenu {
     pub busy: bool,
     /// Идёт проверка, начатая из меню.
     pub checking: bool,
-    /// Итог последней проверки: Ok — GitHub ответил, Err — почему нет.
-    pub last: Option<Result<(), String>>,
-    /// Почему не встал выпуск, поставленный в этом запуске.
-    pub failed: Option<String>,
-    /// Запущен из временной копии macOS: само не обновится.
-    pub translocated: bool,
 }
 
 impl Global for UpdateMenu {}
@@ -208,15 +202,16 @@ pub fn update_menu(cx: &App) -> UpdateMenu {
     cx.try_global::<UpdateMenu>().cloned().unwrap_or_default()
 }
 
-/// Строки обновления в меню «Сёма», сверху вниз.
-pub fn update_lines(st: &UpdateMenu, current: &str) -> Vec<(String, UpdAct)> {
+/// Строки обновления в меню «Сёма», сверху вниз. Итог проверки, причины
+/// отказов и просьба перенести приложение — в окне вопроса, а не серыми
+/// строками меню: так делают все приложения macOS.
+pub fn update_lines(st: &UpdateMenu) -> Vec<(String, UpdAct)> {
     let mut out = Vec::new();
-    let head = if st.version.is_none() && st.last == Some(Ok(())) {
-        format!("Sema Desk {current} — последняя версия")
-    } else {
-        format!("Sema Desk {current}")
-    };
-    out.push((head, UpdAct::Info));
+    if st.checking {
+        out.push(("Проверяю обновления…".into(), UpdAct::Info));
+    } else if !st.busy {
+        out.push(("Проверить обновления…".into(), UpdAct::Check));
+    }
     if let Some(v) = &st.version {
         if st.busy {
             out.push((format!("Ставлю Sema Desk {v}…"), UpdAct::Info));
@@ -226,37 +221,133 @@ pub fn update_lines(st: &UpdateMenu, current: &str) -> Vec<(String, UpdAct)> {
             out.push((format!("Открыть страницу выпуска {v}"), UpdAct::Install));
         }
     }
-    if let Some(e) = &st.failed {
-        out.push((format!("Не встал: {}", short(e)), UpdAct::Info));
+    out
+}
+
+/// Окно вопроса над окном Сёмы; ответ — номер кнопки. Окна нет — молчим.
+/// Действие из меню приходит, пока gpui держит окно у себя (обновить его в
+/// этот миг нельзя, `update` отвечает ошибкой), поэтому вопрос задаётся
+/// после текущего действия — через `defer`.
+fn ask(
+    cx: &mut App,
+    level: PromptLevel,
+    message: String,
+    detail: String,
+    answers: &'static [&'static str],
+    then: impl FnOnce(usize, &mut App) + 'static,
+) {
+    cx.defer(move |cx| {
+        let Some(win) = cx.windows().into_iter().next() else { return };
+        let rx = win.update(cx, |_, window, cx| {
+            window.activate_window();
+            window.prompt(level, &message, Some(&detail), answers, cx)
+        });
+        let Ok(rx) = rx else {
+            eprintln!("Sema Desk: окно занято, вопрос «{message}» не показан");
+            return;
+        };
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            if let Ok(i) = rx.await {
+                cx.update(|cx| then(i, cx));
+            }
+        })
+        .detach();
+    });
+}
+
+/// «О программе Сёма»: номера приложения и встроенного Сёмы.
+pub fn about(cx: &mut App) {
+    let server = cx
+        .try_global::<DeskHandle>()
+        .and_then(|h| h.0.upgrade())
+        .map(|d| d.read(cx).server_version.clone())
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| "не запущен".into());
+    let detail = about_text(crate::update::VERSION, &server);
+    ask(cx, PromptLevel::Info, "Сёма".into(), detail, &["Готово", "Проверить обновления"], |i, cx| {
+        if i == 1 {
+            check_update(cx);
+        }
+    });
+}
+
+fn about_text(desk: &str, server: &str) -> String {
+    format!(
+        "Sema Desk {desk}\nSema Server {server}\n\nНастольное приложение Сёмы: окно на GPUI, внутри — полноценный Sema Server."
+    )
+}
+
+/// «Настройки» (⌘,): экран настроек Сёмы в окне.
+pub fn open_settings(cx: &mut App) {
+    let Some(handle) = cx.try_global::<DeskHandle>().map(|h| h.0.clone()) else { return };
+    if let Some(win) = cx.windows().into_iter().next() {
+        let _ = win.update(cx, |_, window, _| window.activate_window());
     }
-    if st.translocated {
-        out.push(("Перенесите SemaDesk.app в «Программы» — отсюда не обновится".into(), UpdAct::Info));
-    }
-    if st.checking {
-        out.push(("Проверяю обновления…".into(), UpdAct::Info));
-    } else if !st.busy {
-        out.push(("Проверить обновления…".into(), UpdAct::Check));
-    }
-    if let Some(Err(e)) = &st.last {
-        out.push((format!("Не проверилось: {}", short(e)), UpdAct::Info));
+    let _ = handle.update(cx, |desk, cx| {
+        if matches!(desk.phase, Phase::Ready) {
+            desk.navigate("settings".into(), cx);
+        }
+    });
+}
+
+/// Первая часть ошибки, не длиннее 80 знаков: в окне вопроса цепочка
+/// причин целиком не нужна, она есть в журнале.
+fn short(e: &str) -> String {
+    let first = e.split([':', '\n']).next().unwrap_or(e).trim();
+    let mut out: String = first.chars().take(80).collect();
+    if first.chars().count() > 80 {
+        out.push('…');
     }
     out
 }
 
-/// Строка меню — одна строка: первая часть ошибки, не длиннее 60 знаков.
-fn short(e: &str) -> String {
-    let first = e.split([':', '\n']).next().unwrap_or(e).trim();
-    let mut out: String = first.chars().take(60).collect();
-    if first.chars().count() > 60 {
-        out.push('…');
+/// Что сказать после проверки, начатой человеком.
+#[derive(Debug, PartialEq)]
+pub enum CheckSay {
+    Install { message: String, detail: String },
+    Page { message: String, detail: String },
+    Latest { message: String, detail: String },
+    Failed { message: String, detail: String },
+}
+
+pub fn check_say(found: &Result<Option<(String, bool)>, String>, current: &str, translocated: bool) -> CheckSay {
+    match found {
+        Ok(Some((v, true))) => CheckSay::Install {
+            message: format!("Есть Sema Desk {v}"),
+            detail: format!("У вас {current}. Сёма внутри обновится вместе с приложением, данные останутся на месте."),
+        },
+        Ok(Some((v, false))) => CheckSay::Page {
+            message: format!("Есть Sema Desk {v}"),
+            detail: if translocated {
+                format!("У вас {current}. {}.", crate::update::MOVE_TO_APPLICATIONS)
+            } else {
+                format!("У вас {current}. Эта сборка сама не обновляется — новая лежит на странице выпуска.")
+            },
+        },
+        Ok(None) => CheckSay::Latest {
+            message: "У вас последняя версия".into(),
+            detail: format!("Sema Desk {current}."),
+        },
+        Err(e) => CheckSay::Failed {
+            message: "Не удалось проверить обновления".into(),
+            detail: format!("{}. Попробуйте позже.", short(e)),
+        },
     }
-    out
 }
 
 /// «Проверить обновления…» из меню.
 pub fn check_update(cx: &mut App) {
     let Some(handle) = cx.try_global::<DeskHandle>().map(|h| h.0.clone()) else { return };
     let _ = handle.update(cx, |desk, cx| desk.check_update_now(cx));
+}
+
+/// «Позже» в окне вопроса — как кнопка «Позже» на полосе.
+fn postpone_update(version: Option<String>, cx: &mut App) {
+    let Some(handle) = cx.try_global::<DeskHandle>().map(|h| h.0.clone()) else { return };
+    let _ = handle.update(cx, |desk, cx| {
+        desk.update_later = version;
+        cx.notify();
+    });
 }
 
 /// «Обновить до …» из меню: поставить сам или открыть страницу выпуска.
@@ -298,10 +389,6 @@ impl Desk {
         // Выпуски проверяются и тогда, когда встроенный Сёма не поднялся:
         // новая версия бывает ровно тем, что чинит запуск.
         Self::start_update_watch(cx);
-        if crate::update::translocated() {
-            cx.set_global(UpdateMenu { translocated: true, ..Default::default() });
-            crate::set_menus(cx);
-        }
         let task = cx.background_executor().spawn(async move { crate::server::start() });
         cx.spawn(async move |this, cx| {
             let res = task.await;
@@ -333,7 +420,7 @@ impl Desk {
             update_error: None,
             update_later: None,
             update_checking: false,
-            update_last: None,
+            update_asked: false,
             watching: false,
             link_label: String::new(),
             _quit: Some(quit),
@@ -560,6 +647,7 @@ impl Desk {
         if self.update_checking || self.update_busy {
             return;
         }
+        self.update_asked = true;
         self.update_checking = true;
         self.update_later = None;
         self.sync_update_menu(cx);
@@ -575,26 +663,54 @@ impl Desk {
     }
 
     fn got_release(&mut self, res: anyhow::Result<Option<crate::update::Release>>, cx: &mut Context<Self>) {
+        let asked = std::mem::take(&mut self.update_asked);
+        let found = match &res {
+            Ok(r) => Ok(r.as_ref().map(|r| (r.version.clone(), r.installable()))),
+            Err(e) => Err(format!("{e:#}")),
+        };
         match res {
             Ok(Some(r)) => {
                 let go = crate::update::auto() && r.installable() && !self.update_busy;
                 self.update = Some(r);
-                self.update_last = Some(Ok(()));
                 if go {
                     self.install_update(cx);
                 }
             }
-            Ok(None) => {
-                self.update = None;
-                self.update_last = Some(Ok(()));
-            }
-            Err(e) => {
-                eprintln!("Sema Desk: проверка обновлений: {e:#}");
-                self.update_last = Some(Err(format!("{e:#}")));
-            }
+            Ok(None) => self.update = None,
+            Err(e) => eprintln!("Sema Desk: проверка обновлений: {e:#}"),
         }
         self.sync_update_menu(cx);
         cx.notify();
+        if asked {
+            let say = check_say(&found, crate::update::VERSION, crate::update::translocated());
+            let later = found.as_ref().ok().cloned().flatten().map(|(v, _)| v);
+            cx.defer(move |cx| match say {
+                CheckSay::Install { message, detail } => {
+                    ask(cx, PromptLevel::Info, message, detail, &["Обновить и перезапустить", "Позже"], move |i, cx| {
+                        if i == 0 {
+                            install_update(cx);
+                        } else {
+                            postpone_update(later, cx);
+                        }
+                    })
+                }
+                CheckSay::Page { message, detail } => {
+                    ask(cx, PromptLevel::Info, message, detail, &["Открыть страницу выпуска", "Позже"], move |i, cx| {
+                        if i == 0 {
+                            install_update(cx);
+                        } else {
+                            postpone_update(later, cx);
+                        }
+                    })
+                }
+                CheckSay::Latest { message, detail } => {
+                    ask(cx, PromptLevel::Info, message, detail, &["Готово"], |_, _| {})
+                }
+                CheckSay::Failed { message, detail } => {
+                    ask(cx, PromptLevel::Warning, message, detail, &["Готово"], |_, _| {})
+                }
+            });
+        }
     }
 
     /// Положить состояние обновления для меню и перестроить меню, если оно
@@ -605,9 +721,6 @@ impl Desk {
             installable: self.update.as_ref().is_some_and(|r| r.installable()),
             busy: self.update_busy,
             checking: self.update_checking,
-            last: self.update_last.clone(),
-            failed: self.update_error.clone(),
-            translocated: crate::update::translocated(),
         };
         if cx.try_global::<UpdateMenu>() != Some(&st) {
             cx.set_global(st);
@@ -624,6 +737,7 @@ impl Desk {
         self.update_error = None;
         self.sync_update_menu(cx);
         cx.notify();
+        let r_version = r.version.clone();
         let task = cx.background_executor().spawn(async move { crate::update::stage(&r) });
         cx.spawn(async move |this, cx| {
             let res = task.await;
@@ -636,6 +750,10 @@ impl Desk {
                         this.update_error = Some(format!("{e:#}"));
                         this.sync_update_menu(cx);
                         cx.notify();
+                        // полосы в окне может не быть (Сёма не поднялся) — скажем окном
+                        let message = format!("Sema Desk {} не встал", r_version);
+                        let detail = format!("{e:#}");
+                        cx.defer(move |cx| ask(cx, PromptLevel::Warning, message, detail, &["Готово"], |_, _| {}));
                     }
                 }
             });
@@ -2098,75 +2216,57 @@ impl Render for Desk {
 mod tests {
     // Не `super::*`: вместе с gpui_kit пришёл бы его `test`, и `#[test]`
     // стал бы чужим макросом.
-    use super::{update_lines, UpdAct, UpdateMenu};
-
-    fn acts(st: &UpdateMenu) -> Vec<(String, UpdAct)> {
-        update_lines(st, "1.0.6")
-    }
+    use super::{about_text, check_say, update_lines, CheckSay, UpdAct, UpdateMenu};
 
     #[test]
     fn menu_always_offers_check() {
-        let lines = acts(&UpdateMenu::default());
-        assert_eq!(lines[0], ("Sema Desk 1.0.6".into(), UpdAct::Info));
-        assert_eq!(lines[1], ("Проверить обновления…".into(), UpdAct::Check));
-        assert_eq!(lines.len(), 2);
-    }
-
-    #[test]
-    fn menu_says_latest_after_clean_check() {
-        let st = UpdateMenu { last: Some(Ok(())), ..Default::default() };
-        assert_eq!(acts(&st)[0].0, "Sema Desk 1.0.6 — последняя версия");
+        let lines = update_lines(&UpdateMenu::default());
+        assert_eq!(lines, vec![("Проверить обновления…".into(), UpdAct::Check)]);
     }
 
     #[test]
     fn menu_offers_install_for_newer_release() {
-        let st = UpdateMenu {
-            version: Some("1.0.7".into()),
-            installable: true,
-            last: Some(Ok(())),
-            ..Default::default()
-        };
-        let lines = acts(&st);
-        assert_eq!(lines[0].0, "Sema Desk 1.0.6");
+        let st = UpdateMenu { version: Some("1.0.7".into()), installable: true, ..Default::default() };
+        let lines = update_lines(&st);
+        assert_eq!(lines[0].1, UpdAct::Check);
         assert_eq!(lines[1], ("Обновить до 1.0.7 и перезапустить".into(), UpdAct::Install));
-        assert_eq!(lines[2].1, UpdAct::Check);
     }
 
     #[test]
     fn menu_without_self_install_opens_page() {
         let st = UpdateMenu { version: Some("1.0.7".into()), ..Default::default() };
-        assert_eq!(acts(&st)[1], ("Открыть страницу выпуска 1.0.7".into(), UpdAct::Install));
+        assert_eq!(update_lines(&st)[1], ("Открыть страницу выпуска 1.0.7".into(), UpdAct::Install));
     }
 
     #[test]
-    fn menu_while_installing_has_no_actions() {
-        let st = UpdateMenu { version: Some("1.0.7".into()), installable: true, busy: true, ..Default::default() };
-        let lines = acts(&st);
-        assert!(lines.iter().all(|(_, a)| *a == UpdAct::Info), "{lines:?}");
-        assert_eq!(lines[1].0, "Ставлю Sema Desk 1.0.7…");
+    fn menu_while_checking_or_installing_has_no_actions() {
+        let checking = UpdateMenu { checking: true, ..Default::default() };
+        assert_eq!(update_lines(&checking), vec![("Проверяю обновления…".into(), UpdAct::Info)]);
+        let busy = UpdateMenu { version: Some("1.0.7".into()), installable: true, busy: true, ..Default::default() };
+        let lines = update_lines(&busy);
+        assert_eq!(lines, vec![("Ставлю Sema Desk 1.0.7…".into(), UpdAct::Info)]);
     }
 
     #[test]
-    fn menu_tells_to_move_translocated_app() {
-        let st = UpdateMenu { translocated: true, ..Default::default() };
-        let lines = acts(&st);
-        assert!(lines.iter().any(|(l, a)| l.contains("в «Программы»") && *a == UpdAct::Info), "{lines:?}");
-        assert!(lines.iter().any(|(_, a)| *a == UpdAct::Check), "проверять можно и отсюда: {lines:?}");
+    fn manual_check_says_result_in_words() {
+        let say = |f| check_say(&f, "1.0.6", false);
+        assert!(matches!(say(Ok(Some(("1.0.7".into(), true)))), CheckSay::Install { ref message, .. } if message == "Есть Sema Desk 1.0.7"));
+        assert!(matches!(say(Ok(None)), CheckSay::Latest { ref detail, .. } if detail == "Sema Desk 1.0.6."));
+        assert!(matches!(say(Err("GitHub не ответил: io: timed out".into())),
+            CheckSay::Failed { ref detail, .. } if detail == "GitHub не ответил. Попробуйте позже."));
     }
 
     #[test]
-    fn menu_shows_short_errors() {
-        let st = UpdateMenu {
-            checking: true,
-            last: Some(Err("GitHub не ответил: io: timed out".into())),
-            failed: Some("подпись не сошлась\nподробности".into()),
-            version: Some("1.0.7".into()),
-            installable: true,
-            ..Default::default()
-        };
-        let labels: Vec<String> = acts(&st).into_iter().map(|(l, _)| l).collect();
-        assert!(labels.contains(&"Не встал: подпись не сошлась".to_string()), "{labels:?}");
-        assert!(labels.contains(&"Проверяю обновления…".to_string()), "{labels:?}");
-        assert!(labels.contains(&"Не проверилось: GitHub не ответил".to_string()), "{labels:?}");
+    fn translocated_app_is_asked_to_move() {
+        match check_say(&Ok(Some(("1.0.7".into(), false))), "1.0.6", true) {
+            CheckSay::Page { detail, .. } => assert!(detail.contains("в «Программы»"), "{detail}"),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn about_names_both_versions() {
+        let t = about_text("1.0.7", "1.0.212");
+        assert!(t.starts_with("Sema Desk 1.0.7\nSema Server 1.0.212\n"), "{t}");
     }
 }
