@@ -39,7 +39,6 @@ pub struct Document {
     pub screen: String,
     pub screens: Vec<Screen>,
     pub active: String,
-    pub owner: String,
     pub footer: String,
     pub tabs: Vec<Filter>,
     pub active_tab: String,

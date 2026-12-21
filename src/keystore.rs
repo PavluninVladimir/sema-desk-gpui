@@ -31,6 +31,8 @@ mod platform {
     const ACCOUNT: &str = "local";
 
     pub fn get_or_create() -> Result<Key> {
+        #[cfg(target_os = "macos")]
+        let _wait = crate::update::KeychainWait::begin();
         let entry = keyring::Entry::new(SERVICE, ACCOUNT)?;
         match entry.get_password() {
             Ok(v) => Ok(Key { value: v, fresh: false }),

@@ -27,6 +27,8 @@ jobs:
         run: rustup toolchain install
       - name: Доступ к тестовой связке между версиями
         run: bash scripts/check-signing-mac.sh
+      - name: Проверка тайм-аута и отката обновления
+        run: sh scripts/test-update-watch.sh
       - name: Тесты
         run: cargo test --locked
       - name: Сборка

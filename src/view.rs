@@ -7,8 +7,11 @@
 
 mod attachments;
 mod calendar;
+mod event_fields;
 mod mail_return;
 mod mail_menu;
+mod rail;
+mod agenda;
 use crate::api::{ActionRequest, Client, Fetched};
 use crate::dsl;
 use crate::link::{Endpoint, Link};
@@ -156,10 +159,16 @@ pub struct Desk {
     more: HashSet<String>,
     inputs: HashMap<String, Entity<InputState>>,
     areas: HashMap<String, Entity<TextareaState>>,
+    dates: HashMap<String, Entity<gpui_kit::component::date_picker::DatePickerState>>,
     mail_search: Option<Entity<InputState>>,
     mail_query: String,
+    wiki_return: Option<String>,
+    wiki_query: String,
+    wiki_search: Option<Entity<InputState>>,
     mail_return: mail_return::MailReturn,
     mail_expanded: bool,
+    sidebar_visible: bool,
+    agenda: agenda::Agenda,
     hours_scroll: ScrollHandle,
     open_mailboxes: HashSet<String>,
     attachments: Vec<attachments::Attachment>,
@@ -455,6 +464,8 @@ impl Desk {
         let mut desk = Self::blank(cx);
         desk._quit = Some(quit);
         desk.updated_quietly = updated_quietly;
+        desk.update_failed = crate::update::last_rollback();
+        desk.update_later = desk.update_failed.clone();
         desk
     }
 
@@ -477,9 +488,15 @@ impl Desk {
             more: HashSet::new(),
             inputs: HashMap::new(),
             areas: HashMap::new(),
+            dates: HashMap::new(),
             mail_search: None,
             mail_query: String::new(),
+            wiki_return: None,
+            wiki_query: String::new(),
+            wiki_search: None,
             mail_return: Default::default(),
+            sidebar_visible: rail::initial(),
+            agenda: Default::default(),
             hours_scroll: ScrollHandle::new(),
             open_mailboxes: HashSet::new(),
             mail_expanded: mail_menu::expanded(crate::server::data_dir().ok().as_deref()),
@@ -537,16 +554,13 @@ impl Desk {
                     })
                 });
                 if let Some(v) = crate::update::mark_started() {
-                    // сторож вернул эту версию: ту, что не поднялась, без кнопки
-                    // больше не ставим
-                    if self.info.is_none() {
-                        self.info = Some(format!(
-                            "Sema Desk {v} не поднялся за две минуты, и вернулась прежняя версия {}. \
-                             Сам он её больше ставить не будет: попробовать ещё раз — «Обновить до …» в меню «Сёма».",
-                            crate::update::VERSION
-                        ));
-                    }
-                    self.update_failed = Some(v);
+                    self.update_failed = Some(v.clone());
+                    self.update_later = Some(v.clone());
+                    ask(cx, PromptLevel::Warning,
+                        format!("Не удалось запустить Sema Desk {v}"),
+                        format!("Восстановлена версия {}. Почтой можно пользоваться. Обновление до {v} приостановлено. Повторить проверку?", crate::update::VERSION),
+                        &["Повторить проверку", "Позже"],
+                        |choice, cx| if choice == 0 { check_update(cx) });
                 }
                 // после смены связи сервер новый, а опрос тот же: второй
                 // круг опроса удвоил бы запросы (выпуски проверяются с окна)
@@ -587,6 +601,8 @@ impl Desk {
             cx.notify();
             return;
         }
+        self.agenda.close();
+        self.agenda.origin=None;
         self.centre = None;
         self.centre_requested = false;
         self.centre_open = false;
@@ -636,6 +652,7 @@ impl Desk {
     fn forget_screen_state(&mut self) {
         self.inputs.clear();
         self.areas.clear();
+        self.dates.clear();
         self.attachments.clear();
         self.values.clear();
         self.more.clear();
@@ -731,6 +748,16 @@ impl Desk {
             })).into_any_element()
     }
 
+    fn find_wiki(&mut self, clear: bool, cx: &mut Context<Self>) {
+        if clear {
+            self.wiki_query.clear();
+            self.wiki_search = None;
+        } else if let Some(input) = &self.wiki_search {
+            self.wiki_query = input.read(cx).value().trim().to_string();
+        }
+        self.load(self.screen.clone(), cx);
+    }
+
     fn find_mail(&mut self, clear: bool, cx: &mut Context<Self>) {
         let Some(doc) = &self.doc else { return };
         let target = doc.active_tab.clone();
@@ -745,13 +772,28 @@ impl Desk {
 
     fn query_for(&self, screen: &str) -> String {
         if screen == "settings" { self.centre_term.clone() }
+        else if screen=="tasks:personal~wiki" || screen.starts_with("tasks:personal~wiki@") {self.wiki_query.clone()}
         else if screen == "inbox" || screen.starts_with("inbox@") || screen.starts_with("mail-client:received~") {
             self.mail_query.clone()
         } else { String::new() }
     }
 
     fn navigate(&mut self, screen: String, cx: &mut Context<Self>) {
+        self.agenda.origin=None;
         let screen = self.mail_return.navigate(&self.screen, screen);
+        let memory = screen.split([':', '~', '@']).next() == Some("memory");
+        if memory && self.screen.starts_with("tasks:personal") {
+            self.wiki_return = Some(self.screen.clone());
+        }
+        let returning = self.wiki_return.as_deref() == Some(screen.as_str());
+        if !memory {
+            self.wiki_return = None;
+        }
+        if !memory && !returning && (!screen.starts_with("tasks:personal~wiki")
+            || self.screen.split_once('@').map(|v| v.1) != screen.split_once('@').map(|v| v.1)) {
+            self.wiki_query.clear();
+            self.wiki_search=None;
+        }
         if !self.mail_return.keep_search(&screen) {
             self.mail_query.clear();
             self.mail_search = None;
@@ -781,6 +823,7 @@ impl Desk {
                 match res {
                     Ok(Fetched::Changed(doc, tag)) => {
                         this.sync_screen(doc, tag, screen, cx);
+                        this.refresh_day(cx);
                     }
                     Ok(Fetched::Same) => {}
                     Err(e) => this.error = Some(format!("{e:#}")),
@@ -799,6 +842,7 @@ impl Desk {
         if built != self.screen {
             self.inputs.clear();
             self.areas.clear();
+            self.dates.clear();
             self.attachments.clear();
             self.values.clear();
             self.composer = None;
@@ -836,6 +880,7 @@ impl Desk {
                     if this.busy || this.pending.is_some() || this.screen != asked || generation != this.request_generation {
                         return;
                     }
+                    this.refresh_day(cx);
                     if let Ok(Fetched::Changed(doc, tag)) = res {
                         this.sync_screen(doc, tag, asked, cx);
                         cx.notify();
@@ -898,7 +943,7 @@ impl Desk {
             Ok(Some(r)) => {
                 self.update = Some(r);
                 let away = cx.active_window().is_none();
-                self.try_auto_install(away, cx);
+                if !asked { self.try_auto_install(away, cx); }
             }
             Ok(None) => self.update = None,
             Err(e) => eprintln!("Sema Desk: проверка обновлений: {e:#}"),
@@ -959,6 +1004,9 @@ impl Desk {
     fn try_auto_install(&mut self, away: bool, cx: &mut Context<Self>) {
         let Some(r) = &self.update else { return };
         let go = away
+            && !matches!(self.phase, Phase::Starting(_))
+            && !self.update_asked
+            && !self.update_checking
             && crate::update::auto()
             && r.installable()
             && !self.update_busy
@@ -1020,10 +1068,11 @@ impl Desk {
                     Err(e) => {
                         this.update_busy = false;
                         this.update_error = Some(format!("{e:#}"));
+                        this.update_later = Some(r_version.clone());
                         this.sync_update_menu(cx);
                         cx.notify();
                         // полосы в окне может не быть (Сёма не поднялся) — скажем окном
-                        let message = format!("Sema Desk {} не встал", r_version);
+                        let message = format!("Не удалось установить Sema Desk {r_version}");
                         let detail = format!("{e:#}");
                         cx.defer(move |cx| ask(cx, PromptLevel::Warning, message, detail, &["Готово"], |_, _| {}));
                     }
@@ -1144,6 +1193,7 @@ impl Desk {
                         } else {
                             this.inputs.clear();
                             this.areas.clear();
+                            this.dates.clear();
                             this.attachments.clear();
                             this.values.clear();
                             this.composer = None;
@@ -1204,6 +1254,13 @@ impl Desk {
     /// документ только читается.
     fn ensure_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(doc) = self.doc.clone() else { return };
+        if let Some(search) = doc.components.iter().find(|c|c.style=="wiki-search") {
+            if self.wiki_search.is_none() || self.wiki_query!=search.text {
+                self.wiki_query=search.text.clone();
+                self.wiki_search=Some(cx.new(|cx| InputState::new(window,cx)
+                    .placeholder("Поиск по названию и тексту").default_value(search.text.clone())));
+            }
+        }
         if doc.panel_kind == "mail" && self.mail_search.is_none() {
             self.mail_search = Some(cx.new(|cx| InputState::new(window, cx)
                 .placeholder("Поиск по почте").default_value(self.mail_query.clone())));
@@ -1215,7 +1272,9 @@ impl Desk {
                     let form = form_key(comp, &p);
                     for f in &comp.fields {
                         let key = Desk::field_key(&form, &f.name);
-                        if f.kind == "timespan" {
+                        if f.kind == "date" && (f.value.is_empty() || f.value.parse::<jiff::civil::Date>().is_ok()) {
+                            desk.init_date(key, &f.value, window, cx);
+                        } else if f.kind == "timespan" {
                             let (from, to) = f.value.split_once('-').unwrap_or(("", ""));
                             for (suffix, v) in [("_from", from), ("_to", to)] {
                                 let k = format!("{key}{suffix}");
@@ -1281,6 +1340,10 @@ impl Desk {
                     let value = self.areas.get(&key).map(|a| a.read(cx).value().to_string()).unwrap_or_else(|| f.value.clone());
                     crate::draft::collect(f, value, &mut params);
                 }
+                "date" if self.dates.contains_key(&key) => {
+                    let date = self.dates[&key].read(cx).date().start();
+                    params.insert(f.name.clone(), date.map(|d|d.to_string()).unwrap_or_default());
+                }
                 k if text_like(k) => {
                     crate::draft::collect(f, input(&key), &mut params);
                 }
@@ -1313,6 +1376,12 @@ fn text(v: &str, size: f32, color: u32) -> Div {
 }
 
 fn capsule(v: &str, level: &str) -> Div {
+    let v=if v.trim().is_empty(){match level {
+        "alert"|"red"=>"Нужно действие",
+        "warn"|"orange"=>"Внимание",
+        "ok"|"green"=>"Готово",
+        _=>"Сведения",
+    }}else{v};
     let fg = level_color(level).unwrap_or(pal::MUTED);
     div()
         .flex_none()
@@ -1349,11 +1418,12 @@ impl Desk {
     fn sidebar(&self, doc: &dsl::Document, cx: &mut Context<Self>) -> AnyElement {
         let mut items: Vec<AnyElement> = Vec::new();
         let active = if doc.active.is_empty() { self.screen.clone() } else { doc.active.clone() };
-        let (bell, ordered) = sidebar_order(&doc.screens);
+        let (_, ordered) = sidebar_order(&doc.screens);
         let mail = doc.panel_kind == "mail";
         let folders = mail || doc.active_tab.starts_with("mail-client:");
         let active = if folders && !mail { doc.active_tab.clone() } else { active };
         for (i, scr) in ordered.into_iter().enumerate() {
+            if folders && scr.id != "inbox" { continue; }
             if !scr.group.is_empty() {
                 items.push(
                     div()
@@ -1366,12 +1436,7 @@ impl Desk {
             } else if scr.divider {
                 items.push(div().my(px(6.)).h(px(1.)).bg(c(pal::BORDER)).into_any_element());
             }
-            if scr.id == "inbox" && let Some(compose) = mail_menu::compose(doc, scr) {
-                let action = compose.clone();
-                items.push(div().px(px(4.)).pb(px(10.)).child(Button::new("compose-letter")
-                    .primary().w_full().label(s(&action.label)).disabled(self.busy)
-                    .on_click(cx.listener(move |this,_,win,cx| this.run(action.clone(),HashMap::new(),false,win,cx)))).into_any_element());
-            }
+
             self.nav_item(scr, &active, 0, &mut items, cx);
             // Старый сервер отдаёт папки только во вкладках почты.
             if scr.id == "inbox" && scr.add.is_none() && folders && self.mail_expanded {
@@ -1388,7 +1453,7 @@ impl Desk {
         };
         v_flex()
             .flex_none()
-            .w(px(232.))
+            .w(px(rail::MENU))
             .h_full()
             .bg(c(pal::MENU))
             .border_r_1()
@@ -1405,20 +1470,8 @@ impl Desk {
                             include_bytes!("../Brand/desktop/48x48/sema.png").to_vec()))).size(px(26.)),
                     )
                     .child(
-                        v_flex().flex_1().min_w(px(0.))
-                            .child(h_flex().w_full().items_center().justify_between()
-                                .child(text("Сёма", 14., pal::TEXT).font_weight(FontWeight::SEMIBOLD))
-                                .when_some(bell, |d, scr| {
-                                    let target = scr.id.clone();
-                                    let label = if scr.badge.is_empty() { scr.title.clone() }
-                                        else { format!("{} · {}", scr.title, scr.badge) };
-                                    d.child(Button::new("desk-notifications").ghost().small()
-                                        .icon(Icon::default().path("icons/bell.svg"))
-                                        .when(!scr.badge.is_empty(), |b| b.label(s(&scr.badge)))
-                                        .tooltip(label).selected(active == scr.id)
-                                        .on_click(cx.listener(move |this,_,_,cx| this.navigate(target.clone(),cx))))
-                                }))
-                            .when(!doc.owner.is_empty(), |d| d.child(text(&doc.owner, 11., pal::FAINT).truncate())),
+                        h_flex().flex_1().min_w(px(0.)).items_center().justify_between()
+                                .child(text("Сёма", 14., pal::TEXT).font_weight(FontWeight::SEMIBOLD)),
                     ),
             )
             .child(
@@ -1550,10 +1603,21 @@ impl Desk {
         }
     }
 
+    fn compose_button(&self,a:&dsl::Action,cx:&mut Context<Self>)->Button {
+        let act=a.clone();
+        Button::new("compose-letter").small().outline().icon(Icon::default().path("icons/square-pen.svg"))
+            .when(!self.agenda.open, |b| b.label("Новое письмо"))
+            .tooltip("Новое письмо").accessibility_label("Новое письмо").disabled(self.busy)
+            .on_click(cx.listener(move|this,_,window,cx|this.run(act.clone(),HashMap::new(),false,window,cx)))
+    }
+
     fn mail_list(&self, doc: &dsl::Document, cx: &mut Context<Self>) -> AnyElement {
+        let compose = doc.toolbar_actions.iter().find(|a|mail_menu::is_new(a));
         let mut column = v_flex().size_full().min_w(px(0.))
             .bg(c(pal::CARD)).border_r_1().border_color(c(pal::BORDER))
-            .child(text(&doc.panel_title, 16., pal::TEXT).font_weight(FontWeight::SEMIBOLD).px(px(14.)).pt(px(16.)).truncate());
+            .child(h_flex().w_full().items_center().gap(px(6.)).px(px(12.)).pt(px(14.))
+                .child(text(&doc.panel_title, 15., pal::TEXT).font_weight(FontWeight::SEMIBOLD).min_w(px(0.)).flex_1().truncate())
+                .when_some(compose,|d,a|d.child(self.compose_button(a,cx))));
         if let Some(input) = &self.mail_search {
             column = column.child(h_flex().gap(px(4.)).p(px(10.))
                 .child(div().flex_1().min_w(px(0.)).child(Input::new(input)))
@@ -1602,6 +1666,14 @@ impl Desk {
     fn panel(&self, doc: &dsl::Document, cx: &mut Context<Self>) -> AnyElement {
         let mut items: Vec<AnyElement> = Vec::new();
         let mut group = String::new();
+        if doc.active_panel == "memory" {
+            if let Some(target) = self.wiki_return.clone().filter(|x| x != "tasks:personal~wiki") {
+                let label = if target.contains('@') { "‹ К проекту" } else { "‹ Назад в Вики" };
+                items.push(Button::new("memory-back").ghost().label(label)
+                    .on_click(cx.listener(move |this, _, _, cx| this.navigate(target.clone(), cx)))
+                    .into_any_element());
+            }
+        }
         for (i, it) in doc.panel.iter().enumerate() {
             if it.kind == "heading" {
                 items.push(
@@ -1771,6 +1843,8 @@ impl Desk {
                     crate::update::VERSION,
                     crate::update::MOVE_TO_APPLICATIONS
                 ),
+                None if self.update_failed.as_ref()==Some(&r.version) => format!(
+                    "Автоматическая установка {} приостановлена после отката.", r.version),
                 None if crate::update::auto() && r.installable() => format!(
                     "Есть Sema Desk {} — у вас {}. Поставится сам, когда вы переключитесь на другое приложение; \
                      Сёма внутри обновится вместе с ним, данные останутся на месте.",
@@ -1937,7 +2011,11 @@ impl Desk {
 
     fn ready(&self, doc: &dsl::Document, width: Pixels, cx: &mut Context<Self>) -> AnyElement {
         let heading = if doc.heading.is_empty() { &doc.title } else { &doc.heading };
-        let pane_width = width - px(232. + if doc.panel.is_empty() { 0. } else { 248. });
+        let mail = doc.panel_kind == "mail";
+        let compact=mail && agenda::compact(width);
+        let show_menu=self.sidebar_visible && !(compact && self.agenda.open);
+        let nav_width=rail::RAIL + if show_menu {rail::MENU} else {0.};
+        let pane_width = width - px(nav_width + if doc.panel.is_empty() { 0. } else { 248. });
         let mut toolbar = h_flex().gap(px(8.)).items_center().flex_wrap().max_w_full();
         if self.busy {
             toolbar = toolbar.child(text("Сёма думает…", 12., pal::FAINT));
@@ -1948,18 +2026,34 @@ impl Desk {
         let calendar_nav = calendar::navigation(doc);
         if calendar_nav.is_none() {
             for (i, a) in doc.toolbar_actions.iter().enumerate() {
-                if self.centre_search.is_none() && mail_menu::in_sidebar(doc, a) { continue; }
+                if mail_menu::is_new(a) {
+                    if !mail { toolbar=toolbar.child(self.compose_button(a,cx)); }
+                    continue;
+                }
                 toolbar = toolbar.child(self.button(a, format!("tool-{i}"), false, cx));
             }
             for (i, a) in doc.toolbar_menu.iter().enumerate() {
-                toolbar = toolbar.child(self.button(a, format!("toolmenu-{i}"), false, cx));
+                if mail && a.action=="refresh" {
+                    let action=a.clone();
+                    toolbar=toolbar.child(Button::new("mail-refresh").ghost().icon(Icon::default().path("icons/refresh-cw.svg"))
+                        .tooltip("Обновить почту").accessibility_label("Обновить почту").disabled(self.busy)
+                        .on_click(cx.listener(move|this,_,win,cx|this.run(action.clone(),HashMap::new(),false,win,cx))));
+                } else {
+                    toolbar = toolbar.child(self.button(a, format!("toolmenu-{i}"), false, cx));
+                }
             }
             if self.centre_search.is_none() && has_settings(&doc.screens) {
-                toolbar = toolbar.child(Button::new("centre-open").label("⚙ Настройки")
+                let gear = Button::new("centre-open");
+                let gear = if doc.active == "calendar" || mail || doc.active_tab.starts_with("mail-client:") {
+                    gear.ghost().icon(Icon::default().path("icons/settings.svg"))
+                        .tooltip("Настройки").accessibility_label("Настройки")
+                } else { gear.label("⚙ Настройки") };
+                toolbar = toolbar.child(gear
                     .track_focus(&self.centre_focus)
                     .on_click(cx.listener(|this, _, win, cx| this.show_centre(win, cx))));
             }
         }
+        if mail {toolbar=toolbar.child(self.agenda_button(cx));}
         let mut crumb: Option<AnyElement> = None;
         let mut comps: Vec<AnyElement> = Vec::new();
         for (i, comp) in doc.components.iter().enumerate() {
@@ -1977,6 +2071,14 @@ impl Desk {
         if comps.is_empty() && crumb.is_none() {
             comps.push(text("Здесь пока пусто.", 13., pal::MUTED).into_any_element());
         }
+        if let Some(origin)=self.agenda.origin.clone().filter(|_|!mail){
+            crumb=Some(Button::new("back-to-mail").ghost().small().label("‹ К письмам")
+                .on_click(cx.listener(move|this,_,_,cx|{
+                    this.agenda.origin=None;
+                    this.forget_screen_state();
+                    this.load(origin.clone(),cx)
+                })).into_any_element());
+        }
         let header = v_flex()
             .px(px(28.))
             .pt(px(18.))
@@ -1990,7 +2092,7 @@ impl Desk {
                     .child(
                         v_flex()
                             .flex_grow(1.)
-                            .flex_basis(px(224.))
+                            .flex_basis(px(if mail {78.}else{224.}))
                             .min_w(px(0.))
                             .gap(px(4.))
                             .child(text(heading, 20., pal::TEXT).font_weight(FontWeight::SEMIBOLD))
@@ -2062,14 +2164,18 @@ impl Desk {
         if self.centre_search.is_some() {
             return main.into_any_element();
         }
-        let mut row = h_flex().size_full().child(self.sidebar(doc, cx));
+        let mut row = h_flex().size_full().child(self.rail(doc, show_menu,compact,cx));
+        if show_menu {row=row.child(self.sidebar(doc,cx));}
         if doc.panel_kind == "mail" {
             use gpui_kit::component::resizable::{h_resizable,resizable_panel};
-            let initial=if width < px(1100.) {px(270.)} else {px(355.)};
+            let available=width-px(nav_width+if self.agenda.open{agenda::WIDTH}else{0.});
+            let initial=if available < px(750.) {px(260.)} else {px(332.)};
             let split=h_resizable("mail-split")
                 .child(resizable_panel().size(initial).size_range(px(248.)..px(620.)).child(self.mail_list(doc,cx)))
                 .child(resizable_panel().size_range(px(320.)..Pixels::MAX).child(main.w_full()));
-            return row.child(div().h_full().flex_1().min_w(px(0.)).child(split)).into_any_element();
+            row=row.child(div().h_full().flex_1().min_w(px(0.)).child(split));
+            if self.agenda.open {row=row.child(self.agenda_view(cx));}
+            return row.into_any_element();
         } else if !doc.panel.is_empty() {
             row = row.child(self.panel(doc, cx));
         }
@@ -2084,7 +2190,7 @@ impl Desk {
             .id("crumb")
             .text_size(px(12.))
             .text_color(c(pal::ACCENT))
-            .child(s(&format!("‹ {label}")));
+            .child(s(&format!("‹ {}",label.trim_start_matches(['‹', ' ']))));
         if let Some(a) = act {
             d = d
                 .cursor_pointer()
@@ -2099,6 +2205,23 @@ impl Desk {
         match comp.kind.as_str() {
             "text" if comp.style=="mail-empty" => div().w_full().flex().items_center().justify_center()
                 .child(text(&comp.text,20.,pal::FAINT)).into_any_element(),
+            "text" if comp.style=="wiki-search" => {
+                h_flex().gap(px(6.)).items_center().max_w(px(620.))
+                    .when_some(self.wiki_search.as_ref(),|el, input|el.child(div().flex_1().min_w(px(0.)).child(Input::new(input))))
+                    .child(Button::new("wiki-find").label("Найти")
+                        .on_click(cx.listener(|this,_,_,cx|this.find_wiki(false,cx))))
+                    .when(!self.wiki_query.is_empty(),|el|el.child(Button::new("wiki-clear").ghost()
+                        .icon(Icon::default().path("icons/x.svg")).tooltip("Очистить поиск")
+                        .on_click(cx.listener(|this,_,_,cx|this.find_wiki(true,cx)))))
+                    .on_key_down(cx.listener(|this,ev:&KeyDownEvent,_,cx|{
+                        if matches!(ev.keystroke.key.as_str(),"enter"|"escape") {
+                            this.find_wiki(ev.keystroke.key=="escape",cx);
+                            cx.stop_propagation();
+                        }
+                    })).into_any_element()
+            },
+            "text" if comp.style=="wiki-body" => div().max_w(px(760.)).py(px(8.))
+                .child(text(&comp.text,15.,pal::TEXT).line_height(px(24.))).into_any_element(),
             "text" if comp.style=="mail-body" => div().py(px(8.)).child(text(&comp.text,14.,pal::TEXT)
                 .line_height(px(22.))).into_any_element(),
             "text" => self.text_block(comp),
@@ -2429,6 +2552,13 @@ impl Desk {
             col = col.child(text(&comp.title, 13., pal::TEXT).font_weight(FontWeight::SEMIBOLD));
         }
         for f in comp.fields.iter().filter(|f| !f.more || show_more) {
+            if form == "calendar-event" {
+                if matches!(f.name.as_str(), "start_time" | "end_time") { continue; }
+                if let Some(row) = self.event_row(&form, f, cx) {
+                    col = col.child(row);
+                    continue;
+                }
+            }
             let control = self.control(&form, f, cx);
             let label = v_flex()
                 .gap(px(2.))
@@ -2488,6 +2618,8 @@ impl Desk {
     fn control(&self, form: &str, f: &dsl::Field, cx: &mut Context<Self>) -> AnyElement {
         let key = Self::field_key(form, &f.name);
         match f.kind.as_str() {
+            "date" if self.dates.contains_key(&key) => self.date_control(&key),
+            "time" => self.time_control(&key, &f.label, cx),
             "file" if f.name == "desk_files" => self.attachment_field(cx),
             "toggle" => {
                 let on = matches!(self.values.get(&key).map(String::as_str), Some("true" | "on" | "1"));
@@ -2535,11 +2667,10 @@ impl Desk {
                 row.into_any_element()
             }
             "timespan" => {
-                let mut row = h_flex().gap(px(8.)).items_center();
-                for (n, suffix) in [("с", "_from"), ("до", "_to")] {
-                    if let Some(input) = self.inputs.get(&format!("{key}{suffix}")) {
-                        row = row.child(text(n, 12., pal::MUTED)).child(div().w(px(90.)).child(Input::new(input)));
-                    }
+                let mut row = h_flex().gap(px(8.)).items_center().flex_wrap();
+                for (n, suffix, tip) in [("с", "_from", "Выбрать начало"), ("до", "_to", "Выбрать окончание")] {
+                    row = row.child(h_flex().items_center().gap(px(6.)).child(text(n, 12., pal::MUTED))
+                        .child(self.time_control(&format!("{key}{suffix}"), tip, cx)));
                 }
                 row.into_any_element()
             }
@@ -2713,6 +2844,7 @@ fn nav_icon(id: &str) -> Option<&'static str> {
     match id {
         "inbox" => Some("icons/mail.svg"),
         "calendar" => Some("icons/calendar.svg"),
+        "tasks:personal~wiki" => Some("icons/book-open.svg"),
         "tasks:personal" => Some("icons/list-checks.svg"),
         "tasks" => Some("icons/clock.svg"),
         "mail-client:folders" => Some("icons/folder.svg"),
@@ -2730,7 +2862,7 @@ fn sidebar_order(screens: &[dsl::Screen]) -> (Option<&dsl::Screen>, Vec<&dsl::Sc
     let bell = screens.iter().find(|s| s.id == "notifications");
     let mut list: Vec<_> = screens.iter().filter(|s| s.id != "notifications").collect();
     list.sort_by_key(|s| match s.id.as_str() {
-        "inbox" => 0, "calendar" => 1, "tasks:personal" => 2,
+        "inbox" => 0, "calendar" => 1, "tasks:personal" | "tasks:personal~wiki" => 2,
         _ if s.pinned => 3, _ => 4,
     });
     (bell, list)

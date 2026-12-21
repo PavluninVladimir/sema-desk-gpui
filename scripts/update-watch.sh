@@ -12,11 +12,23 @@ while kill -0 "$pid" 2>/dev/null; do sleep 0.2; done
 "$bin" >/dev/null 2>&1 &
 new=$!
 i=0
-while [ $i -lt $((limit * 2)) ]; do
-  if [ -f "$ok" ]; then rm -f "$ok"; rm -rf "$stage"; exit 0; fi
-  sleep 0.5; i=$((i+1))
+waiting="$(dirname "$ok")/update-keychain"
+while :; do
+  if [ -f "$ok" ]; then rm -f "$ok" "$waiting"; rm -rf "$stage"; exit 0; fi
+  kill -0 "$new" 2>/dev/null || break
+  # Время системного диалога не входит в лимит старта сервера.
+  if [ ! -f "$waiting" ] || [ "$(cat "$waiting" 2>/dev/null)" != "$new" ]; then
+    [ "$i" -lt "$((limit * 2))" ] || break
+    i=$((i+1))
+  fi
+  sleep 0.5
 done
-kill -TERM "$new" 2>/dev/null
-sleep 10
-mv "$app" "$stage/SemaDesk.failed.app" && mv "$prev" "$app"
+rm -f "$waiting"
+if kill -TERM "$new" 2>/dev/null; then
+  j=0
+  while kill -0 "$new" 2>/dev/null && [ "$j" -lt 20 ]; do sleep 0.5; j=$((j+1)); done
+  # Не подменять приложение под работающим процессом.
+  kill -0 "$new" 2>/dev/null && exit 1
+fi
+mv "$app" "$stage/SemaDesk.failed.app" && mv "$prev" "$app" || exit 1
 "$bin" >/dev/null 2>&1 &

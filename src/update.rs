@@ -8,7 +8,7 @@
 //! подпись — `codesign --verify`, новый бинарник обязан ответить номером
 //! на `--version`. Прежнее приложение откладывается, а сторож (короткий
 //! sh-процесс, переживающий выход) запускает новое и ждёт отметки «Сёма
-//! поднялся». Нет отметки за две минуты — новое останавливается и уходит
+//! поднялся». Без ответа за две минуты вне ожидания связки ключей новое уходит
 //! в сторону, прежнее возвращается на место и запускается.
 //!
 //! Ставит сам, если в меню «Сёма» стоит галочка «Обновлять автоматически»
@@ -351,6 +351,7 @@ pub fn install_and_restart(s: &Staged, quiet: bool) -> Result<()> {
     let state = state_dir()?;
     let ok = state.join("update-ok");
     let _ = std::fs::remove_file(&ok);
+    let _ = std::fs::remove_file(state.join("update-keychain"));
     std::fs::rename(&s.bundle, &prev).context("не смог отложить прежнее приложение")?;
     if let Err(e) = std::fs::rename(&s.new_app, &s.bundle) {
         let _ = std::fs::rename(&prev, &s.bundle);
@@ -448,22 +449,72 @@ pub fn take_quiet_start() -> bool {
 /// Ждали другую версию — значит, сторож её не дождался и вернул эту:
 /// ответ — номер версии, которая не поднялась.
 pub fn mark_started() -> Option<String> {
-    let state = state_dir().ok()?;
+    record_start(&state_dir().ok()?, VERSION)
+}
+
+fn record_start(state: &Path, current: &str) -> Option<String> {
     let pending = state.join("update-pending");
     let want = std::fs::read_to_string(&pending).ok()?;
-    let _ = std::fs::remove_file(&pending);
-    let want = want.trim().to_string();
-    if want == VERSION {
-        let _ = std::fs::write(state.join("update-ok"), VERSION);
-        None
-    } else {
-        Some(want)
+    let want = want.trim();
+    let failed = state.join("update-failed");
+    if want == current {
+        std::fs::write(state.join("update-ok"), current).ok()?;
+        let _ = std::fs::remove_file(failed);
+    } else if newer(want, current) {
+        let _ = std::fs::write(failed, want);
+    }
+    let _ = std::fs::remove_file(pending);
+    newer(want, current).then(|| want.to_string())
+}
+
+pub fn last_rollback() -> Option<String> {
+    let failed = std::fs::read_to_string(state_dir().ok()?.join("update-failed")).ok()?;
+    newer(failed.trim(), VERSION).then(|| failed.trim().to_owned())
+}
+
+/// Пока система решает вопрос доступа, в отметке только PID этой копии.
+/// Снятие отметки не заменяет проверку готовности сервера.
+#[cfg(target_os = "macos")]
+pub struct KeychainWait(PathBuf);
+
+#[cfg(target_os = "macos")]
+impl KeychainWait {
+    pub fn begin() -> Option<Self> {
+        let state = state_dir().ok()?;
+        if std::fs::read_to_string(state.join("update-pending")).ok()?.trim() != VERSION {
+            return None;
+        }
+        let marker = state.join("update-keychain");
+        std::fs::write(&marker, std::process::id().to_string()).ok()?;
+        Some(Self(marker))
+    }
+}
+
+#[cfg(target_os = "macos")]
+impl Drop for KeychainWait {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rollback_is_reported_once_and_remembered_until_success() {
+        let dir = std::env::temp_dir().join(format!("sema-desk-rollback-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let pending = dir.join("update-pending");
+        std::fs::write(&pending,"1.0.14").unwrap();
+        assert_eq!(record_start(&dir,"1.0.13").as_deref(),Some("1.0.14"));
+        assert_eq!(record_start(&dir,"1.0.13"),None);
+        assert!(dir.join("update-failed").is_file() && !dir.join("update-ok").exists());
+        std::fs::write(&pending,"1.0.15").unwrap();
+        assert_eq!(record_start(&dir,"1.0.15"),None);
+        assert!(dir.join("update-ok").is_file() && !dir.join("update-failed").exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn newer_compares_numbers_not_text() {
