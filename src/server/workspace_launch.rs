@@ -105,14 +105,26 @@ fn isolated_restart() -> Result<()> {
         empty.components.iter().any(|c| c.style == "empty"),
         "не объяснён пустой поиск"
     );
+    for (page,query) in [("settings:system",""),("settings","серверы"),("notifications",""),("settings:skills","")] {
+        let Fetched::Changed(doc,_)=client.screen_query(page,"",query,None)? else{anyhow::bail!("нет раздела {page}")};
+        let serialized=format!("{doc:?}");
+        ensure!(!serialized.contains("settings:servers") && !serialized.contains("notifications@servers"),"лишняя навигация {page}");
+        if page=="settings:skills" {ensure!(serialized.contains("Нет установленных скиллов"),"есть предустановки")}
+    }
     check_draft(&client)?;
-    // Настройки, календарь и трекер должны работать и без модели.
+    // Личные задачи, Вики и память открываются без модели.
     for (screen, expected) in [("health", "health"), ("notifications", "notifications"),
-        ("calendar", "calendar"), ("tasks:personal", "tasks:personal")] {
+        ("calendar", "calendar"), ("tasks:personal", "tasks:personal~wiki"),
+        ("tasks:personal~wiki", "tasks:personal~wiki"), ("memory", "tasks:personal~wiki")] {
         let Fetched::Changed(d, _) = client.screen(screen, "", None)? else {
             anyhow::bail!("нет документа {screen}")
         };
         ensure!(d.active == expected, "открыт другой раздел вместо {screen}");
+        if screen == "memory" {
+            ensure!(d.active_panel=="memory" && d.filters.is_empty()
+                && d.subtabs.iter().any(|tab| tab.id=="memory~guardrails"),
+                "доступ к областям должен быть в настройках памяти");
+        }
         if screen == "calendar" {
             ensure!(d.tabs.len()==4 && d.components.iter().any(|c| c.style=="calendar-hours" && c.children.len()==7),
                 "нет четырёх видов и недельной сетки");
