@@ -107,7 +107,7 @@ fn is_translocated(bundle: &Path) -> bool {
 
 fn agent() -> ureq::Agent {
     ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(600)))
+        .timeout_global(Some(Duration::from_secs(45)))
         .http_status_as_error(false)
         .build()
         .into()
@@ -220,40 +220,9 @@ impl Progress {
     }
 }
 
-fn copy_archive(mut reader: impl std::io::Read, mut file: impl std::io::Write,
-                total: Option<u64>, mut report: impl FnMut(Progress)) -> Result<()> {
-    let mut buffer = [0; 64 * 1024];
-    let mut received = 0;
-    report(Progress::Download { received, total });
-    loop {
-        let n = match reader.read(&mut buffer) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e.into()),
-        };
-        file.write_all(&buffer[..n])?;
-        received += n as u64;
-        report(Progress::Download { received, total });
-    }
-    if total.is_some_and(|size| size != received) {
-        bail!("Загрузка прервалась. Попробуйте обновить Сёму ещё раз.");
-    }
-    Ok(())
-}
-
-fn download(url: &str, to: &Path, report: impl FnMut(Progress)) -> Result<()> {
-    let mut resp = agent()
-        .get(url)
-        .header("User-Agent", &format!("SemaDesk/{VERSION}"))
-        .call()
-        .with_context(|| format!("не скачался {url}"))?;
-    if !resp.status().is_success() {
-        bail!("{url}: HTTP {}", resp.status());
-    }
-    let total = resp.body().content_length();
-    copy_archive(resp.body_mut().as_reader(), std::fs::File::create(to)?, total, report)
-}
+mod transfer;
+use transfer::download;
+pub use transfer::InterruptedDownload;
 
 fn sha256(path: &Path) -> Result<String> {
     let mut f = std::fs::File::open(path)?;
@@ -551,17 +520,17 @@ mod tests {
 
 #[cfg(test)]
 mod download_tests {
-    use super::{Progress, copy_archive};
+    use super::{Progress, transfer::copy_archive};
 
     #[test]
     fn bytes_are_reported_only_after_writing() {
         let data = vec![1u8; 131072];
         let mut saved = Vec::new();
         let mut progress = Vec::new();
-        copy_archive(&data[..], &mut saved, Some(131072), |p| progress.push(p.display().1)).unwrap();
+        copy_archive(&data[..], &mut saved, 0, Some(131072), 150000, |p| progress.push(p.display().1)).unwrap();
         assert_eq!(saved, data);
         assert_eq!(progress, [Some(0.), Some(0.5), Some(1.)]);
-        assert!(copy_archive(&data[..], std::io::sink(), Some(131073), |_| {}).is_err());
+        assert!(copy_archive(&data[..], std::io::sink(), 0, Some(131073), 150000, |_| {}).is_err());
     }
 
     #[test]

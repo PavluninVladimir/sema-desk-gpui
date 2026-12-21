@@ -98,9 +98,13 @@ pub fn save(data: &Path, link: Link) -> Result<()> {
 
 /// Да/нет из `desk.json`; ключа нет или файл не читается — None.
 pub fn read_flag(data: &Path, key: &str) -> Option<bool> {
+    read_value(data, key)?.as_bool()
+}
+
+pub fn read_value(data: &Path, key: &str) -> Option<serde_json::Value> {
     let text = fs::read_to_string(data.join(FILE)).ok()?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
-    v.get(key)?.as_bool()
+    v.get(key).cloned()
 }
 
 /// Записать один ключ `desk.json`, не трогая остальные.

@@ -44,6 +44,22 @@ pub(super) fn panel(doc: &mut dsl::Document, screen: &str, old: Option<&dsl::Doc
                 && p.panel.iter().any(|row| row.id == screen)
         }) {
             doc.panel.clone_from(&prev.panel);
+            // Сервер возвращает доступное обратное действие для текущего флага.
+            if let Some(row) = doc.panel.iter_mut().find(|row| row.id == screen) {
+                for action in doc
+                    .toolbar_menu
+                    .iter()
+                    .filter(|a| a.action == "mail_client_flag")
+                {
+                    match action.target.rsplit('.').next() {
+                        Some("read") => row.unread = true,
+                        Some("unread") => row.unread = false,
+                        Some("star") => row.starred = false,
+                        Some("unstar") => row.starred = true,
+                        _ => {}
+                    }
+                }
+            }
             doc.panel_kind = "mail".into();
             doc.panel_title.clone_from(&prev.panel_title);
             doc.active_panel = screen.into();
@@ -68,6 +84,10 @@ pub(super) fn panel(doc: &mut dsl::Document, screen: &str, old: Option<&dsl::Doc
                 },
             );
         }
+        return;
+    }
+    // Новый встроенный сервер уже прислал заголовки, флаги и связи писем.
+    if doc.panel_kind == "mail" {
         return;
     }
     let folder = screen.starts_with("mail-client:folder~");
@@ -359,6 +379,28 @@ mod tests {
             };
             panel(&mut doc, target, Some(&list));
             assert_eq!(doc.panel.len(), count);
+        }
+        for (read, star, unread, starred) in [
+            ("read", "unstar", true, true),
+            ("unread", "star", false, false),
+        ] {
+            let mut doc = dsl::Document {
+                active_tab: folder.into(),
+                toolbar_menu: [read, star]
+                    .map(|op| dsl::Action {
+                        action: "mail_client_flag".into(),
+                        target: format!("abc.{op}"),
+                        ..Default::default()
+                    })
+                    .into(),
+                ..Default::default()
+            };
+            panel(&mut doc, target, Some(&list));
+            assert_eq!(
+                (doc.panel[0].unread, doc.panel[0].starred),
+                (unread, starred)
+            );
+            list = doc;
         }
         let mut failed = dsl::Document {
             components: vec![dsl::Component {

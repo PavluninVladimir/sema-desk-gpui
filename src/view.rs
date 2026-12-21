@@ -10,6 +10,7 @@ mod calendar;
 mod event_fields;
 mod mail_return;
 mod mail_menu;
+mod folders;
 mod rail;
 mod agenda;
 mod letter;
@@ -176,7 +177,8 @@ pub struct Desk {
     sidebar_visible: bool,
     agenda: agenda::Agenda,
     hours_scroll: ScrollHandle,
-    open_mailboxes: HashSet<String>,
+    closed_mailboxes: HashSet<String>,
+    favorite_folders: folders::Favorites,
     attachments: Vec<attachments::Attachment>,
     values: HashMap<String, String>,
     composer: Option<Entity<InputState>>,
@@ -507,7 +509,8 @@ impl Desk {
             sidebar_visible: rail::initial(),
             agenda: Default::default(),
             hours_scroll: ScrollHandle::new(),
-            open_mailboxes: HashSet::new(),
+            closed_mailboxes: HashSet::new(),
+            favorite_folders: folders::Favorites::read(crate::server::data_dir().ok().as_deref()),
             mail_expanded: mail_menu::expanded(crate::server::data_dir().ok().as_deref()),
             attachments: Vec::new(),
             values: HashMap::new(),
@@ -1090,9 +1093,15 @@ impl Desk {
                         this.sync_update_menu(cx);
                         cx.notify();
                         // полосы в окне может не быть (Сёма не поднялся) — скажем окном
-                        let message = format!("Не удалось установить Sema Desk {r_version}");
-                        let detail = format!("{e:#}");
-                        cx.defer(move |cx| ask(cx, PromptLevel::Warning, message, detail, &["Готово"], |_, _| {}));
+                        let detail = e.to_string();
+                        if e.is::<crate::update::InterruptedDownload>() {
+                            let message = format!("Загрузка Desk {r_version} прервалась");
+                            cx.defer(move |cx| ask(cx, PromptLevel::Warning, message, detail,
+                                &["Повторить загрузку", "Позже"], |i,cx| if i == 0 {install_update(cx)}));
+                        } else {
+                            let message = format!("Не удалось установить Sema Desk {r_version}");
+                            cx.defer(move |cx| ask(cx, PromptLevel::Warning, message, detail, &["Готово"], |_, _| {}));
+                        }
                     }
                 }
             });
@@ -1541,7 +1550,13 @@ impl Desk {
         // спрошенный раздел было бы неправдой.
         let mail_root = depth == 0 && scr.id == "inbox";
         let account = depth == 1 && scr.id.starts_with("inbox@");
-        let account_open = account && self.open_mailboxes.contains(&scr.id);
+        let account_open = account && !self.closed_mailboxes.contains(&scr.id);
+        let folder = scr.id.starts_with("mail-client:folder~");
+        let favorite = folder && self.favorite_folders.has(&scr.id);
+        let title = if mail_root {"Все входящие"} else if folder {folders::abbreviate(&scr.title)}
+            else {folders::local_label(&scr.id).unwrap_or(&scr.title)};
+        let indent = if folder { 14. + 10. * scr.title.matches('/').count().min(3) as f32 }
+            else if account {6.} else {10. + depth as f32 * 9.};
         let inside = contains_screen(scr, active);
         let selected = if mail_root && !self.mail_expanded {
             inside || active.starts_with("mail-client:") || scr.id == active
@@ -1554,23 +1569,26 @@ impl Desk {
                 .id(eid(format!("nav-{}-{}", depth, scr.id)))
                 .gap(px(8.))
                 .items_center()
-                .pl(px(10. + depth as f32 * 14.))
-                .pr(px(8.))
-                .h(px(30.))
+                .pl(px(indent))
+                .pr(px(7.))
+                .when(account,|d|d.min_h(px(30.)).py(px(6.)).font_weight(FontWeight::SEMIBOLD))
+                .when(!account,|d|d.h(px(if folder {26.}else{30.})))
                 .rounded(px(6.))
                 .cursor_pointer()
                 .text_size(px(13.))
                 .text_color(c(pal::TEXT))
                 .hover(|st| st.bg(c(pal::SURFACE)))
                 .on_click(cx.listener(move |this, _, _, cx| this.navigate(id.clone(), cx)))
-                .when_some(nav_icon(&scr.id), |d, icon| d.child(Icon::default().path(icon).size(px(16.))))
-                .child(div().flex_1().min_w(px(0.)).truncate().child(s(&scr.title)));
-            if depth > 0 {
+                .when_some(if folder {Some(folders::icon(&scr.icon))}else if account {None}else{nav_icon(&scr.id)}, |d, icon| d.child(Icon::default().path(icon).size(px(16.))))
+                .child(div().flex_1().min_w(px(0.)).truncate()
+                    .when(account && title.chars().count()>23, |d| d.text_size(px(12.))).child(s(title)));
+            if depth > 0 && (title != scr.title || title.chars().count() > 19) {
                 let name = scr.title.clone();
                 row = row.tooltip(move |win,cx| gpui_kit::component::tooltip::Tooltip::new(name.clone()).build(win,cx));
             }
             if selected {
-                row = row.bg(c(pal::CARD)).font_weight(FontWeight::MEDIUM);
+                row = row.bg(c(if folder{pal::ACCENT_BG}else{pal::CARD})).font_weight(FontWeight::SEMIBOLD)
+                    .when(folder,|d|d.text_color(c(pal::ACCENT)));
             }
             if let Some(col) = level_color(&scr.level) {
                 if scr.badge.is_empty() {
@@ -1578,7 +1596,21 @@ impl Desk {
                 }
             }
             if !scr.badge.is_empty() {
-                row = row.child(text(&scr.badge, 12., level_color(&scr.level).unwrap_or(pal::FAINT)));
+                row = row.child(text(&scr.badge, 12., if folder{pal::ACCENT}else{level_color(&scr.level).unwrap_or(pal::FAINT)}).flex_none().font_weight(FontWeight::SEMIBOLD));
+            }
+            if folder && (selected || favorite) {
+                let key=scr.id.clone();
+                let hint=if favorite{"Открепить папку"}else{"Закрепить вверху ящика"};
+                row=row.child(Button::new(eid(format!("favorite-{}",scr.id))).ghost().small()
+                    .icon(Icon::default().path("icons/star.svg").size(px(14.))).selected(favorite)
+                    .tooltip(hint).accessibility_label(hint)
+                    .on_click(cx.listener(move|this,_,_,cx|{
+                       cx.stop_propagation();
+                       if let Err(e)=crate::server::data_dir().and_then(|dir|this.favorite_folders.toggle(&dir,&key)){
+                          this.error=Some(format!("Не удалось сохранить избранное. {e}"));
+                       }
+                       cx.notify();
+                    })));
             }
             if (mail_root || account) && !scr.children.is_empty() {
                 let expanded = if mail_root { self.mail_expanded } else { account_open };
@@ -1595,8 +1627,8 @@ impl Desk {
                     .icon(Icon::default().path(icon)).tooltip(hint)
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if account {
-                            if !this.open_mailboxes.remove(&owner) {
-                                this.open_mailboxes.insert(owner.clone());
+                            if !this.closed_mailboxes.remove(&owner) {
+                                this.closed_mailboxes.insert(owner.clone());
                             }
                             cx.notify();
                             return;
@@ -1629,7 +1661,15 @@ impl Desk {
             else if account { account_open }
             else { scr.open || inside || scr.no_self };
         if !scr.children.is_empty() && expanded {
-            for ch in &scr.children {
+            let mut children=scr.children.iter().collect::<Vec<_>>();
+            if account {children.sort_by_cached_key(|ch| !self.favorite_folders.has(&ch.id));}
+            for ch in children {
+                if mail_root && ch.id=="mail-client:folders" {
+                    out.push(div().mx(px(10.)).my(px(6.)).h(px(1.)).bg(c(pal::BORDER)).into_any_element());
+                }
+                if mail_root && ch.id=="mail-client:drafts"{
+                    out.push(text("На компьютере",11.,pal::MUTED).font_weight(FontWeight::SEMIBOLD).pl(px(10.)).pt(px(14.)).pb(px(4.)).into_any_element());
+                }
                 self.nav_item(ch, active, depth + 1, out, cx);
             }
         }
@@ -1645,11 +1685,17 @@ impl Desk {
 
     fn mail_list(&self, doc: &dsl::Document, cx: &mut Context<Self>) -> AnyElement {
         let compose = doc.toolbar_actions.iter().find(|a|mail_menu::is_new(a));
+        let server_folder = doc.active_tab.starts_with("mail-client:folder~");
         let mut column = v_flex().size_full().min_w(px(0.))
             .bg(c(pal::CARD)).border_r_1().border_color(c(pal::BORDER))
             .child(h_flex().w_full().items_center().gap(px(6.)).px(px(12.)).pt(px(14.))
                 .child(text(&doc.panel_title, 15., pal::TEXT).font_weight(FontWeight::SEMIBOLD).min_w(px(0.)).flex_1().truncate())
-                .when_some(compose,|d,a|d.child(self.compose_button(a,cx)))
+                .when_some(compose,|d,a|d.child(if server_folder {
+                    let action=a.clone();
+                    Button::new("compose-letter").ghost().small().icon(Icon::default().path("icons/square-pen.svg"))
+                    .tooltip("Новое письмо").accessibility_label("Новое письмо").disabled(self.busy)
+                    .on_click(cx.listener(move|this,_,w,cx|this.run(action.clone(),HashMap::new(),false,w,cx)))
+                }else{self.compose_button(a,cx)}))
                 .when(self.dock.active.is_some(),|d|d.child(self.agenda_button(cx).small())));
         if let Some(input) = &self.mail_search {
             column = column.child(h_flex().gap(px(4.)).p(px(10.))
@@ -1676,6 +1722,7 @@ impl Desk {
             let target = item.id.clone();
             let group=item.group.clone();
             let open=self.expanded_threads.contains(&group);
+            let unread = item.unread || count>1 && !open && doc.panel.iter().any(|v|v.group==group && v.unread);
             let selected = target == doc.active_panel || count>1 && !open && doc.panel.iter().any(|v|v.group==group&&v.id==doc.active_panel);
             let initials: String = item.title.split_whitespace().take(2)
                 .filter_map(|word| word.chars().find(|c| c.is_alphanumeric()))
@@ -1685,7 +1732,7 @@ impl Desk {
                 2 => (pal::WARN,pal::WARN_BG),
                 _ => (pal::ACCENT,pal::ACCENT_BG)
             };
-            list = list.child(h_flex().id(eid(format!("mail-{i}"))).items_start().pl(px(if nested{35.}else{12.})).pr(px(12.)).py(px(12.)).gap(px(9.))
+            list = list.child(h_flex().id(eid(format!("mail-{i}"))).items_start().pl(px(if nested{35.}else{10.})).pr(px(12.)).py(px(if server_folder{9.}else{12.})).gap(px(8.))
                 .border_t_1().border_color(c(pal::SUBTLE)).cursor_pointer()
                 .when(selected,|d| d.bg(c(pal::ACCENT_BG)))
                 .when(!selected, |d| d.hover(|d| d.bg(c(pal::BG))))
@@ -1698,9 +1745,11 @@ impl Desk {
                     .child(text(&initials,11.,ink).font_weight(FontWeight::SEMIBOLD))))
                 .child(v_flex().min_w(px(0.)).flex_1().gap(px(3.))
                 .child(h_flex().w_full().gap(px(6.)).items_center()
-                    .child(text(&item.title, 13., pal::TEXT).font_weight(FontWeight::SEMIBOLD).min_w(px(0.)).flex_1().truncate())
-                    .child(text(&item.meta,11.,pal::MUTED).flex_none()))
-                .when(!item.subtitle.is_empty(),|d|d.child(text(&item.subtitle,13.,pal::TEXT).truncate()))
+                    .when(unread,|d|d.child(dot(pal::ACCENT)))
+                    .child(text(&item.title, 13., pal::TEXT).font_weight(if !server_folder || unread {FontWeight::SEMIBOLD}else{FontWeight::MEDIUM}).min_w(px(0.)).flex_1().truncate())
+                    .when(item.starred,|d|d.child(Icon::default().path("icons/flag.svg").size(px(13.)).text_color(c(pal::WARN))))
+                    .child(text(&item.meta,11.,if unread{pal::ACCENT}else{pal::MUTED}).flex_none()))
+                .when(!item.subtitle.is_empty(),|d|d.child(text(&item.subtitle,13.,if server_folder && unread {pal::ACCENT}else{pal::TEXT}).truncate()))
                 .when(!item.preview.is_empty(),|d|d.child(text(&item.preview,12.,pal::MUTED).truncate())))
                 .on_click(cx.listener(move |this,_,_,cx| this.navigate(target.clone(),cx))));
         }
@@ -1881,7 +1930,7 @@ impl Desk {
         }
         if let Some(r) = self.update.clone().filter(|r| self.update_later.as_ref() != Some(&r.version)) {
             let msg = match &self.update_error {
-                Some(e) => format!("Sema Desk {} не встал: {e}", r.version),
+                Some(e) => format!("Не удалось обновить Desk до {}. {e}", r.version),
                 None if crate::update::translocated() => format!(
                     "Есть Sema Desk {} — у вас {}. {}.",
                     r.version,
@@ -2067,6 +2116,9 @@ impl Desk {
         if let Some(comp)=writing {toolbar=toolbar.child(self.write_bar(comp,cx)).child(div().flex_1());}
         if writing.is_some() || self.dock.embedded {toolbar=toolbar.child(self.editor_tools(cx));}
         if let Some(comp)=reading {toolbar=toolbar.child(self.reply_bar(comp,cx)).child(div().flex_1());}
+        if self.busy && mail && writing.is_none() {
+            toolbar = toolbar.child(text("Загрузка…", 12., pal::FAINT));
+        }
         if self.busy && !mail && writing.is_none() {
             toolbar = toolbar.child(text("Сёма думает…", 12., pal::FAINT));
         }
@@ -2089,7 +2141,7 @@ impl Desk {
                     toolbar=toolbar.child(Button::new(eid(format!("mail-op-menu-{i}"))).ghost().icon(Icon::default().path(path))
                         .tooltip(s(&a.label)).accessibility_label(s(&a.label)).disabled(self.busy)
                         .on_click(cx.listener(move|this,_,w,cx|this.run(act.clone(),HashMap::new(),false,w,cx))));
-                } else if mail && a.action=="refresh" {
+                } else if mail && matches!(a.action.as_str(),"refresh"|"desk_refresh_mail") {
                     let action=a.clone();
                     toolbar=toolbar.child(Button::new("mail-refresh").ghost().icon(Icon::default().path("icons/refresh-cw.svg"))
                         .tooltip("Обновить почту").accessibility_label("Обновить почту").disabled(self.busy)
@@ -2109,10 +2161,25 @@ impl Desk {
                     .on_click(cx.listener(|this, _, win, cx| this.show_centre(win, cx))));
             }
         }
+        const MOVE_PICKER: &str = "desk-folder-picker";
+        let picking = self.more.contains(MOVE_PICKER);
+        if mail && doc.components.iter().any(|c| c.id == "mail-move") {
+            toolbar = toolbar.child(Button::new("desk-move-letter").ghost()
+                .icon(Icon::default().path("icons/folder.svg")).selected(picking)
+                .tooltip("Переместить в папку").accessibility_label("Переместить в папку")
+                .on_click(cx.listener(|this,_,_,cx| {
+                    if !this.more.remove(MOVE_PICKER) { this.more.insert(MOVE_PICKER.into()); }
+                    cx.notify();
+                })));
+        }
         if mail {toolbar=toolbar.child(self.agenda_button(cx));}
         let mut crumb: Option<AnyElement> = None;
         let mut comps: Vec<AnyElement> = Vec::new();
         for (i, comp) in doc.components.iter().enumerate() {
+            if mail && comp.id == "mail-move" {
+                if picking { comps.insert(0, self.comp(comp, format!("c.{i}"), cx)); }
+                continue;
+            }
             if comp.kind == "crumb" && crumb.is_none() {
                 if !self.dock.embedded {crumb = Some(self.crumb(comp, cx));}
                 continue;
