@@ -130,7 +130,26 @@ impl Format {
         serde_json::to_string(self).expect("serializable text styles")
     }
 }
+// Запоминаем только нетронутый хвост нового письма. При переключении
+// отправителя нельзя переписывать отредактированную подпись или черновик.
+fn signature_edit(body: &str, old: &str, quote: &str, new: &str) -> Option<(Range<usize>, String)> {
+    let written = body.strip_suffix(quote)?;
+    let start = if old.is_empty() {
+        written.len()
+    } else {
+        written.strip_suffix(old)?.strip_suffix("\n\n")?.len()
+    };
+    let text = if new.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n{new}")
+    };
+    Some((start..written.len(), text))
+}
+
 pub(super) struct Letter {
+    signature: Option<(String, String)>,
+    pub(super) snapshot: String,
     input: Entity<TextareaState>,
     format: Format,
     next: Option<(usize, u8)>,
@@ -277,6 +296,20 @@ impl Desk {
                 .unwrap_or_default()
         };
         let body = field("body");
+        let signature = comp
+            .fields
+            .iter()
+            .find(|f| f.name == "account")
+            .and_then(|f| {
+                let at = f.options.iter().position(|v| v == &f.value)?;
+                let sig = signatures::Signature::parse(f.signatures.get(at)?).text;
+                let quote = if sig.is_empty() {
+                    body.as_str()
+                } else {
+                    body.strip_prefix("\n\n")?.strip_prefix(&sig)?
+                };
+                Some((sig.clone(), quote.to_string()))
+            });
         let mut format: Format = serde_json::from_str(&field("format")).unwrap_or_default();
         if !(9..=32).contains(&format.size) {
             format.size = 12;
@@ -292,6 +325,7 @@ impl Desk {
                 .soft_wrap(true)
                 .default_value(body);
             format.decorate(&mut ed, cx);
+            ed.set_selected_range(0..0, cx);
             ed
         });
         let watch = cx.subscribe(&input, |this, editor, ev: &InputEditsEvent, cx| {
@@ -322,6 +356,8 @@ impl Desk {
             cx.notify();
         });
         self.letter = Some(Letter {
+            signature,
+            snapshot: field("signature"),
             input,
             format,
             next: None,
@@ -382,9 +418,27 @@ impl Desk {
             .bg(c(pal::CARD));
         let form = "mail-editor";
         let mut foot = v_flex().gap(px(5.));
+        if !letter.snapshot.is_empty() {
+            let sig = signatures::Signature::parse(&letter.snapshot);
+            if letter
+                .input
+                .read(cx)
+                .value()
+                .contains(&format!("\n\n{}", sig.text))
+                && let Some(logo) = sig.preview()
+            {
+                foot = foot.child(
+                    h_flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(text(&sig.name, 12., pal::MUTED))
+                        .child(logo),
+                );
+            }
+        }
         for f in &comp.fields {
             let name = f.name.as_str();
-            if name == "body" || name == "format" {
+            if matches!(name, "body" | "format" | "signature") {
                 continue;
             }
             if name == "desk_files" {
@@ -466,6 +520,7 @@ impl Desk {
                             }
                             let k = key.clone();
                             let v = val.clone();
+                            let next_signature = f.signatures.get(i).cloned();
                             let label = f
                                 .option_labels
                                 .get(i)
@@ -478,7 +533,38 @@ impl Desk {
                                     .p(px(7.))
                                     .hover(|d| d.bg(c(pal::ACCENT_BG)))
                                     .child(text(label, 13., pal::TEXT))
-                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                    .on_click(cx.listener(move |this, _, win, cx| {
+                                        if let (Some(letter), Some(raw)) =
+                                            (&mut this.letter, &next_signature)
+                                            && let Some((old, quote)) = &mut letter.signature
+                                        {
+                                            let sig = signatures::Signature::parse(raw).text;
+                                            letter.snapshot = raw.clone();
+                                            if *old != sig {
+                                                let state = letter.input.read(cx);
+                                                let value = state.value().to_string();
+                                                if let Some((at, text)) =
+                                                    signature_edit(&value, old, quote, &sig)
+                                                {
+                                                    let cursor =
+                                                        state.selected_range().start.min(at.start);
+                                                    letter.input.update(cx, |ed, cx| {
+                                                        ed.set_selected_range(at, cx);
+                                                        ed.replace(text, win, cx);
+                                                        ed.set_selected_range(cursor..cursor, cx);
+                                                    });
+                                                    *old = sig.clone();
+                                                } else {
+                                                    // Подпись стала частью набранного текста.
+                                                    letter.signature = None;
+                                                    letter.snapshot.clear();
+                                                    this.info = Some(
+                                                        "Проверьте подпись после смены ящика."
+                                                            .into(),
+                                                    );
+                                                }
+                                            }
+                                        }
                                         this.values.insert(k.clone(), v.clone());
                                         this.more.remove(&k);
                                         cx.notify()
@@ -682,7 +768,11 @@ impl Desk {
                         .line_height(px(f32::from(size) * 1.9))
                         .px(px(16.))
                         .py(px(12.))
-                        .aria_label("Текст письма"),
+                        .aria_label(if comp.fields.is_empty() {
+                            "Текст подписи"
+                        } else {
+                            "Текст письма"
+                        }),
                 ),
             )
             .into_any_element()
@@ -706,6 +796,24 @@ mod tests {
             }
             assert_eq!(body, format!("План\n{expected}\nКонец"));
         }
+    }
+    #[test]
+    fn signatures_follow_sender() {
+        use super::signature_edit;
+        let quote = "\n\n> Исходное письмо";
+        let mut body = format!("Добрый день!\n\nИван{quote}");
+        for (old, new) in [
+            ("Иван", "С уважением,\nОля"),
+            ("С уважением,\nОля", ""),
+            ("", "Пётр"),
+        ] {
+            let (r, text) = signature_edit(&body, old, quote, new).unwrap();
+            body.replace_range(r, &text);
+            assert!(body.starts_with("Добрый день!"));
+            assert!(body.ends_with(quote));
+        }
+        assert_eq!(body, format!("Добрый день!\n\nПётр{quote}"));
+        assert!(signature_edit(&body, "Иван", quote, "Оля").is_none());
     }
     #[test]
     fn overlap_utf8_and_replacement() {
