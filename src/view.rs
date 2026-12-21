@@ -7,6 +7,7 @@
 
 mod attachments;
 mod calendar;
+mod mail_return;
 use crate::api::{ActionRequest, Client, Fetched};
 use crate::dsl;
 use crate::link::{Endpoint, Link};
@@ -152,6 +153,7 @@ pub struct Desk {
     areas: HashMap<String, Entity<TextareaState>>,
     mail_search: Option<Entity<InputState>>,
     mail_query: String,
+    mail_return: mail_return::MailReturn,
     attachments: Vec<attachments::Attachment>,
     values: HashMap<String, String>,
     composer: Option<Entity<InputState>>,
@@ -469,6 +471,7 @@ impl Desk {
             areas: HashMap::new(),
             mail_search: None,
             mail_query: String::new(),
+            mail_return: Default::default(),
             attachments: Vec::new(),
             values: HashMap::new(),
             composer: None,
@@ -737,7 +740,8 @@ impl Desk {
     }
 
     fn navigate(&mut self, screen: String, cx: &mut Context<Self>) {
-        if !screen.starts_with("mail-client:received~") && !screen.starts_with("mail-client:reply~") {
+        let screen = self.mail_return.navigate(&self.screen, screen);
+        if !self.mail_return.keep_search(&screen) {
             self.mail_query.clear();
             self.mail_search = None;
         }
