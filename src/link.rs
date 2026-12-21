@@ -3,7 +3,8 @@
 //! доходит только владелец, а порт на петле открыт любой программе этой
 //! машины, поэтому на macOS и Linux по умолчанию — сокет. На Windows — порт.
 //!
-//! Выбор — в меню «Сёма» и в `<данные>/desk.json`; переменная
+//! Выбор — в меню «Сёма» и в `<данные>/desk.json` (там же и другие выборы
+//! меню, например «Обновлять автоматически»); переменная
 //! SEMA_DESK_LINK=socket|port сильнее файла (для разработки и проверок).
 //! Браузеру, которому нужен Сёма (вход в Google, вложения, записи
 //! разговоров), сервер открывает временный порт сам (`/api/desk/door`).
@@ -92,6 +93,18 @@ fn read(data: &Path) -> Option<Link> {
 
 /// Запомнить выбор. Прочие ключи файла остаются как были.
 pub fn save(data: &Path, link: Link) -> Result<()> {
+    save_value(data, "link", serde_json::Value::String(link.word().into()))
+}
+
+/// Да/нет из `desk.json`; ключа нет или файл не читается — None.
+pub fn read_flag(data: &Path, key: &str) -> Option<bool> {
+    let text = fs::read_to_string(data.join(FILE)).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    v.get(key)?.as_bool()
+}
+
+/// Записать один ключ `desk.json`, не трогая остальные.
+pub fn save_value(data: &Path, key: &str, value: serde_json::Value) -> Result<()> {
     fs::create_dir_all(data).with_context(|| format!("каталог данных {}", data.display()))?;
     let path = data.join(FILE);
     let mut v: serde_json::Value = fs::read_to_string(&path)
@@ -99,7 +112,7 @@ pub fn save(data: &Path, link: Link) -> Result<()> {
         .and_then(|t| serde_json::from_str(&t).ok())
         .filter(|v: &serde_json::Value| v.is_object())
         .unwrap_or_else(|| serde_json::json!({}));
-    v["link"] = serde_json::Value::String(link.word().into());
+    v[key] = value;
     let tmp = data.join(format!("{FILE}.tmp"));
     fs::write(&tmp, serde_json::to_vec_pretty(&v)?)?;
     fs::rename(&tmp, &path).with_context(|| format!("не записался {}", path.display()))?;
@@ -127,6 +140,10 @@ mod tests {
         assert_eq!(read(&dir), Some(Link::Port));
         save(&dir, Link::Socket).unwrap();
         assert_eq!(read(&dir), Some(Link::Socket));
+        save_value(&dir, "auto_update", serde_json::Value::Bool(false)).unwrap();
+        assert_eq!(read_flag(&dir, "auto_update"), Some(false));
+        assert_eq!(read(&dir), Some(Link::Socket), "выбор связи не стёрт");
+        assert_eq!(read_flag(&dir, "nothing"), None);
         let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(dir.join(FILE)).unwrap()).unwrap();
         assert_eq!(v["other"], 1);
         let _ = fs::remove_dir_all(&dir);
