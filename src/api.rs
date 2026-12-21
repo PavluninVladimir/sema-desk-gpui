@@ -179,6 +179,15 @@ impl Client {
         Ok(resp.body_mut().with_config().limit(BODY_LIMIT).read_json()?)
     }
 
+    pub fn mail_part(&self, path: &str) -> Result<Vec<u8>> {
+        anyhow::ensure!(path.starts_with("/api/mail-incoming/") && !path.contains("..")
+            && path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/_-?=".contains(&b)), "Некорректное вложение");
+        let mut resp = self.agent.get(&format!("{}{path}", self.base))
+            .header("Authorization", &format!("Bearer {}", self.token)).call()?;
+        anyhow::ensure!(resp.status().is_success(), "Вложение недоступно");
+        Ok(resp.body_mut().with_config().limit(20 << 20).read_to_vec()?)
+    }
+
     /// Файл Сёмы: байты отдаёт только сервер (`GET /api/files/<id>`).
     pub fn file(&self, id: &str) -> Result<(Vec<u8>, String)> {
         let mut resp = self

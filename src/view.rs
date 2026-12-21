@@ -16,6 +16,7 @@ mod alerts;
 mod agenda;
 mod letter;
 mod signatures;
+mod mail_parts;
 mod reader;
 mod dock;
 use crate::api::{ActionRequest, Client, Fetched};
@@ -672,7 +673,7 @@ impl Desk {
         self.inputs.clear();
         self.areas.clear();
         self.letter=None;self.signatures=None;
-        self.more.retain(|key|!key.starts_with("mail-editor/"));
+        self.more.retain(|key|!key.starts_with("mail-editor/") && !key.starts_with("mail-parts-"));
         self.dates.clear();
         self.attachments.clear();
         self.values.clear();
@@ -871,7 +872,7 @@ impl Desk {
             self.inputs.clear();
             self.areas.clear();
             self.letter=None;self.signatures=None;
-            self.more.retain(|key|!key.starts_with("mail-editor/"));
+            self.more.retain(|key|!key.starts_with("mail-editor/") && !key.starts_with("mail-parts-"));
             self.dates.clear();
             self.attachments.clear();
             self.values.clear();
@@ -1232,7 +1233,7 @@ impl Desk {
                             this.inputs.clear();
                             this.areas.clear();
                             this.letter=None;this.signatures=None;
-                            this.more.retain(|key|!key.starts_with("mail-editor/"));
+                            this.more.retain(|key|!key.starts_with("mail-editor/") && !key.starts_with("mail-parts-"));
                             this.dates.clear();
                             this.attachments.clear();
                             this.values.clear();
@@ -2342,6 +2343,7 @@ impl Desk {
     // ── компоненты ─────────────────────────────────────────────────────
 
     fn comp(&self, comp: &dsl::Component, path: String, cx: &mut Context<Self>) -> AnyElement {
+        if comp.style=="mail-parts" {return self.mail_parts(comp,cx);}
         match comp.kind.as_str() {
             "text" if comp.style=="mail-empty" => div().w_full().flex().items_center().justify_center()
                 .child(text(&comp.text,20.,pal::FAINT)).into_any_element(),
