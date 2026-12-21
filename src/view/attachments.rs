@@ -16,8 +16,15 @@ pub(crate) struct Attachment {
     size: usize,
 }
 
-fn read_files(paths: Vec<PathBuf>, mut used: usize, count: usize) -> anyhow::Result<Vec<Attachment>> {
-    anyhow::ensure!(paths.len() + count <= MAX_FILES, "Добавьте не более 32 файлов");
+fn read_files(
+    paths: Vec<PathBuf>,
+    mut used: usize,
+    count: usize,
+) -> anyhow::Result<Vec<Attachment>> {
+    anyhow::ensure!(
+        paths.len() + count <= MAX_FILES,
+        "Добавьте не более 32 файлов"
+    );
     let mut files = Vec::new();
     for path in paths {
         let name = path
@@ -28,7 +35,8 @@ fn read_files(paths: Vec<PathBuf>, mut used: usize, count: usize) -> anyhow::Res
         anyhow::ensure!(path.is_file(), "Выберите обычный файл");
         let file = std::fs::File::open(&path)?;
         let mut bytes = Vec::new();
-        file.take((MAX_BYTES - used + 1) as u64).read_to_end(&mut bytes)?;
+        file.take((MAX_BYTES - used + 1) as u64)
+            .read_to_end(&mut bytes)?;
         used += bytes.len();
         anyhow::ensure!(
             used <= MAX_BYTES,
@@ -44,7 +52,7 @@ fn read_files(paths: Vec<PathBuf>, mut used: usize, count: usize) -> anyhow::Res
 }
 
 impl Desk {
-    fn choose_files(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn choose_files(&mut self, cx: &mut Context<Self>) {
         let picker = cx.prompt_for_paths(PathPromptOptions {
             files: true,
             directories: false,
@@ -82,13 +90,16 @@ impl Desk {
     }
 
     pub(super) fn attachment_field(&self, cx: &mut Context<Self>) -> AnyElement {
-        let mut area = v_flex().gap(px(4.)).items_start().child(
-            Button::new("pick-mail-files")
-                .small()
-                .label("Прикрепить файлы…")
-                .disabled(self.busy)
-                .on_click(cx.listener(|this, _, _, cx| this.choose_files(cx))),
-        );
+        let mut area = v_flex().gap(px(4.)).items_start();
+        if self.letter.is_none() {
+            area = area.child(
+                Button::new("pick-mail-files")
+                    .small()
+                    .label("Прикрепить файлы…")
+                    .disabled(self.busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.choose_files(cx))),
+            );
+        }
         for (i, file) in self.attachments.iter().enumerate() {
             area = area.child(
                 h_flex()
@@ -116,7 +127,7 @@ impl Desk {
 
 #[cfg(test)]
 mod tests {
-    use super::{read_files, MAX_BYTES, MAX_FILES, PathBuf, STANDARD};
+    use super::{MAX_BYTES, MAX_FILES, PathBuf, STANDARD, read_files};
     use base64::Engine as _;
     #[test]
     fn only_file_name_and_original_bytes_leave_the_picker() {
@@ -125,7 +136,10 @@ mod tests {
         let wire = serde_json::to_value(&files).unwrap();
         assert_eq!(wire[0]["name"], "Cargo.toml");
         assert_eq!(wire[0].as_object().unwrap().len(), 2);
-        assert_eq!(STANDARD.decode(&files[0].data).unwrap(), std::fs::read(&path).unwrap());
+        assert_eq!(
+            STANDARD.decode(&files[0].data).unwrap(),
+            std::fs::read(&path).unwrap()
+        );
         assert!(read_files(vec![path.clone()], MAX_BYTES, 0).is_err());
         assert!(read_files(vec![path], 0, MAX_FILES).is_err());
     }
