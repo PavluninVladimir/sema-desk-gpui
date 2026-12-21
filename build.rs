@@ -9,29 +9,36 @@ fn main() {
             "x86_64" => "x86_64",
             _ => panic!("unsupported macOS architecture"),
         };
-        println!("cargo:rerun-if-changed=src/alerts.m");
-        let object = format!("{dir}/alerts.o");
+        let mut objects = Vec::new();
+        for file in ["alerts", "letter_html"] {
+            println!("cargo:rerun-if-changed=src/{file}.m");
+            let object = format!("{dir}/{file}.o");
+            assert!(
+                Command::new("xcrun")
+                    .args([
+                        "clang",
+                        "-fobjc-arc",
+                        "-fblocks",
+                        "-arch",
+                        arch,
+                        "-mmacosx-version-min=11.0",
+                        "-c",
+                        &format!("src/{file}.m"),
+                        "-o",
+                        &object
+                    ])
+                    .status()
+                    .unwrap()
+                    .success()
+            );
+            objects.push(object);
+        }
+        println!("cargo:rustc-link-lib=framework=WebKit");
+        println!("cargo:rustc-link-lib=framework=AppKit");
         assert!(
             Command::new("xcrun")
-                .args([
-                    "clang",
-                    "-fobjc-arc",
-                    "-fblocks",
-                    "-arch",
-                    arch,
-                    "-mmacosx-version-min=11.0",
-                    "-c",
-                    "src/alerts.m",
-                    "-o",
-                    &object
-                ])
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert!(
-            Command::new("xcrun")
-                .args(["ar", "rcs", &format!("{dir}/libdeskalerts.a"), &object])
+                .args(["ar", "rcs", &format!("{dir}/libdeskalerts.a")])
+                .args(&objects)
                 .status()
                 .unwrap()
                 .success()
