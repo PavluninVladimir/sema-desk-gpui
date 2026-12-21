@@ -1727,16 +1727,23 @@ impl Desk {
         }
         if !self.dock.editors.is_empty() {column=column.child(self.parked(cx));}
         let mut list = v_flex().w_full();
-        let needle=self.mail_query.to_lowercase();
+        let needle=if dock::local_list(doc) {self.mail_query.trim().to_lowercase()}else{String::new()};
         let mut shown=0;
-        for (i,(item,count,nested)) in reader::ordered(&doc.panel,&self.expanded_threads).into_iter().enumerate() {
-            if dock::local_list(doc) && !needle.is_empty() && ![&item.title,&item.subtitle,&item.preview].iter().any(|f| f.to_lowercase().contains(&needle)){continue;}
+        let mut unread_groups=HashSet::new();
+        let mut active_group=None;
+        for row in &doc.panel {
+            if !row.group.is_empty() {
+                if row.unread {unread_groups.insert(row.group.as_str());}
+                if row.id==doc.active_panel {active_group=Some(row.group.as_str());}
+            }
+        }
+        for (i,(item,count,nested)) in reader::ordered(&doc.panel,&self.expanded_threads,&needle).into_iter().enumerate() {
             shown+=1;
             let target = item.id.clone();
             let group=item.group.clone();
             let open=self.expanded_threads.contains(&group);
-            let unread = item.unread || count>1 && !open && doc.panel.iter().any(|v|v.group==group && v.unread);
-            let selected = target == doc.active_panel || count>1 && !open && doc.panel.iter().any(|v|v.group==group&&v.id==doc.active_panel);
+            let unread = item.unread || count>1 && !open && unread_groups.contains(group.as_str());
+            let selected = target == doc.active_panel || count>1 && !open && active_group==Some(group.as_str());
             let initials: String = item.title.split_whitespace().take(2)
                 .filter_map(|word| word.chars().find(|c| c.is_alphanumeric()))
                 .flat_map(char::to_uppercase).collect();
