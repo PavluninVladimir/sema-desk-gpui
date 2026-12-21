@@ -279,7 +279,7 @@ impl Desk {
             tools = tools.child(
                 Button::new("remove-draft")
                     .ghost()
-                    .icon(Icon::default().path("icons/trash-2.svg"))
+                    .icon(Icon::default().path(super::reader::TRASH))
                     .tooltip("Удалить черновик")
                     .accessibility_label("Удалить черновик")
                     .disabled(self.busy)

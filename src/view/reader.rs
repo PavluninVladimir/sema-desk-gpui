@@ -1,4 +1,5 @@
 use super::*;
+pub(super) const TRASH: &str = "icons/trash.svg";
 
 pub(super) fn commands(c: &dsl::Component) -> bool {
     c.kind == "button" && !c.actions.is_empty() && c.actions.iter().all(|a| icon(a).is_some())
@@ -6,7 +7,7 @@ pub(super) fn commands(c: &dsl::Component) -> bool {
 pub(super) fn icon(a: &dsl::Action) -> Option<&'static str> {
     match (a.action.as_str(), a.target.rsplit('.').next()?) {
         ("mail_client_move", "archive") => return Some("icons/archive.svg"),
-        ("mail_client_move", "trash") => return Some("icons/trash-2.svg"),
+        ("mail_client_move", "trash") => return Some(TRASH),
         ("mail_client_flag", "read") => return Some("icons/mail-open.svg"),
         ("mail_client_flag", "unread") => return Some("icons/mail.svg"),
         ("mail_client_flag", "star" | "unstar") => return Some("icons/star.svg"),
@@ -84,6 +85,28 @@ impl Desk {
 #[cfg(test)]
 mod tests {
     use super::{HashSet, dsl, ordered};
+    #[test]
+    fn toolbar_icons_are_bundled() {
+        use gpui_kit::AssetSource;
+        let assets = gpui_kit::assets::AllAssets;
+        for path in [
+            super::TRASH,
+            "icons/reply.svg",
+            "icons/reply-all.svg",
+            "icons/forward.svg",
+            "icons/calendar-plus.svg",
+            "icons/archive.svg",
+            "icons/mail-open.svg",
+            "icons/star.svg",
+            "icons/save.svg",
+            "icons/paperclip.svg",
+            "icons/send.svg",
+            "icons/minus.svg",
+            "icons/x.svg",
+        ] {
+            assert!(assets.load(path).unwrap().is_some(), "нет значка {path}");
+        }
+    }
     #[test]
     fn groups_keep_latest_and_pagination() {
         let rows: Vec<_> = ["a", "", "a", "b", "b", ""]
