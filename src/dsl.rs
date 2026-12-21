@@ -22,6 +22,7 @@ where
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Document {
+    pub desk_alert: i64,
     pub dictionary: u32,
     pub layout: String,
     pub title: String,
@@ -166,6 +167,7 @@ pub struct Component {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Field {
+    pub signatures: Vec<String>,
     #[serde(rename = "type")]
     pub kind: String,
     pub name: String,

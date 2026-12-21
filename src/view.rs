@@ -12,8 +12,10 @@ mod mail_return;
 mod mail_menu;
 mod folders;
 mod rail;
+mod alerts;
 mod agenda;
 mod letter;
+mod signatures;
 mod reader;
 mod dock;
 use crate::api::{ActionRequest, Client, Fetched};
@@ -164,6 +166,7 @@ pub struct Desk {
     inputs: HashMap<String, Entity<InputState>>,
     areas: HashMap<String, Entity<TextareaState>>,
     letter: Option<letter::Letter>,
+    signatures: Option<signatures::Book>,
     dock: dock::Dock,
     expanded_threads: HashSet<String>,
     dates: HashMap<String, Entity<gpui_kit::component::date_picker::DatePickerState>>,
@@ -175,6 +178,7 @@ pub struct Desk {
     mail_return: mail_return::MailReturn,
     mail_expanded: bool,
     sidebar_visible: bool,
+    alerts: alerts::Alerts,
     agenda: agenda::Agenda,
     hours_scroll: ScrollHandle,
     closed_mailboxes: HashSet<String>,
@@ -497,6 +501,7 @@ impl Desk {
             inputs: HashMap::new(),
             areas: HashMap::new(),
             letter: None,
+            signatures: None,
             dock: Default::default(),
             expanded_threads: HashSet::new(),
             dates: HashMap::new(),
@@ -507,6 +512,7 @@ impl Desk {
             wiki_search: None,
             mail_return: Default::default(),
             sidebar_visible: rail::initial(),
+            alerts: alerts::Alerts::load(),
             agenda: Default::default(),
             hours_scroll: ScrollHandle::new(),
             closed_mailboxes: HashSet::new(),
@@ -665,7 +671,7 @@ impl Desk {
     fn forget_screen_state(&mut self) {
         self.inputs.clear();
         self.areas.clear();
-        self.letter=None;
+        self.letter=None;self.signatures=None;
         self.more.retain(|key|!key.starts_with("mail-editor/"));
         self.dates.clear();
         self.attachments.clear();
@@ -857,11 +863,14 @@ impl Desk {
         if std::env::var("SEMA_DESK_DEBUG").is_ok() {
             eprintln!("экран: спросил {built:?}, active {:?}, screen {:?}", doc.active, doc.screen);
         }
+        if !self.dock.embedded {
+            self.alerts.update(&mut doc);
+        }
         if !self.dock.embedded {dock::panel(&mut doc,&built,self.doc.as_ref());}
         if built != self.screen {
             self.inputs.clear();
             self.areas.clear();
-            self.letter=None;
+            self.letter=None;self.signatures=None;
             self.more.retain(|key|!key.starts_with("mail-editor/"));
             self.dates.clear();
             self.attachments.clear();
@@ -1157,6 +1166,7 @@ impl Desk {
             return;
         }
         match a.action.as_str() {
+            "$desk_alerts" | "$push" => self.change_alerts(cx),
             "$close-letter" if self.dock.embedded => {self.dock.closed=true;cx.notify();},
             "$goto" => self.navigate(a.target, cx),
             "$open" if a.target.starts_with("/api/") => self.open_in_browser(a.target, cx),
@@ -1221,7 +1231,7 @@ impl Desk {
                         } else {
                             this.inputs.clear();
                             this.areas.clear();
-                            this.letter=None;
+                            this.letter=None;this.signatures=None;
                             this.more.retain(|key|!key.starts_with("mail-editor/"));
                             this.dates.clear();
                             this.attachments.clear();
@@ -1301,6 +1311,7 @@ impl Desk {
                 let p = format!("{path}.{i}");
                 if comp.kind == "form" {
                     let form = form_key(comp, &p);
+                    if form=="signature-editor"{desk.init_signatures(comp,window,cx);}
                     if form=="mail-editor"{desk.init_letter(comp,window,cx);}
                     for f in &comp.fields {
                         if form=="mail-editor" && matches!(f.name.as_str(),"body"|"format"){continue;}
@@ -1392,6 +1403,7 @@ impl Desk {
             let (body,format)=l.values(cx);
             params.insert("body".into(),body);
             params.insert("format".into(),format);
+            params.insert("signature".into(),l.snapshot.clone());
         }
         params
     }
@@ -2671,6 +2683,7 @@ impl Desk {
     }
 
     fn form(&self, comp: &dsl::Component, path: String, cx: &mut Context<Self>) -> AnyElement {
+        if comp.id=="signature-editor"{return self.signature_editor(comp,cx);}
         if comp.id=="mail-editor"{return self.letter_form(comp,cx);}
         let form = form_key(comp, &path);
         // В боковой панели и в рабочей области рядом с ней поле занимает
