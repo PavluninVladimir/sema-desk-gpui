@@ -8,6 +8,7 @@
 mod attachments;
 mod calendar;
 mod mail_return;
+mod mail_menu;
 use crate::api::{ActionRequest, Client, Fetched};
 use crate::dsl;
 use crate::link::{Endpoint, Link};
@@ -154,6 +155,7 @@ pub struct Desk {
     mail_search: Option<Entity<InputState>>,
     mail_query: String,
     mail_return: mail_return::MailReturn,
+    mail_expanded: bool,
     attachments: Vec<attachments::Attachment>,
     values: HashMap<String, String>,
     composer: Option<Entity<InputState>>,
@@ -472,6 +474,7 @@ impl Desk {
             mail_search: None,
             mail_query: String::new(),
             mail_return: Default::default(),
+            mail_expanded: mail_menu::expanded(crate::server::data_dir().ok().as_deref()),
             attachments: Vec::new(),
             values: HashMap::new(),
             composer: None,
@@ -1349,14 +1352,15 @@ impl Desk {
             } else if scr.divider {
                 items.push(div().my(px(6.)).h(px(1.)).bg(c(pal::BORDER)).into_any_element());
             }
-            if scr.id == "inbox" && mail && let Some(compose) = doc.toolbar_actions.first() {
+            if scr.id == "inbox" && let Some(compose) = mail_menu::compose(doc, scr) {
                 let action = compose.clone();
                 items.push(div().px(px(4.)).pb(px(10.)).child(Button::new("compose-letter")
                     .primary().w_full().label(s(&action.label)).disabled(self.busy)
                     .on_click(cx.listener(move |this,_,win,cx| this.run(action.clone(),HashMap::new(),false,win,cx)))).into_any_element());
             }
             self.nav_item(scr, &active, 0, &mut items, cx);
-            if scr.id == "inbox" && folders {
+            // Старый сервер отдаёт папки только во вкладках почты.
+            if scr.id == "inbox" && scr.add.is_none() && folders && self.mail_expanded {
                 for tab in doc.tabs.iter().skip(1) {
                     let nav=dsl::Screen{id:tab.id.clone(),title:tab.title.clone(),..Default::default()};
                     self.nav_item(&nav,&active,1,&mut items,cx);
@@ -1436,8 +1440,13 @@ impl Desk {
         // Подсветку решает сервер (`active`): пока Сёма не настроен, на
         // любой адрес он отвечает мастером первого запуска, и подсвечивать
         // спрошенный раздел было бы неправдой.
-        let selected = scr.id == active && !scr.children.iter().any(|child| child.id == active);
+        let mail_root = depth == 0 && scr.id == "inbox";
         let inside = contains_screen(scr, active);
+        let selected = if mail_root && !self.mail_expanded {
+            inside || active.starts_with("mail-client:") || scr.id == active
+        } else {
+            scr.id == active && !scr.children.iter().any(|child| child.id == active)
+        };
         if !scr.no_self || scr.children.is_empty() {
             let id = scr.id.clone();
             let mut row = h_flex()
@@ -1470,7 +1479,29 @@ impl Desk {
             if !scr.badge.is_empty() {
                 row = row.child(text(&scr.badge, 12., level_color(&scr.level).unwrap_or(pal::FAINT)));
             }
-            out.push(row.into_any_element());
+            if mail_root && !scr.children.is_empty() {
+                let (icon, hint) = if self.mail_expanded {
+                    ("icons/chevron-down.svg", "Свернуть почту")
+                } else {
+                    ("icons/chevron-right.svg", "Развернуть почту")
+                };
+                // Отдельная кнопка не вызывает переход на входящие.
+                let toggle = Button::new("desk-toggle-mail").ghost().small()
+                    .icon(Icon::default().path(icon)).tooltip(hint)
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.mail_expanded = !this.mail_expanded;
+                        let saved = crate::server::data_dir()
+                            .and_then(|dir| mail_menu::save(&dir, this.mail_expanded));
+                        if let Err(e) = saved {
+                            this.error = Some(format!("Не удалось сохранить вид меню почты: {e:#}"));
+                        }
+                        cx.notify();
+                    }));
+                out.push(h_flex().w_full().items_center()
+                    .child(row.flex_1().min_w(px(0.))).child(toggle).into_any_element());
+            } else {
+                out.push(row.into_any_element());
+            }
         } else {
             out.push(
                 div()
@@ -1482,7 +1513,8 @@ impl Desk {
                     .into_any_element(),
             );
         }
-        if !scr.children.is_empty() && (scr.open || inside || scr.no_self) {
+        let expanded = if mail_root { self.mail_expanded } else { scr.open || inside || scr.no_self };
+        if !scr.children.is_empty() && expanded {
             for ch in &scr.children {
                 self.nav_item(ch, active, depth + 1, out, cx);
             }
@@ -1885,7 +1917,7 @@ impl Desk {
             toolbar = toolbar.child(capsule(&st.text, if st.level.is_empty() { &st.color } else { &st.level }));
         }
         for (i, a) in doc.toolbar_actions.iter().enumerate() {
-            if i == 0 && doc.panel_kind == "mail" && self.centre_search.is_none() { continue; }
+            if self.centre_search.is_none() && mail_menu::in_sidebar(doc, a) { continue; }
             toolbar = toolbar.child(self.button(a, format!("tool-{i}"), false, cx));
         }
         for (i, a) in doc.toolbar_menu.iter().enumerate() {
@@ -2063,8 +2095,17 @@ impl Desk {
             "step" => self.step(comp, path, cx),
             "metric" => self.metric(comp),
             "figs" | "cards" => {
-                let kids: Vec<AnyElement> =
-                    comp.children.iter().enumerate().map(|(i, ch)| self.comp(ch, format!("{path}.{i}"), cx)).collect();
+                let kids = comp.children.iter().enumerate().map(|(i, ch)| {
+                    if let Some(value) = comp.inline_figure(ch) {
+                        h_flex()
+                            .gap(px(4.))
+                            .child(text(&value, 14., pal::TEXT).font_weight(FontWeight::SEMIBOLD))
+                            .child(text(ch.name(), 13., pal::MUTED))
+                            .into_any_element()
+                    } else {
+                        self.comp(ch, format!("{path}.{i}"), cx)
+                    }
+                });
                 h_flex()
                     .gap(px(12.))
                     .flex_wrap()
@@ -2636,6 +2677,7 @@ fn nav_icon(id: &str) -> Option<&'static str> {
         "inbox" => Some("icons/mail.svg"),
         "calendar" => Some("icons/calendar.svg"),
         "tasks:personal" => Some("icons/list-checks.svg"),
+        "tasks" => Some("icons/clock.svg"),
         "mail-client:folders" => Some("icons/folder.svg"),
         "mail-client:drafts" => Some("icons/file.svg"),
         "mail-client:sent" => Some("icons/send.svg"),
