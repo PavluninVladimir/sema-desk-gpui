@@ -34,6 +34,10 @@ mod pal {
     pub const FAINT: u32 = 0x686B74;
     pub const BORDER: u32 = 0xE3E0D8;
     pub const SUBTLE: u32 = 0xEFECE4;
+    pub const OUTSIDE_HOURS: u32 = 0xF9F9F9;
+    pub const HOUR_RULE: u32 = 0xF7F7F7;
+    pub const SHADED_RULE: u32 = 0xEDEDED;
+    pub const DAY_RULE: u32 = 0xE5E5E5;
     pub const ACCENT: u32 = 0x1F4FD8;
     pub const ACCENT_BG: u32 = 0xE8EDFC;
     pub const OK: u32 = 0x2A7449;
@@ -156,6 +160,8 @@ pub struct Desk {
     mail_query: String,
     mail_return: mail_return::MailReturn,
     mail_expanded: bool,
+    hours_scroll: ScrollHandle,
+    open_mailboxes: HashSet<String>,
     attachments: Vec<attachments::Attachment>,
     values: HashMap<String, String>,
     composer: Option<Entity<InputState>>,
@@ -474,6 +480,8 @@ impl Desk {
             mail_search: None,
             mail_query: String::new(),
             mail_return: Default::default(),
+            hours_scroll: ScrollHandle::new(),
+            open_mailboxes: HashSet::new(),
             mail_expanded: mail_menu::expanded(crate::server::data_dir().ok().as_deref()),
             attachments: Vec::new(),
             values: HashMap::new(),
@@ -794,6 +802,12 @@ impl Desk {
             self.attachments.clear();
             self.values.clear();
             self.composer = None;
+        }
+        if let Some(first) = calendar::start_hour(&doc) {
+            if self.doc.as_ref().and_then(calendar::start_hour).is_none() {
+                self.hours_scroll = ScrollHandle::new();
+                self.hours_scroll.scroll_to_top_of_item(first);
+            }
         }
         self.screen = built;
         self.filter = doc.active_filter.clone();
@@ -1441,6 +1455,8 @@ impl Desk {
         // любой адрес он отвечает мастером первого запуска, и подсвечивать
         // спрошенный раздел было бы неправдой.
         let mail_root = depth == 0 && scr.id == "inbox";
+        let account = depth == 1 && scr.id.starts_with("inbox@");
+        let account_open = account && self.open_mailboxes.contains(&scr.id);
         let inside = contains_screen(scr, active);
         let selected = if mail_root && !self.mail_expanded {
             inside || active.starts_with("mail-client:") || scr.id == active
@@ -1479,16 +1495,27 @@ impl Desk {
             if !scr.badge.is_empty() {
                 row = row.child(text(&scr.badge, 12., level_color(&scr.level).unwrap_or(pal::FAINT)));
             }
-            if mail_root && !scr.children.is_empty() {
-                let (icon, hint) = if self.mail_expanded {
-                    ("icons/chevron-down.svg", "Свернуть почту")
-                } else {
-                    ("icons/chevron-right.svg", "Развернуть почту")
+            if (mail_root || account) && !scr.children.is_empty() {
+                let expanded = if mail_root { self.mail_expanded } else { account_open };
+                let icon = if expanded { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" };
+                let hint = match (mail_root, expanded) {
+                    (true, true) => "Свернуть почту",
+                    (true, false) => "Развернуть почту",
+                    (false, true) => "Свернуть папки ящика",
+                    (false, false) => "Развернуть папки ящика",
                 };
+                let owner=scr.id.clone();
                 // Отдельная кнопка не вызывает переход на входящие.
-                let toggle = Button::new("desk-toggle-mail").ghost().small()
+                let toggle = Button::new(eid(format!("desk-toggle-{owner}"))).ghost().small()
                     .icon(Icon::default().path(icon)).tooltip(hint)
-                    .on_click(cx.listener(|this, _, _, cx| {
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if account {
+                            if !this.open_mailboxes.remove(&owner) {
+                                this.open_mailboxes.insert(owner.clone());
+                            }
+                            cx.notify();
+                            return;
+                        }
                         this.mail_expanded = !this.mail_expanded;
                         let saved = crate::server::data_dir()
                             .and_then(|dir| mail_menu::save(&dir, this.mail_expanded));
@@ -1513,7 +1540,9 @@ impl Desk {
                     .into_any_element(),
             );
         }
-        let expanded = if mail_root { self.mail_expanded } else { scr.open || inside || scr.no_self };
+        let expanded = if mail_root { self.mail_expanded }
+            else if account { account_open }
+            else { scr.open || inside || scr.no_self };
         if !scr.children.is_empty() && expanded {
             for ch in &scr.children {
                 self.nav_item(ch, active, depth + 1, out, cx);
@@ -1916,17 +1945,20 @@ impl Desk {
         if let Some(st) = &doc.status {
             toolbar = toolbar.child(capsule(&st.text, if st.level.is_empty() { &st.color } else { &st.level }));
         }
-        for (i, a) in doc.toolbar_actions.iter().enumerate() {
-            if self.centre_search.is_none() && mail_menu::in_sidebar(doc, a) { continue; }
-            toolbar = toolbar.child(self.button(a, format!("tool-{i}"), false, cx));
-        }
-        for (i, a) in doc.toolbar_menu.iter().enumerate() {
-            toolbar = toolbar.child(self.button(a, format!("toolmenu-{i}"), false, cx));
-        }
-        if self.centre_search.is_none() && has_settings(&doc.screens) {
-            toolbar = toolbar.child(Button::new("centre-open").label("⚙ Настройки")
-                .track_focus(&self.centre_focus)
-                .on_click(cx.listener(|this, _, win, cx| this.show_centre(win, cx))));
+        let calendar_nav = calendar::navigation(doc);
+        if calendar_nav.is_none() {
+            for (i, a) in doc.toolbar_actions.iter().enumerate() {
+                if self.centre_search.is_none() && mail_menu::in_sidebar(doc, a) { continue; }
+                toolbar = toolbar.child(self.button(a, format!("tool-{i}"), false, cx));
+            }
+            for (i, a) in doc.toolbar_menu.iter().enumerate() {
+                toolbar = toolbar.child(self.button(a, format!("toolmenu-{i}"), false, cx));
+            }
+            if self.centre_search.is_none() && has_settings(&doc.screens) {
+                toolbar = toolbar.child(Button::new("centre-open").label("⚙ Настройки")
+                    .track_focus(&self.centre_focus)
+                    .on_click(cx.listener(|this, _, win, cx| this.show_centre(win, cx))));
+            }
         }
         let mut crumb: Option<AnyElement> = None;
         let mut comps: Vec<AnyElement> = Vec::new();
@@ -1935,6 +1967,7 @@ impl Desk {
                 crumb = Some(self.crumb(comp, cx));
                 continue;
             }
+            if calendar_nav.is_some() && comp.style == "calendar-nav" { continue; }
             if comp.style == "calendar-year" {
                 comps.push(self.year_grid(comp, format!("c.{i}"), pane_width - px(56.), cx));
             } else {
@@ -1966,7 +1999,9 @@ impl Desk {
                     .child(toolbar),
             );
         let mut main = v_flex().flex_1().min_w(px(0.)).h_full().child(header);
-        if !doc.tabs.is_empty() && doc.panel_kind != "mail" && !doc.active_tab.starts_with("mail-client:") {
+        if let Some(nav) = calendar_nav {
+            main = main.child(div().px(px(28.)).pb(px(6.)).child(self.calendar_bar(doc, nav, cx)));
+        } else if !doc.tabs.is_empty() && doc.panel_kind != "mail" && !doc.active_tab.starts_with("mail-client:") {
             main = main.child(h_flex().px(px(24.)).pb(px(6.)).child(self.tabs(&doc.tabs, &doc.active_tab, "tab", false, cx)));
         }
         if !doc.subtabs.is_empty() {
@@ -1978,6 +2013,7 @@ impl Desk {
                 .child(div().px(px(24.)).pb(px(6.)).child(self.tabs(&doc.filters, &doc.active_filter, "filter", true, cx)));
         }
         let bars = self.bars(cx);
+        let timetable = calendar::start_hour(doc).is_some();
         let empty_letter = doc.panel_kind=="mail" && doc.components.iter().any(|c| c.style=="mail-empty");
         main = main.child(
             div()
@@ -1986,6 +2022,7 @@ impl Desk {
                 .min_h(px(0.))
                 .overflow_y_scroll()
                 .child(v_flex().px(px(28.)).pt(px(6.)).pb(px(28.)).gap(px(12.))
+                    .when(timetable, |d| d.h_full().min_h(px(210.)))
                     .when(empty_letter,|d| d.h_full().justify_center()).children(bars).children(comps)),
         );
         if let (Some(comp), Some(input)) = (&doc.composer, &self.composer) {
@@ -2679,6 +2716,7 @@ fn nav_icon(id: &str) -> Option<&'static str> {
         "tasks:personal" => Some("icons/list-checks.svg"),
         "tasks" => Some("icons/clock.svg"),
         "mail-client:folders" => Some("icons/folder.svg"),
+        _ if id.starts_with("mail-client:folder~") => Some("icons/folder.svg"),
         "mail-client:drafts" => Some("icons/file.svg"),
         "mail-client:sent" => Some("icons/send.svg"),
         _ if id.starts_with("inbox@") => Some("icons/inbox.svg"),
