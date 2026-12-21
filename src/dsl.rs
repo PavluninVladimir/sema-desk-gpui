@@ -92,6 +92,7 @@ pub struct Notice {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Screen {
+    pub add: Option<Action>,
     pub id: String,
     pub title: String,
     pub badge: String,
@@ -221,6 +222,19 @@ pub struct Badge {
 }
 
 impl Component {
+    // В строке figs сервер передаёт пары «значение + подпись» без поля type.
+    // Явно типизированные метрики и обычные карточки рисуются как прежде.
+    pub fn inline_figure(&self, child: &Component) -> Option<String> {
+        if self.kind != "figs" || !child.kind.is_empty() || child.text.is_empty() {
+            return None;
+        }
+        Some(if child.unit.is_empty() {
+            child.text.clone()
+        } else {
+            format!("{} {}", child.text, child.unit)
+        })
+    }
+
     /// Главная строка: у строк настроек имя лежит в subtitle, а title пуст.
     pub fn name(&self) -> &str {
         if !self.title.is_empty() { &self.title } else { &self.subtitle }
@@ -230,6 +244,17 @@ impl Component {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn figures_accept_plain_values_only_in_their_group() {
+        let group: Component = serde_json::from_str(
+            r#"{"type":"figs","children":[{"title":"отказов","text":"0"},{"title":"занимают","text":"12","unit":"МиБ"},{"type":"metric","text":"4"}]}"#,
+        ).unwrap();
+        assert_eq!(group.inline_figure(&group.children[0]).as_deref(), Some("0"));
+        assert_eq!(group.inline_figure(&group.children[1]).as_deref(), Some("12 МиБ"));
+        assert_eq!(group.inline_figure(&group.children[2]), None);
+        assert_eq!(Component::default().inline_figure(&group.children[0]), None);
+    }
 
     #[test]
     fn null_components_and_unknown_fields_do_not_break() {
