@@ -11,8 +11,12 @@
 //! поднялся». Нет отметки за две минуты — новое останавливается и уходит
 //! в сторону, прежнее возвращается на место и запускается.
 //!
-//! Ставит человек кнопкой; SEMA_DESK_AUTO_UPDATE=1 — сам, без кнопки
-//! (как «Обновлять: сам» у агента; на экран выбор выйдет позже).
+//! Ставит сам, если в меню «Сёма» стоит галочка «Обновлять автоматически»
+//! (так по умолчанию; как «Обновлять: сам» у агента), иначе — человек
+//! кнопкой. Сам ставит только когда окно Сёмы не в фокусе, а новое
+//! приложение после такого обновления поднимается в фоне: перезапуск не
+//! должен случиться у человека под руками. SEMA_DESK_AUTO_UPDATE=1|0
+//! сильнее меню (для разработки и проверок).
 
 use anyhow::{anyhow, bail, Context as _, Result};
 use serde::Deserialize;
@@ -278,7 +282,9 @@ pub fn stage(r: &Release) -> Result<Staged> {
 
 /// Поставить на место и передать сторожу перезапуск. После этого
 /// приложение должно выйти (`cx.quit()`): сторож ждёт его выхода.
-pub fn install_and_restart(s: &Staged) -> Result<()> {
+/// `quiet` — обновление поставлено без кнопки: новое приложение поднимется в
+/// фоне и само скажет, что обновилось.
+pub fn install_and_restart(s: &Staged, quiet: bool) -> Result<()> {
     let prev = s.stage.join("SemaDesk.prev.app");
     let state = state_dir()?;
     let ok = state.join("update-ok");
@@ -289,6 +295,9 @@ pub fn install_and_restart(s: &Staged) -> Result<()> {
         return Err(e).context("не смог поставить новое приложение");
     }
     std::fs::write(state.join("update-pending"), &s.version)?;
+    if quiet {
+        std::fs::write(state.join("update-quiet"), &s.version)?;
+    }
     // Сторож — scripts/update-watch.sh (вшит в приложение). Значения идут
     // ему аргументами, а не вклеиваются в текст: путь с кавычкой или
     // пробелом не станет командой.
@@ -314,19 +323,79 @@ pub fn install_and_restart(s: &Staged) -> Result<()> {
     Ok(())
 }
 
-/// Ставить ли найденный выпуск без кнопки.
+/// Ключ выбора в `desk.json`.
+const AUTO_KEY: &str = "auto_update";
+
+/// Выбор из `desk.json`, прочитанный один раз: окно спрашивает его при
+/// каждой перерисовке. 0 — ещё не читали, 1 — да, 2 — нет.
+static AUTO_CHOICE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// Ставить ли найденный выпуск без кнопки: переменная, потом выбор в меню,
+/// потом умолчание — да.
 pub fn auto() -> bool {
-    std::env::var("SEMA_DESK_AUTO_UPDATE").is_ok_and(|v| v == "1")
+    use std::sync::atomic::Ordering;
+    let file = match AUTO_CHOICE.load(Ordering::Relaxed) {
+        1 => Some(true),
+        2 => Some(false),
+        _ => {
+            let v = auto_from(None, crate::server::data_dir().ok().and_then(|d| crate::link::read_flag(&d, AUTO_KEY)));
+            AUTO_CHOICE.store(if v { 1 } else { 2 }, Ordering::Relaxed);
+            Some(v)
+        }
+    };
+    auto_from(auto_forced(), file)
+}
+
+fn auto_from(forced: Option<bool>, file: Option<bool>) -> bool {
+    forced.or(file).unwrap_or(true)
+}
+
+/// SEMA_DESK_AUTO_UPDATE=1|0 — выбор задан переменной, и меню его не
+/// переключает.
+pub fn auto_forced() -> Option<bool> {
+    match std::env::var("SEMA_DESK_AUTO_UPDATE").ok()?.trim() {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
+}
+
+/// Запомнить выбор «Обновлять автоматически».
+pub fn set_auto(on: bool) -> Result<()> {
+    let data = crate::server::data_dir()?;
+    crate::link::save_value(&data, AUTO_KEY, serde_json::Value::Bool(on))?;
+    AUTO_CHOICE.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+/// Это приложение запустил сторож после обновления, поставленного без
+/// кнопки: не выходить на передний план. Отметка снимается при чтении и
+/// действует только для той версии, на которую обновлялись: прежнюю,
+/// которую сторож вернул, человек должен увидеть.
+pub fn take_quiet_start() -> bool {
+    let Ok(state) = state_dir() else { return false };
+    let path = state.join("update-quiet");
+    let said = std::fs::read_to_string(&path).unwrap_or_default();
+    let _ = std::fs::remove_file(&path);
+    said.trim() == VERSION
 }
 
 /// Сёма в новом приложении поднялся: отметка для сторожа, прежнее
 /// приложение больше не нужно. Вызывается после первого ответа сервера.
-pub fn mark_started() {
-    let Ok(state) = state_dir() else { return };
+///
+/// Ждали другую версию — значит, сторож её не дождался и вернул эту:
+/// ответ — номер версии, которая не поднялась.
+pub fn mark_started() -> Option<String> {
+    let state = state_dir().ok()?;
     let pending = state.join("update-pending");
-    if pending.exists() {
+    let want = std::fs::read_to_string(&pending).ok()?;
+    let _ = std::fs::remove_file(&pending);
+    let want = want.trim().to_string();
+    if want == VERSION {
         let _ = std::fs::write(state.join("update-ok"), VERSION);
-        let _ = std::fs::remove_file(pending);
+        None
+    } else {
+        Some(want)
     }
 }
 
@@ -347,6 +416,14 @@ mod tests {
     #[test]
     fn archive_is_not_the_menubar_release() {
         assert_ne!(asset_name(), "sema-desk.zip");
+    }
+
+    #[test]
+    fn auto_update_is_on_unless_turned_off() {
+        assert!(auto_from(None, None), "по умолчанию — само");
+        assert!(!auto_from(None, Some(false)));
+        assert!(auto_from(Some(true), Some(false)), "переменная сильнее меню");
+        assert!(!auto_from(Some(false), None));
     }
 
     #[test]

@@ -162,6 +162,11 @@ pub struct Desk {
     update_checking: bool,
     /// Проверку начал человек: итог сказать окном.
     update_asked: bool,
+    /// Этот запуск — после обновления без кнопки: сказать об этом в окне.
+    updated_quietly: bool,
+    /// Версия, которая не поднялась и которую сторож откатил: без кнопки
+    /// её больше не ставим.
+    update_failed: Option<String>,
     /// Опрос экрана и проверка выпусков запущены (один раз на окно).
     watching: bool,
     /// Связь со встроенным Сёмой в этом запуске — подпись внизу меню.
@@ -352,6 +357,28 @@ pub fn check_update(cx: &mut App) {
     let _ = handle.update(cx, |desk, cx| desk.check_update_now(cx));
 }
 
+/// Приложение поднял сторож после обновления без кнопки: окно не выходит на
+/// передний план, а в окне — строка, что Sema Desk обновился сам.
+pub struct QuietStart(pub bool);
+
+impl Global for QuietStart {}
+
+/// «Обновлять автоматически» из меню: переключить и, если включили, а новая
+/// версия уже найдена, поставить её при первом же случае.
+pub fn toggle_auto_update(cx: &mut App) {
+    let on = !crate::update::auto();
+    if let Err(e) = crate::update::set_auto(on) {
+        eprintln!("Sema Desk: выбор «Обновлять автоматически» не сохранился: {e:#}");
+    }
+    crate::set_menus(cx);
+    let Some(handle) = cx.try_global::<DeskHandle>().map(|h| h.0.clone()) else { return };
+    let away = cx.active_window().is_none();
+    let _ = handle.update(cx, |desk, cx| {
+        desk.try_auto_install(away, cx);
+        cx.notify();
+    });
+}
+
 /// «Позже» в окне вопроса — как кнопка «Позже» на полосе.
 fn postpone_update(version: Option<String>, cx: &mut App) {
     let Some(handle) = cx.try_global::<DeskHandle>().map(|h| h.0.clone()) else { return };
@@ -368,7 +395,7 @@ pub fn install_update(cx: &mut App) {
         let Some(r) = desk.update.clone() else { return };
         if r.installable() {
             desk.update_later = None;
-            desk.install_update(cx);
+            desk.install_update(false, cx);
         } else {
             open_path(&r.page);
         }
@@ -400,6 +427,8 @@ impl Desk {
         // Выпуски проверяются и тогда, когда встроенный Сёма не поднялся:
         // новая версия бывает ровно тем, что чинит запуск.
         Self::start_update_watch(cx);
+        Self::start_auto_install_watch(cx);
+        let updated_quietly = cx.try_global::<QuietStart>().is_some_and(|q| q.0);
         let task = cx.background_executor().spawn(async move { crate::server::start() });
         cx.spawn(async move |this, cx| {
             let res = task.await;
@@ -408,6 +437,7 @@ impl Desk {
         .detach();
         let mut desk = Self::blank(cx);
         desk._quit = Some(quit);
+        desk.updated_quietly = updated_quietly;
         desk
     }
 
@@ -440,6 +470,8 @@ impl Desk {
             update_later: None,
             update_checking: false,
             update_asked: false,
+            updated_quietly: false,
+            update_failed: None,
             watching: false,
             link_label: String::new(),
             centre: None,
@@ -470,8 +502,26 @@ impl Desk {
                 // (для разработки и проверок), иначе — тот, что выберет Сёма.
                 let first = std::env::var("SEMA_DESK_SCREEN").unwrap_or_default();
                 self.navigate(first, cx);
-                self.info = note;
-                crate::update::mark_started();
+                self.info = note.or_else(|| {
+                    std::mem::take(&mut self.updated_quietly).then(|| {
+                        format!(
+                            "Sema Desk обновился сам до {}: Сёма внутри — тоже, данные на месте.",
+                            crate::update::VERSION
+                        )
+                    })
+                });
+                if let Some(v) = crate::update::mark_started() {
+                    // сторож вернул эту версию: ту, что не поднялась, без кнопки
+                    // больше не ставим
+                    if self.info.is_none() {
+                        self.info = Some(format!(
+                            "Sema Desk {v} не поднялся за две минуты, и вернулась прежняя версия {}. \
+                             Сам он её больше ставить не будет: попробовать ещё раз — «Обновить до …» в меню «Сёма».",
+                            crate::update::VERSION
+                        ));
+                    }
+                    self.update_failed = Some(v);
+                }
                 // после смены связи сервер новый, а опрос тот же: второй
                 // круг опроса удвоил бы запросы (выпуски проверяются с окна)
                 if !self.watching {
@@ -785,11 +835,9 @@ impl Desk {
         };
         match res {
             Ok(Some(r)) => {
-                let go = crate::update::auto() && r.installable() && !self.update_busy;
                 self.update = Some(r);
-                if go {
-                    self.install_update(cx);
-                }
+                let away = cx.active_window().is_none();
+                self.try_auto_install(away, cx);
             }
             Ok(None) => self.update = None,
             Err(e) => eprintln!("Sema Desk: проверка обновлений: {e:#}"),
@@ -843,7 +891,37 @@ impl Desk {
         }
     }
 
-    fn install_update(&mut self, cx: &mut Context<Self>) {
+    /// Поставить без кнопки, если так выбрано, выпуск ставится сам, его не
+    /// отложили «Позже» и окно Сёмы не в фокусе (`away`): перезапуск не
+    /// должен случиться у человека под руками. Иначе — дождаться: окно
+    /// проверяет это раз в полминуты (`start_auto_install_watch`).
+    fn try_auto_install(&mut self, away: bool, cx: &mut Context<Self>) {
+        let Some(r) = &self.update else { return };
+        let go = away
+            && crate::update::auto()
+            && r.installable()
+            && !self.update_busy
+            && self.update_later.as_ref() != Some(&r.version)
+            && self.update_failed.as_ref() != Some(&r.version)
+            && self.update_error.is_none();
+        if go {
+            self.install_update(true, cx);
+        }
+    }
+
+    fn start_auto_install_watch(cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_secs(30)).await;
+            let away = cx.update(|cx| cx.active_window().is_none());
+            if this.update(cx, |this, cx| this.try_auto_install(away, cx)).is_err() {
+                break;
+            }
+        })
+        .detach();
+    }
+
+    /// `quiet` — без кнопки: новое приложение поднимется в фоне.
+    fn install_update(&mut self, quiet: bool, cx: &mut Context<Self>) {
         let Some(r) = self.update.clone() else { return };
         if self.update_busy {
             return;
@@ -857,7 +935,7 @@ impl Desk {
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |this, cx| {
-                let done = res.and_then(|staged| crate::update::install_and_restart(&staged));
+                let done = res.and_then(|staged| crate::update::install_and_restart(&staged, quiet));
                 match done {
                     Ok(()) => cx.quit(),
                     Err(e) => {
@@ -1473,6 +1551,12 @@ impl Desk {
                     crate::update::VERSION,
                     crate::update::MOVE_TO_APPLICATIONS
                 ),
+                None if crate::update::auto() && r.installable() => format!(
+                    "Есть Sema Desk {} — у вас {}. Поставится сам, когда вы переключитесь на другое приложение; \
+                     Сёма внутри обновится вместе с ним, данные останутся на месте.",
+                    r.version,
+                    crate::update::VERSION
+                ),
                 None => format!(
                     "Есть Sema Desk {} — у вас {}. Сёма внутри обновится вместе с приложением, данные останутся на месте.",
                     r.version,
@@ -1486,7 +1570,7 @@ impl Desk {
                     .small()
                     .label(if self.update_busy { "Скачиваю…" } else { "Обновить и перезапустить" })
                     .disabled(self.update_busy)
-                    .on_click(cx.listener(|this, _, _, cx| this.install_update(cx)))
+                    .on_click(cx.listener(|this, _, _, cx| this.install_update(false, cx)))
                     .into_any_element()
             } else {
                 let page = r.page.clone();

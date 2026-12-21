@@ -20,7 +20,20 @@ use gpui_kit::*;
 // macOS не читает — доступность решает только наличие обработчика.
 actions!(
     sema_desk,
-    [Quit, LinkSocket, LinkPort, CheckUpdate, InstallUpdate, UpdateInfo, About, OpenSettings, Hide, HideOthers, ShowAll]
+    [
+        Quit,
+        LinkSocket,
+        LinkPort,
+        CheckUpdate,
+        InstallUpdate,
+        UpdateInfo,
+        ToggleAutoUpdate,
+        About,
+        OpenSettings,
+        Hide,
+        HideOthers,
+        ShowAll
+    ]
 );
 
 fn main() {
@@ -49,6 +62,10 @@ fn main() {
         cx.on_action(|_: &LinkPort, cx: &mut App| view::switch_link(link::Link::Port, cx));
         cx.on_action(|_: &CheckUpdate, cx: &mut App| view::check_update(cx));
         cx.on_action(|_: &InstallUpdate, cx: &mut App| view::install_update(cx));
+        cx.on_action(|_: &ToggleAutoUpdate, cx: &mut App| view::toggle_auto_update(cx));
+        // после обновления без кнопки новое приложение не выходит вперёд
+        let quiet = update::take_quiet_start();
+        cx.set_global(view::QuietStart(quiet));
         set_menus(cx);
         let bounds = Bounds::centered(None, size(px(1280.), px(820.)), cx);
         let options = WindowOptions {
@@ -64,7 +81,9 @@ fn main() {
             }
         })
         .detach();
-        cx.activate(true);
+        if !quiet {
+            cx.activate(true);
+        }
     });
 }
 
@@ -82,6 +101,9 @@ pub fn set_menus(cx: &mut App) {
             view::UpdAct::Install => MenuItem::action(label, InstallUpdate),
             view::UpdAct::Info => MenuItem::action(label, UpdateInfo).disabled(true),
         });
+    }
+    if update::auto_forced().is_none() {
+        items.push(MenuItem::action("Обновлять автоматически", ToggleAutoUpdate).checked(update::auto()));
     }
     items.push(MenuItem::action("Настройки…", OpenSettings));
     items.push(MenuItem::separator());
