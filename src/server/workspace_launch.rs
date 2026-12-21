@@ -106,6 +106,28 @@ fn isolated_restart() -> Result<()> {
         "не объяснён пустой поиск"
     );
     check_draft(&client)?;
+    // Настройки, календарь и трекер должны работать и без модели.
+    for (screen, expected) in [("health", "health"), ("notifications", "notifications"),
+        ("calendar", "calendar"), ("tasks:personal", "tasks:personal")] {
+        let Fetched::Changed(d, _) = client.screen(screen, "", None)? else {
+            anyhow::bail!("нет документа {screen}")
+        };
+        ensure!(d.active == expected, "открыт другой раздел вместо {screen}");
+        if screen == "calendar" {
+            ensure!(d.tabs.len()==4 && d.components.iter().any(|c| c.style=="calendar-hours" && c.children.len()==7),
+                "нет четырёх видов и недельной сетки");
+        }
+    }
+    let Fetched::Changed(task, _) = client.screen("tasks:personal~new", "", None)? else {
+        anyhow::bail!("нет редактора задачи")
+    };
+    let add = task.components.iter().find_map(|c| c.submit.as_ref())
+        .ok_or_else(||anyhow::anyhow!("нет команды добавления задачи"))?;
+    client.action(&ActionRequest {
+        action: add.action.clone(), target: add.target.clone(), screen: task.screen,
+        params: [("title".into(),"Проверить встречу".into()),("status".into(),"working".into())].into(),
+        ..Default::default()
+    })?;
     let created = client.action(&ActionRequest {
         action: "new_chat".into(),
         screen: "chats".into(),
@@ -177,6 +199,11 @@ fn isolated_restart() -> Result<()> {
     );
     ensure!(second.at.link() == first.at.link(), "сменился транспорт");
     let new_client = Client::new(&second.at, second.token.clone());
+    let Fetched::Changed(tracker, _) = new_client.screen("tasks:personal~working", "", None)? else {
+        anyhow::bail!("нет списка активных дел")
+    };
+    ensure!(tracker.components.iter().flat_map(|c| &c.children)
+        .any(|c| c.subtitle == "Проверить встречу"), "не восстановлена задача в работе");
     let Fetched::Changed(saved, _) = new_client.screen(&created.screen, "", None)? else {
         anyhow::bail!("нет документа после запуска")
     };

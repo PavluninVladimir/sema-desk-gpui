@@ -6099,6 +6099,7 @@ name = "sema-desk"
 version = "1.0.0"
 dependencies = [
  "anyhow",
+ "base64 0.23.1",
  "dirs 6.0.0",
  "embed-resource",
  "getrandom 0.3.4",

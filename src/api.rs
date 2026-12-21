@@ -111,6 +111,7 @@ impl Client {
             .agent
             .get(&format!("{}/api/ui", self.base))
             .query("screen", screen)
+            .header("X-Sema-Layout", "desk")
             .header("Authorization", &format!("Bearer {}", self.token))
             .header("X-Sema-UI", &DICTIONARY.to_string());
         if !search.is_empty() {
@@ -142,9 +143,25 @@ impl Client {
     /// Действие человека. Сервер отвечает готовым документом экрана, на
     /// который действие увело.
     pub fn action(&self, req: &ActionRequest) -> Result<Document> {
+        self.send_action(req)
+    }
+
+    pub fn action_with_files(&self, req: &ActionRequest, files: &[impl Serialize]) -> Result<Document> {
+        #[derive(Serialize)]
+        struct WithFiles<'a, F> {
+            #[serde(flatten)]
+            action: &'a ActionRequest,
+            #[serde(rename = "deskFiles")]
+            files: &'a [F],
+        }
+        self.send_action(&WithFiles { action: req, files })
+    }
+
+    fn send_action(&self, req: &impl Serialize) -> Result<Document> {
         let mut resp = self
             .agent
             .post(&format!("{}/api/action", self.base))
+            .header("X-Sema-Layout", "desk")
             .header("Authorization", &format!("Bearer {}", self.token))
             .header("X-Sema-UI", &DICTIONARY.to_string())
             .send_json(req)
@@ -186,7 +203,7 @@ impl Client {
 
 /// Часовой пояс машины по ссылке /etc/localtime: сервер берёт его как пояс
 /// хозяина, если сам ещё не знает (`X-Sema-TZ`).
-fn local_timezone() -> String {
+pub(crate) fn local_timezone() -> String {
     if let Ok(tz) = std::env::var("TZ") {
         if !tz.is_empty() {
             return tz;

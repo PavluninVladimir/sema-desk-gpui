@@ -6,8 +6,8 @@
 # SEMA_DESK_ARCH=universal (по умолчанию) — arm64 и x86_64 в одном файле,
 #   host — только своя архитектура (быстро, для проверки).
 # SEMA_DESK_VERSION — номер; по умолчанию из version.sh.
-# SEMA_DESK_SIGN — удостоверение для codesign; по умолчанию «-» (ad hoc):
-#   подпись нужна хотя бы такая — без неё обновление не встанет.
+# SEMA_DESK_SIGN — локальная подпись, по умолчанию «-» (ad hoc).
+# SEMA_RELEASE=1 — подготовить .app для sign-release.sh и package-mac.sh.
 # Исходники сервера — как у scripts/build-server.sh (SEMA_SERVER_SRC или клон).
 set -eu
 cd "$(dirname "$0")/.."
@@ -64,11 +64,9 @@ cat > "$app/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
+# Публичный выпуск подписывается отдельно, после сборки и без запуска кода.
+if [ "${SEMA_RELEASE:-}" = 1 ]; then
+	exit 0
+fi
 codesign --force --deep --options runtime --sign "$sign" "$app"
-codesign --verify --deep --strict "$app"
-said=$("$app/Contents/MacOS/sema-desk" --version)
-[ "$said" = "$version" ] || { echo "приложение называет себя $said, а собиралось $version" >&2; exit 1; }
-
-ditto -c -k --keepParent "$app" "$dist/SemaDesk-macos.zip"
-(cd "$dist" && shasum -a 256 SemaDesk-macos.zip > SHA256SUMS)
-echo "готово: $dist (Desk $version · Server $server_version)"
+exec sh scripts/package-mac.sh
