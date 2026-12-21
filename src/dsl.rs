@@ -63,6 +63,8 @@ pub struct Filter {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PanelItem {
+    pub unread: bool,
+    pub starred: bool,
     pub preview: String,
     pub id: String,
     pub title: String,
@@ -91,6 +93,7 @@ pub struct Notice {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Screen {
+    pub icon: String,
     pub add: Option<Action>,
     pub id: String,
     pub title: String,
