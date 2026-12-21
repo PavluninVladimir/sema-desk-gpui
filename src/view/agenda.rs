@@ -39,11 +39,13 @@ pub(super) struct Agenda {
     pub(super) open: bool,
     tasks: bool,
     day: Date,
+    anchor: Option<Date>,
     generation: u64,
     busy: bool,
     error: bool,
     doc: Option<dsl::Document>,
     etag: Option<String>,
+    next_poll: Option<std::time::Instant>,
     pub(super) origin: Option<String>,
 }
 impl Default for Agenda {
@@ -52,11 +54,13 @@ impl Default for Agenda {
             open: false,
             tasks: false,
             day: today(),
+            anchor: None,
             generation: 0,
             busy: false,
             error: false,
             doc: None,
             etag: None,
+            next_poll: None,
             origin: None,
         }
     }
@@ -68,28 +72,56 @@ impl Agenda {
         self.busy = false;
         self.doc = None;
         self.etag = None;
+        self.next_poll = None;
+    }
+    fn snapshot(&self) -> Option<&dsl::Component> {
+        self.doc
+            .as_ref()?
+            .components
+            .iter()
+            .find(|c| c.style == "calendar-agenda")
+    }
+    fn covers(&self, day: Date) -> bool {
+        let id = day.to_string();
+        self.snapshot().is_some_and(|c| c.id <= id && id < c.meta)
+    }
+    // Return true only if selecting the day needs new data. While the
+    // initial snapshot is in flight, coalesce rapid clicks to the last date.
+    fn select(&mut self, day: Date, tasks: bool) -> bool {
+        if self.open && !tasks && !self.tasks && (self.busy || self.covers(day)) {
+            self.day = day;
+            return false;
+        }
+        self.close();
+        self.open = true;
+        self.tasks = tasks;
+        self.day = day;
+        self.anchor = Some(day);
+        self.error = false;
+        true
     }
     fn target(&self) -> String {
         if self.tasks {
             "tasks:personal".into()
         } else {
-            format!("calendar:day~{}", self.day)
+            format!("calendar:agenda~{}", self.anchor.unwrap_or(self.day))
         }
     }
 }
 
 impl Desk {
     fn show_day(&mut self, day: Date, tasks: bool, cx: &mut Context<Self>) {
-        self.agenda.close();
-        self.agenda.open = true;
-        self.agenda.tasks = tasks;
-        self.agenda.day = day;
-        self.agenda.error = false;
-        self.refresh_day(cx);
+        if self.agenda.select(day, tasks) {
+            self.refresh_day(cx);
+        }
         cx.notify();
     }
     pub(super) fn refresh_day(&mut self, cx: &mut Context<Self>) {
         if self.agenda.busy
+            || self
+                .agenda
+                .next_poll
+                .is_some_and(|t| std::time::Instant::now() < t)
             || !self.agenda.open
             || !self.doc.as_ref().is_some_and(|d| d.panel_kind == "mail")
         {
@@ -98,6 +130,7 @@ impl Desk {
         let Some(client) = self.client.clone() else {
             return;
         };
+        let requested = self.agenda.anchor.unwrap_or(self.agenda.day);
         let screen = self.agenda.target();
         let tag = self.agenda.etag.clone();
         let token = self.agenda.generation;
@@ -115,15 +148,36 @@ impl Desk {
                 a.busy = false;
                 let failed = a.error;
                 a.error = res.is_err();
+                let unchanged = matches!(&res, Ok(Fetched::Same));
                 match res {
                     Ok(Fetched::Changed(d, tag)) => {
                         a.doc = Some(d);
                         a.etag = tag;
                     }
-                    Ok(Fetched::Same) if !failed => return,
+                    Ok(Fetched::Same) if !failed && a.tasks => return,
                     _ => {}
                 }
-                cx.notify()
+                if !a.tasks && !a.error {
+                    if !a.covers(a.day) {
+                        let day = a.day;
+                        a.close();
+                        if day != requested {
+                            this.show_day(day, false, cx);
+                            return;
+                        }
+                        a.open = true;
+                        a.error = true;
+                    } else if a
+                        .doc
+                        .as_ref()
+                        .is_some_and(|d| !d.subheading.contains("Обновляем встречи"))
+                    {
+                        a.next_poll = Some(std::time::Instant::now() + Duration::from_secs(30));
+                    }
+                }
+                if !unchanged || failed {
+                    cx.notify()
+                }
             });
         })
         .detach();
@@ -275,20 +329,22 @@ impl Desk {
                     Button::new("agenda-retry")
                         .label("Повторить")
                         .small()
-                        .on_click(
-                            cx.listener(move |this, _, _, cx| this.show_day(date, tasks, cx)),
-                        ),
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.agenda.next_poll = None;
+                            this.refresh_day(cx)
+                        })),
                 );
         }
-        if let Some(doc) = &ag.doc {
+        if let Some(doc) = ag.doc.as_ref().filter(|_| tasks || ag.covers(date)) {
+            let date_id = date.to_string();
             let mut count = 0;
             let mut partial = false;
             if !tasks && let Some((_, status)) = doc.subheading.split_once(" · ") {
-                partial = !status.starts_with("Обновлено в ") || status.contains(" · ");
+                partial = status.split(" · ").any(|s| !s.starts_with("Обновлено в "));
                 body = body.child(text(status, 11., pal::MUTED));
             }
             for block in &doc.components {
-                if tasks && block.kind != "section" || !tasks && block.style != "calendar-hours" {
+                if tasks && block.kind != "section" || !tasks && block.style != "calendar-agenda" {
                     continue;
                 }
                 let rows = if tasks {
@@ -299,8 +355,9 @@ impl Desk {
                     block
                         .children
                         .iter()
+                        .find(|day| day.id == date_id)
+                        .into_iter()
                         .flat_map(|day| &day.children)
-                        .flat_map(|slot| &slot.children)
                         .collect()
                 };
                 for row in rows {
@@ -347,7 +404,7 @@ impl Desk {
         panel
             .child(
                 div()
-                    .id(eid(format!("agenda-scroll-{}", ag.target())))
+                    .id(eid(format!("agenda-scroll-{tasks}-{date}")))
                     .flex_1()
                     .min_h(px(0.))
                     .border_t_1()
@@ -363,6 +420,34 @@ impl Desk {
 mod tests {
     use super::{Agenda, compact, monday, shift};
     use gpui_kit::px;
+    #[test]
+    fn changing_dates_uses_one_snapshot_even_across_months() {
+        let mut a = Agenda::default();
+        let d = "2026-12-24".parse().unwrap();
+        assert!(a.select(d, false));
+        a.busy = true;
+        assert!(!a.select(shift(d, 4), false));
+        a.busy = false;
+        a.doc = Some(super::dsl::Document {
+            components: vec![super::dsl::Component {
+                style: "calendar-agenda".into(),
+                id: "2026-06-01".into(),
+                meta: "2027-06-01".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+        a.etag = Some("same".into());
+        let target = a.target();
+        for day in [d, shift(d, 1), shift(d, 20), shift(d, -60), d] {
+            assert!(!a.select(day, false));
+            assert_eq!(a.target(), target);
+            assert_eq!(a.etag.as_deref(), Some("same"));
+            assert_eq!(a.day, day);
+        }
+        assert!(a.select("2027-06-01".parse().unwrap(), false));
+        assert!(a.etag.is_none() && a.doc.is_none());
+    }
     #[test]
     fn week_crosses_new_year() {
         let day = "2027-01-03".parse().unwrap();

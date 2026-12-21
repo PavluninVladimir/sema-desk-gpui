@@ -15,6 +15,8 @@ mod rail;
 mod alerts;
 mod agenda;
 mod letter;
+#[cfg(target_os = "macos")]
+mod html_letter;
 mod signatures;
 mod mail_parts;
 mod reader;
@@ -2244,6 +2246,7 @@ impl Desk {
                     ))
                     .child(toolbar.when(mail&&reading.is_some()||writing.is_some(),|t|t.w_full())),
             );
+        let html_letter = cfg!(target_os = "macos") && doc.components.iter().any(|c| c.style == "mail-html");
         let mut main = v_flex().flex_1().min_w(px(0.)).h_full().child(header);
         if let Some(nav) = calendar_nav {
             main = main.child(div().px(px(28.)).pb(px(6.)).child(self.calendar_bar(doc, nav, cx)));
@@ -2269,6 +2272,7 @@ impl Desk {
                 .overflow_y_scroll()
                 .child(v_flex().w_full().when(writing.is_some(),|d| d.h_full().bg(c(pal::CARD)))
                     .when(writing.is_none(),|d|d.px(px(if mail{18.}else{28.})).pt(px(6.)).pb(px(28.)).gap(px(12.)))
+                    .when(html_letter, |d| d.h_full().pb(px(10.)))
                     .when(timetable, |d| d.h_full().min_h(px(210.)))
                     .when(empty_letter,|d| d.h_full().justify_center()).children(bars).children(comps)),
         );
@@ -2371,6 +2375,9 @@ impl Desk {
             },
             "text" if comp.style=="wiki-body" => div().max_w(px(760.)).py(px(8.))
                 .child(text(&comp.text,15.,pal::TEXT).line_height(px(24.))).into_any_element(),
+            #[cfg(target_os = "macos")]
+            "text" if comp.style=="mail-html" => html_letter::Letter {id:path,html:s(&comp.text)}.into_any_element(),
+            #[cfg(not(target_os = "macos"))]
             "text" if comp.style=="mail-html" => div().py(px(8.)).w_full().min_w(px(0.)).text_size(px(14.)).line_height(px(22.))
                 .child(gpui_kit::component::text::TextView::html(eid(path),s(&comp.text)).selectable(true)).into_any_element(),
             "text" if comp.style=="mail-body" => div().py(px(8.)).child(text(&comp.text,14.,pal::TEXT)
