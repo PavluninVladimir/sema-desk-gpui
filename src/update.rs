@@ -190,7 +190,59 @@ fn state_dir() -> Result<PathBuf> {
     Ok(d)
 }
 
-fn download(url: &str, to: &Path) -> Result<()> {
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum Progress {
+    #[default]
+    Preparing,
+    Download { received: u64, total: Option<u64> },
+    Verifying,
+    Unpacking,
+    CheckingApp,
+}
+
+impl Progress {
+    pub fn display(self) -> (String, Option<f32>) {
+        match self {
+            Self::Preparing => ("Подготовка загрузки…".into(), None),
+            Self::Download { received, total } => {
+                let mb = received as f64 / 1_048_576.;
+                if let Some(size) = total.filter(|&n| n > 0 && received <= n) {
+                    let share = received as f64 / size as f64;
+                    (format!("Загружено {mb:.1} из {:.1} МиБ · {}%", size as f64 / 1_048_576., (share * 100.).floor() as u32), Some(share as f32))
+                } else {
+                    (format!("Загружено {mb:.1} МиБ"), None)
+                }
+            }
+            Self::Verifying => ("Проверка целостности архива…".into(), Some(1.)),
+            Self::Unpacking => ("Распаковка обновления…".into(), Some(1.)),
+            Self::CheckingApp => ("Проверка подписи и версии…".into(), Some(1.)),
+        }
+    }
+}
+
+fn copy_archive(mut reader: impl std::io::Read, mut file: impl std::io::Write,
+                total: Option<u64>, mut report: impl FnMut(Progress)) -> Result<()> {
+    let mut buffer = [0; 64 * 1024];
+    let mut received = 0;
+    report(Progress::Download { received, total });
+    loop {
+        let n = match reader.read(&mut buffer) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e.into()),
+        };
+        file.write_all(&buffer[..n])?;
+        received += n as u64;
+        report(Progress::Download { received, total });
+    }
+    if total.is_some_and(|size| size != received) {
+        bail!("Загрузка прервалась. Попробуйте обновить Сёму ещё раз.");
+    }
+    Ok(())
+}
+
+fn download(url: &str, to: &Path, report: impl FnMut(Progress)) -> Result<()> {
     let mut resp = agent()
         .get(url)
         .header("User-Agent", &format!("SemaDesk/{VERSION}"))
@@ -199,9 +251,8 @@ fn download(url: &str, to: &Path) -> Result<()> {
     if !resp.status().is_success() {
         bail!("{url}: HTTP {}", resp.status());
     }
-    let mut file = std::fs::File::create(to)?;
-    std::io::copy(&mut resp.body_mut().as_reader(), &mut file)?;
-    Ok(())
+    let total = resp.body().content_length();
+    copy_archive(resp.body_mut().as_reader(), std::fs::File::create(to)?, total, report)
 }
 
 fn sha256(path: &Path) -> Result<String> {
@@ -230,7 +281,7 @@ pub struct Staged {
 
 /// Скачать и проверить выпуск. Ничего не меняет на месте: работающее
 /// приложение остаётся как было, пока не вызван `install_and_restart`.
-pub fn stage(r: &Release) -> Result<Staged> {
+pub fn stage(r: &Release, mut report: impl FnMut(Progress)) -> Result<Staged> {
     if !cfg!(target_os = "macos") {
         bail!("на этой системе Sema Desk пока обновляется вручную — со страницы выпуска");
     }
@@ -251,8 +302,9 @@ pub fn stage(r: &Release) -> Result<Staged> {
     })?;
     let zip = stage.join(asset_name());
     let sums_file = stage.join("SHA256SUMS");
-    download(sums, &sums_file)?;
-    download(archive, &zip)?;
+    download(sums, &sums_file, |_| {})?;
+    download(archive, &zip, &mut report)?;
+    report(Progress::Verifying);
     let want = std::fs::read_to_string(&sums_file)?
         .lines()
         .find_map(|l| {
@@ -266,12 +318,14 @@ pub fn stage(r: &Release) -> Result<Staged> {
     if got != want {
         bail!("сумма архива не сошлась с SHA256SUMS — архив испорчен или подменён, ставить не буду");
     }
+    report(Progress::Unpacking);
     let unpacked = stage.join("unpacked");
     run(Command::new("ditto").arg("-x").arg("-k").arg(&zip).arg(&unpacked), "распаковка")?;
     let new_app = unpacked.join("SemaDesk.app");
     if !new_app.is_dir() {
         bail!("в архиве нет SemaDesk.app");
     }
+    report(Progress::CheckingApp);
     run(Command::new("codesign").args(["--verify", "--deep", "--strict"]).arg(&new_app), "проверка подписи")?;
     let said = run(Command::new(new_app.join("Contents/MacOS/sema-desk")).arg("--version"), "проверка нового приложения")?;
     if said != r.version {
@@ -433,5 +487,30 @@ mod tests {
         )));
         assert!(!is_translocated(Path::new("/Applications/SemaDesk.app")));
         assert!(!is_translocated(Path::new("/Users/me/Downloads/SemaDesk.app")));
+    }
+}
+
+#[cfg(test)]
+mod download_tests {
+    use super::{Progress, copy_archive};
+
+    #[test]
+    fn bytes_are_reported_only_after_writing() {
+        let data = vec![1u8; 131072];
+        let mut saved = Vec::new();
+        let mut progress = Vec::new();
+        copy_archive(&data[..], &mut saved, Some(131072), |p| progress.push(p.display().1)).unwrap();
+        assert_eq!(saved, data);
+        assert_eq!(progress, [Some(0.), Some(0.5), Some(1.)]);
+        assert!(copy_archive(&data[..], std::io::sink(), Some(131073), |_| {}).is_err());
+    }
+
+    #[test]
+    fn missing_length_does_not_invent_a_percentage() {
+        for total in [None, Some(0), Some(1)] {
+            let (label, fraction) = Progress::Download { received: 200, total }.display();
+            assert!(!label.contains('%'));
+            assert_eq!(fraction, None);
+        }
     }
 }

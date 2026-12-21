@@ -155,6 +155,7 @@ pub struct Desk {
     /// Вышедший выпуск Sema Desk новее этой сборки.
     update: Option<crate::update::Release>,
     update_busy: bool,
+    update_progress: crate::update::Progress,
     update_error: Option<String>,
     /// Выпуск, отложенный кнопкой «Позже»: до следующего не напоминать.
     update_later: Option<String>,
@@ -466,6 +467,7 @@ impl Desk {
             phrase_shown: false,
             update: None,
             update_busy: false,
+            update_progress: Default::default(),
             update_error: None,
             update_later: None,
             update_checking: false,
@@ -931,7 +933,25 @@ impl Desk {
         self.sync_update_menu(cx);
         cx.notify();
         let r_version = r.version.clone();
-        let task = cx.background_executor().spawn(async move { crate::update::stage(&r) });
+        self.update_progress = Default::default();
+        // Один снимок вместо очереди событий на каждую порцию архива.
+        let latest = Arc::new(Mutex::new(self.update_progress));
+        let progress = latest.clone();
+        let task = cx.background_executor().spawn(async move {
+            crate::update::stage(&r, |p| *progress.lock().unwrap() = p)
+        });
+        cx.spawn(async move |this, cx| loop {
+            cx.background_executor().timer(Duration::from_millis(100)).await;
+            let value = *latest.lock().unwrap();
+            let active = this.update(cx, |this, cx| {
+                if this.update_busy && this.update_progress != value {
+                    this.update_progress = value;
+                    cx.notify();
+                }
+                this.update_busy
+            });
+            if !matches!(active, Ok(true)) { break; }
+        }).detach();
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |this, cx| {
@@ -1563,44 +1583,56 @@ impl Desk {
                     crate::update::VERSION
                 ),
             };
-            let level = if self.update_error.is_some() { "alert" } else { "info" };
-            let main = if r.installable() {
-                Button::new("update-install")
-                    .primary()
-                    .small()
-                    .label(if self.update_busy { "Скачиваю…" } else { "Обновить и перезапустить" })
-                    .disabled(self.update_busy)
-                    .on_click(cx.listener(|this, _, _, cx| this.install_update(false, cx)))
-                    .into_any_element()
+            if self.update_busy {
+                let (label, fraction) = self.update_progress.display();
+                out.push(v_flex().p(px(12.)).rounded(px(8.)).gap(px(8.)).bg(c(pal::INFO_BG))
+                    .child(h_flex().flex_wrap().gap(px(8.)).justify_between()
+                        .child(text(&format!("Обновление Sema Desk {}", r.version), 13., pal::TEXT).font_weight(FontWeight::SEMIBOLD))
+                        .child(text(&label, 13., pal::TEXT)))
+                    .when_some(fraction, |d, f| d.child(
+                        div().h(px(6.)).w_full().rounded_full().bg(c(pal::CARD)).child(
+                            div().h_full().w(relative(f)).rounded_full().bg(c(pal::ACCENT)))))
+                    .into_any_element());
             } else {
-                let page = r.page.clone();
-                Button::new("update-page")
-                    .primary()
-                    .small()
-                    .label("Открыть страницу выпуска")
-                    .on_click(move |_, _, _| open_path(&page))
-                    .into_any_element()
-            };
-            let later = r.version.clone();
-            out.push(
-                h_flex()
-                    .gap(px(12.))
-                    .items_center()
-                    .p(px(12.))
-                    .rounded(px(8.))
-                    .bg(c(level_bg(level)))
-                    .child(div().flex_1().min_w(px(0.)).child(text(&msg, 13., pal::TEXT)))
-                    .child(main)
-                    .child(Button::new("update-later").outline().small().label("Позже").disabled(self.update_busy).on_click(
-                        cx.listener(move |this, _, _, cx| {
-                            this.update_later = Some(later.clone());
-                            this.update_error = None;
-                            this.sync_update_menu(cx);
-                            cx.notify();
-                        }),
-                    ))
-                    .into_any_element(),
-            );
+                let level = if self.update_error.is_some() { "alert" } else { "info" };
+                let main = if r.installable() {
+                    Button::new("update-install")
+                        .primary()
+                        .small()
+                        .label("Обновить и перезапустить")
+                        .disabled(self.update_busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.install_update(false, cx)))
+                        .into_any_element()
+                } else {
+                    let page = r.page.clone();
+                    Button::new("update-page")
+                        .primary()
+                        .small()
+                        .label("Открыть страницу выпуска")
+                        .on_click(move |_, _, _| open_path(&page))
+                        .into_any_element()
+                };
+                let later = r.version.clone();
+                out.push(
+                    h_flex()
+                        .gap(px(12.))
+                        .items_center()
+                        .p(px(12.))
+                        .rounded(px(8.))
+                        .bg(c(level_bg(level)))
+                        .child(div().flex_1().min_w(px(0.)).child(text(&msg, 13., pal::TEXT)))
+                        .child(main)
+                        .child(Button::new("update-later").outline().small().label("Позже").disabled(self.update_busy).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.update_later = Some(later.clone());
+                                this.update_error = None;
+                                this.sync_update_menu(cx);
+                                cx.notify();
+                            }),
+                        ))
+                        .into_any_element(),
+                );
+            }
         }
         match &self.pending {
             Some(Pending::Confirm { action, params }) => {
