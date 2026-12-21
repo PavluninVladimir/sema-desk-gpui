@@ -326,7 +326,15 @@ pub fn stage(r: &Release, mut report: impl FnMut(Progress)) -> Result<Staged> {
         bail!("в архиве нет SemaDesk.app");
     }
     report(Progress::CheckingApp);
-    run(Command::new("codesign").args(["--verify", "--deep", "--strict"]).arg(&new_app), "проверка подписи")?;
+    // Сверяем издателя до первого запуска, даже до запроса --version.
+    let requirement = include_str!("../macos.requirement").trim();
+    run(
+        Command::new("/usr/bin/codesign")
+            .args(["--verify", "--deep", "--strict"])
+            .arg(format!("-R={requirement}"))
+            .arg(&new_app),
+        "проверка подписи издателя Sema Desk",
+    )?;
     let said = run(Command::new(new_app.join("Contents/MacOS/sema-desk")).arg("--version"), "проверка нового приложения")?;
     if said != r.version {
         bail!("новое приложение называет себя {said}, а выпуск — {}", r.version);
