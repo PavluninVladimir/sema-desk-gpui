@@ -4,6 +4,7 @@
 //! предметной области — так же, как веб-клиент.
 
 mod api;
+mod draft;
 mod dsl;
 mod keystore;
 mod link;
@@ -82,7 +83,7 @@ pub fn set_menus(cx: &mut App) {
             view::UpdAct::Info => MenuItem::action(label, UpdateInfo).disabled(true),
         });
     }
-    items.push(MenuItem::action("Настройки", OpenSettings));
+    items.push(MenuItem::action("Настройки…", OpenSettings));
     items.push(MenuItem::separator());
     #[cfg(unix)]
     if !link::forced() {
