@@ -64,6 +64,7 @@ pub struct Filter {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PanelItem {
+    pub preview: String,
     pub id: String,
     pub title: String,
     pub subtitle: String,

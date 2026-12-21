@@ -240,6 +240,12 @@ fn launch(bin: &Path, data: &Path, key: &str, at: Endpoint) -> std::result::Resu
     let log_path = data.join(LOG_FILE);
     let log = OpenOptions::new().create(true).append(true).open(&log_path)?;
     let mut cmd = Command::new(bin);
+    // На macOS и Linux Go иначе называет локальную зону «Local».
+    // Календарю для сохранения встреч нужно переносимое имя IANA.
+    let zone = crate::api::local_timezone();
+    if !zone.is_empty() {
+        cmd.env("TZ", zone);
+    }
     cmd.arg("-config")
         .arg(data.join("config.yaml"))
         .current_dir(data)
