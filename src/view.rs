@@ -2377,9 +2377,15 @@ impl Desk {
         match comp.kind.as_str() {
             "button" if comp.style=="mail-images" => {
                 let mut row=h_flex().w_full().gap(px(8.)).items_center().flex_wrap();
-                if let Some(a)=comp.actions.first().cloned() {
-                    row=row.child(Button::new("remote-images").small().label(s(&a.label))
-                        .tooltip("Только для этого письма. Отправитель может узнать о прочтении.")
+                for (i,a) in comp.actions.iter().cloned().enumerate() {
+                    let hint=if a.confirm.is_empty() {
+                        "Только для этого письма. Отправитель может узнать о прочтении.".to_string()
+                    } else { a.confirm.clone() };
+                    let label=if a.label.chars().count()>40 {
+                        format!("{}…",a.label.chars().take(38).collect::<String>())
+                    } else { a.label.clone() };
+                    row=row.child(Button::new(eid(format!("remote-images-{i}"))).small().label(s(&label))
+                        .tooltip(s(&hint))
                         .disabled(self.busy)
                         .on_click(cx.listener(move |this,_,w,cx|this.run(a.clone(),HashMap::new(),false,w,cx))));
                 }
