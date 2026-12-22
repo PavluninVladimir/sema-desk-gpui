@@ -332,19 +332,33 @@ impl Desk {
                     .flex_1()
                     .font_weight(FontWeight::SEMIBOLD),
             );
-        if let Some(bell) = doc.screens.iter().find(|s| s.id == "notifications") {
-            let id = bell.id.clone();
-            head = head.child(
-                Button::new("mail-bell")
-                    .small()
-                    .outline()
-                    .icon(Icon::default().path("icons/bell.svg").size(px(15.)))
-                    .when(!bell.badge.is_empty(), |b| b.label(s(&bell.badge)))
-                    .tooltip("Уведомления")
-                    .accessibility_label("Уведомления")
-                    .on_click(cx.listener(move |this, _, _, cx| this.navigate(id.clone(), cx))),
-            );
-        }
+        let toggle_hint = if self.mail_expanded {
+            "Свернуть ящики"
+        } else {
+            "Развернуть ящики"
+        };
+        let arrow = if self.mail_expanded {
+            "icons/chevron-down.svg"
+        } else {
+            "icons/chevron-right.svg"
+        };
+        head = head.child(
+            Button::new("mail-folders-toggle")
+                .small()
+                .ghost()
+                .icon(Icon::default().path(arrow).size(px(15.)))
+                .tooltip(toggle_hint)
+                .accessibility_label(toggle_hint)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.mail_expanded = !this.mail_expanded;
+                    if let Err(e) = crate::server::data_dir()
+                        .and_then(|dir| mail_menu::save(&dir, this.mail_expanded))
+                    {
+                        this.error = Some(format!("Не удалось сохранить вид меню почты. {e:#}"));
+                    }
+                    cx.notify();
+                })),
+        );
         let mut menu = v_flex()
             .w_full()
             .px(px(12.))
@@ -352,7 +366,18 @@ impl Desk {
             .pb(px(12.))
             .gap(px(14.))
             .child(head);
-        if let Some(a) = doc.toolbar_actions.iter().find(|a| mail_menu::is_new(a)) {
+        if let Some(a) = doc
+            .toolbar_actions
+            .iter()
+            .find(|a| mail_menu::is_new(a))
+            .or_else(|| {
+                doc.screens
+                    .iter()
+                    .find(|s| s.id == "inbox")
+                    .and_then(|s| s.add.as_ref())
+                    .filter(|a| mail_menu::is_new(a))
+            })
+        {
             menu = menu.child(self.primary_action(a, "Написать", "new-from-sidebar", cx))
         }
         menu.into_any_element()

@@ -797,7 +797,7 @@ impl Desk {
         }
         let mut row = h_flex()
             .size_full()
-            .child(self.rail(doc, show_menu, false, cx));
+            .child(self.rail(doc, Some(show_menu), false, cx));
         if show_menu {
             row = row.child(self.planner_menu(doc, mini, sources, cx))
         }
