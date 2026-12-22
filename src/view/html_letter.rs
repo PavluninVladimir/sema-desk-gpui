@@ -8,7 +8,18 @@ unsafe extern "C" {
     fn desk_letter_new() -> *mut c_void;
     fn desk_letter_load(view: *mut c_void, bytes: *const u8, len: usize);
     fn desk_letter_state(view: *mut c_void) -> i32;
-    fn desk_letter_frame(view: *mut c_void, parent: *mut c_void, x: f64, y: f64, w: f64, h: f64);
+    fn desk_letter_frame(
+        view: *mut c_void,
+        parent: *mut c_void,
+        x: f64,
+        y: f64,
+        w: f64,
+        h: f64,
+        dx: f64,
+        dy: f64,
+        full_w: f64,
+        full_h: f64,
+    );
     fn desk_letter_release(view: *mut c_void);
 }
 
@@ -74,7 +85,20 @@ impl RenderOnce for Letter {
         let state = unsafe { desk_letter_state(view.as_ptr()) };
         if state < 0 || (state == 0 && reader.read(cx).started.elapsed() > Duration::from_secs(8)) {
             // SAFETY: a null parent only hides the retained view.
-            unsafe { desk_letter_frame(view.as_ptr(), std::ptr::null_mut(), 0., 0., 0., 0.) }
+            unsafe {
+                desk_letter_frame(
+                    view.as_ptr(),
+                    std::ptr::null_mut(),
+                    0.,
+                    0.,
+                    0.,
+                    0.,
+                    0.,
+                    0.,
+                    0.,
+                    0.,
+                )
+            }
             return fallback();
         }
         if state == 0 {
@@ -103,6 +127,10 @@ impl RenderOnce for Letter {
                         p(clip.origin.y),
                         p(clip.size.width),
                         p(clip.size.height),
+                        p(clip.origin.x - bounds.origin.x),
+                        p(clip.origin.y - bounds.origin.y),
+                        p(bounds.size.width),
+                        p(bounds.size.height),
                     )
                 }
             },

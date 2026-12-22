@@ -66,9 +66,73 @@ pub(super) fn abbreviate(label: &str) -> &str {
         .unwrap_or(label)
 }
 
+// Меню уже получено от сервера. При смене папки нельзя оставлять
+// на экране текст и действия письма из предыдущей папки.
+pub(super) fn opening(old: &dsl::Document, target: &str) -> Option<dsl::Document> {
+    if !target.starts_with("mail-client:folder~") || target == old.active_tab {
+        return None;
+    }
+    let folder = old
+        .screens
+        .iter()
+        .find(|s| s.id == "inbox")?
+        .children
+        .iter()
+        .flat_map(|account| &account.children)
+        .find(|f| f.id == target)?;
+    Some(dsl::Document {
+        screen: target.into(),
+        active: target.into(),
+        active_tab: target.into(),
+        panel_kind: "mail".into(),
+        panel_title: folder.title.clone(),
+        screens: old.screens.clone(),
+        footer: old.footer.clone(),
+        desk_alert: old.desk_alert,
+        components: vec![dsl::Component {
+            kind: "text".into(),
+            style: "mail-empty".into(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{Favorites, icon};
+    #[test]
+    fn opening_folder_drops_previous_letter_and_actions() {
+        use super::dsl::{Document, Screen};
+        let address = "mail-client:folder~id";
+        let folder = Screen {
+            id: address.into(),
+            title: "Архив".into(),
+            ..Default::default()
+        };
+        let account = Screen {
+            children: vec![folder],
+            ..Default::default()
+        };
+        let inbox = Screen {
+            id: "inbox".into(),
+            children: vec![account],
+            ..Default::default()
+        };
+        let old = Document {
+            active_tab: "mail-client:folder~previous".into(),
+            screens: vec![inbox],
+            panel: vec![Default::default()],
+            toolbar_menu: vec![Default::default()],
+            ..Default::default()
+        };
+        let shell = super::opening(&old, address).unwrap();
+        assert_eq!(shell.panel_title, "Архив");
+        assert_eq!(shell.active, address);
+        assert!(shell.panel.is_empty() && shell.toolbar_menu.is_empty());
+        assert!(super::opening(&shell, address).is_none());
+        assert!(super::opening(&old, "mail-client:folder~unknown").is_none());
+    }
     #[test]
     fn favorite_round_trip() {
         let dir = std::env::temp_dir().join(format!("desk-favorite-{}", std::process::id()));

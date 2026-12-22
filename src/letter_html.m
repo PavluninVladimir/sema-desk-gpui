@@ -67,6 +67,9 @@ void *desk_letter_new(void) {
     config.preferences.fraudulentWebsiteWarningEnabled = NO;
     DeskLetterView *web = [[DeskLetterView alloc] initWithFrame:NSMakeRect(0,0,320,240) configuration:config];
     web.navigationDelegate = web;
+    web.wantsLayer = YES;
+    web.layer.cornerRadius = 9;
+    web.layer.masksToBounds = YES;
     web.allowsLinkPreview = NO;
     web.allowsBackForwardNavigationGestures = NO;
     return (__bridge_retained void *)web;
@@ -81,7 +84,12 @@ void desk_letter_load(void *ptr, const uint8_t *bytes, size_t count) {
         @"<meta name='referrer' content='no-referrer'><meta http-equiv='x-dns-prefetch-control' content='off'>"
         @"<style>html{background:#fff;color:#1b1d22;font:15px/1.48 -apple-system,sans-serif;overflow-wrap:anywhere}"
         @"body{margin:0;padding:14px 16px 24px}*{box-sizing:border-box;max-width:100%!important}"
-        @"img{height:auto;vertical-align:middle}table{border-spacing:0;border-collapse:collapse}"
+        @"img{height:auto!important;vertical-align:middle}table{border-spacing:0;border-collapse:collapse;max-width:100%!important}"
+        @"td,th{overflow-wrap:anywhere;white-space:normal}pre{overflow-wrap:anywhere}body{min-width:0}"
+        @"table[style*='width:'],table[role=presentation]{table-layout:fixed}"
+        @"table[role=presentation]:not([style*='width:']){width:100%}"
+        @"@media(max-width:760px){table{width:100%!important;table-layout:fixed}td,th{width:auto!important}}"
+        @"img{object-fit:contain}td img,th img{max-width:100%!important}"
         @"table[role=presentation]{margin-inline:auto}table:not([role]) th,table:not([role]) th~td{background:#f2f4f8}"
         @"th,td{vertical-align:top}table:not([cellpadding]):not([role])>tbody>tr>td,th{padding:4px 7px}"
         @"p{margin:0 0 .85em}p:last-child{margin-bottom:0}h1,h2,h3,h4{line-height:1.24;margin:.6em 0 .42em}"
@@ -96,18 +104,29 @@ void desk_letter_load(void *ptr, const uint8_t *bytes, size_t count) {
 int desk_letter_state(void *ptr) {
     return (int)((__bridge DeskLetterView *)ptr).loadState;
 }
-void desk_letter_frame(void *ptr,void *native,double x,double y,double width,double height) {
+void desk_letter_frame(void *ptr,void *native,double x,double y,double width,double height,double dx,double dy,double fullWidth,double fullHeight) {
     DeskLetterView *web = (__bridge DeskLetterView *)ptr;
     NSView *parent = (__bridge NSView *)native;
-    if (!parent || width <= 0 || height <= 0 || web.loadState < 0) {web.hidden = YES; return;}
-    if (web.superview != parent) { [web removeFromSuperview]; [parent addSubview:web]; }
+    if (!parent || width <= 0 || height <= 0 || web.loadState < 0) {web.superview.hidden = YES; web.hidden = YES; return;}
+    // Clip the viewport without resizing the HTML document while its parent scrolls.
+    NSView *clip = web.superview;
+    if (!clip) {
+        clip = [[NSView alloc] initWithFrame:NSZeroRect];
+        clip.wantsLayer = YES;
+        clip.layer.masksToBounds = YES;
+        [clip addSubview:web];
+    }
+    if (clip.superview != parent) { [clip removeFromSuperview]; [parent addSubview:clip]; }
     NSRect frame = NSMakeRect(x,parent.isFlipped ? y : NSHeight(parent.bounds)-y-height,width,height);
-    if (!NSEqualRects(frame,web.frame)) web.frame = frame;
-    web.hidden = web.loadState != 1;
+    if (!NSEqualRects(frame,clip.frame)) clip.frame = frame;
+    NSRect page = NSMakeRect(-dx,height-fullHeight+dy,fullWidth,fullHeight);
+    if (!NSEqualRects(page,web.frame)) web.frame = page;
+    clip.hidden = web.hidden = web.loadState != 1;
 }
 void desk_letter_release(void *ptr) {
     DeskLetterView *web = (__bridge_transfer DeskLetterView *)ptr;
     web.navigationDelegate = nil;
     [web stopLoading];
+    [web.superview removeFromSuperview];
     [web removeFromSuperview];
 }
