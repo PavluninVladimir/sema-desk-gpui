@@ -44,6 +44,7 @@ pub(super) fn panel(doc: &mut dsl::Document, screen: &str, old: Option<&dsl::Doc
                 && p.panel.iter().any(|row| row.id == screen)
         }) {
             doc.panel.clone_from(&prev.panel);
+            doc.mail_page.clone_from(&prev.mail_page);
             // Сервер возвращает доступное обратное действие для текущего флага.
             if let Some(row) = doc.panel.iter_mut().find(|row| row.id == screen) {
                 for action in doc
