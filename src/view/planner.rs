@@ -65,6 +65,28 @@ fn layout(rows: &[dsl::Component]) -> Vec<Slot> {
     slots
 }
 
+// Use actual event times, never the minimum pixel height used by layout().
+// The gaps describe the visible timed meetings; all-day entries stay separate.
+fn gaps(rows: &[dsl::Component], (mut start, stop): (i32, i32)) -> Vec<(i32, i32)> {
+    let mut times = rows
+        .iter()
+        .filter_map(|row| {
+            let (a, b) = row.text.split_once('–')?;
+            let (a, b) = (calendar::minutes(a)?, calendar::minutes(b)?);
+            (a < b && b > start && a < stop).then_some((a, b))
+        })
+        .collect::<Vec<_>>();
+    times.sort_unstable();
+    let mut open = Vec::new();
+    for (a, b) in times.into_iter().chain([(stop, stop)]) {
+        if a - start >= 15 {
+            open.push((start, a));
+        }
+        start = start.max(b);
+    }
+    open
+}
+
 fn day_events<'a>(agenda: &'a dsl::Component, id: &str) -> &'a [dsl::Component] {
     agenda
         .children
@@ -226,9 +248,6 @@ impl Desk {
                     })),
             );
         }
-        if let Some(nav) = calendar::navigation(doc).filter(|nav| !nav.caption.is_empty()) {
-            month = month.child(text(&nav.caption, 11., pal::MUTED).pt(px(4.)).text_center());
-        }
         panel = panel.child(month).child(choices);
         if let Some(a) = doc
             .toolbar_menu
@@ -293,7 +312,9 @@ impl Desk {
                     .rounded(px(4.)),
             )
             .on_click(cx.listener(move |this, _, w, cx| {
-                if !this.busy {
+                if !this.busy
+                    && !(a.target.starts_with("calendar:new") && this.focus_quick_entry(w, cx))
+                {
                     this.run(a.clone(), HashMap::new(), false, w, cx)
                 }
             }))
@@ -345,15 +366,24 @@ impl Desk {
     }
     fn schedule(&self, agenda: &dsl::Component, full: bool, cx: &mut Context<Self>) -> AnyElement {
         let mut list = v_flex().w_full().gap(px(18.)).p(px(16.));
-        let mut days: Vec<_> = agenda.children.iter().collect();
-        if !full {
-            if let Some(i) = days.iter().position(|d| d.level == "selected") {
-                days.rotate_left(i)
-            }
-        }
+        let first = if full {
+            0
+        } else {
+            agenda
+                .children
+                .iter()
+                .position(|d| d.level == "selected")
+                .unwrap_or(0)
+        };
+        let work = self
+            .doc
+            .as_ref()
+            .and_then(|doc| doc.components.iter().find(|c| c.style == "calendar-hours"))
+            .map(|grid| calendar::workday(&grid.meta));
         let mut shown = false;
-        for (i, d) in days.into_iter().enumerate() {
-            if d.children.is_empty() {
+        for (i, d) in agenda.children.iter().enumerate().skip(first) {
+            let focus = !full && d.level == "selected";
+            if d.children.is_empty() && !focus {
                 continue;
             }
             shown = true;
@@ -415,6 +445,37 @@ impl Desk {
                         }))
                 }
                 group = group.child(row);
+            }
+            if d.children.is_empty() {
+                group = group.child(text("Нет событий", 13., pal::MUTED));
+            }
+            if focus && let Some((mut start, end)) = work {
+                if d.style == "today"
+                    && let Some(now) = self
+                        .doc
+                        .as_ref()
+                        .and_then(calendar::navigation)
+                        .and_then(|nav| calendar::minutes(&nav.meta))
+                {
+                    start = start.max(now);
+                }
+                let open = gaps(&d.children, (start, end));
+                if !open.is_empty() {
+                    let clock = |m: i32| format!("{:02}:{:02}", m / 60, m % 60);
+                    let ranges = open
+                        .iter()
+                        .map(|&(a, b)| format!("{}–{}", clock(a), clock(b)))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let heading = if d.children.iter().any(|e| !e.text.contains('–')) {
+                        "Окна от 15 минут без учёта событий на весь день"
+                    } else {
+                        "Окна от 15 минут"
+                    };
+                    group = group
+                        .child(text(heading, 12., pal::MUTED).pt(px(7.)))
+                        .child(text(&ranges, 12., pal::TEXT));
+                }
             }
             list = list.child(group)
         }
@@ -749,7 +810,28 @@ impl Desk {
 }
 #[cfg(test)]
 mod tests {
-    use super::{dsl, layout};
+    use super::{dsl, gaps, layout};
+    #[test]
+    fn agenda_gaps_respect_real_durations_overlaps_and_working_hours() {
+        let rows = [
+            "12:05–12:10",
+            "09:15–10:00",
+            "09:30–10:15",
+            "10:28–11:45",
+            "Весь день",
+            "16:00–21:00",
+        ]
+        .map(|v| dsl::Component {
+            text: v.into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            gaps(&rows, (540, 1080)),
+            [(540, 555), (705, 725), (730, 960)]
+        );
+        assert_eq!(gaps(&rows, (720, 1080)), [(730, 960)]);
+        assert!(gaps(&rows, (1110, 1080)).is_empty());
+    }
     #[test]
     fn minute_lanes_reuse_space_without_covering_neighbours() {
         let appointments = [

@@ -5,8 +5,24 @@ use jiff::{ToSpan, civil::Date};
 pub(super) struct Entry {
     pub(super) target: String,
     title: String,
+    place: String,
 }
 fn parse(input: &str, chosen: Date, today: Date) -> Option<Entry> {
+    // Treat a quoted suffix as a venue only when it follows an explicit time.
+    // Otherwise the quoted text can be part of the title.
+    if let Some((head, quoted)) = input.trim().rsplit_once(" в «")
+        && let Some(place) = quoted.strip_suffix('»')
+        && !place.trim().is_empty()
+        && !place.contains(['«', '»'])
+        && let Some(mut entry) = parse_when(head, chosen, today)
+        && entry.target.contains('T')
+    {
+        entry.place = place.trim().to_owned();
+        return Some(entry);
+    }
+    parse_when(input, chosen, today)
+}
+fn parse_when(input: &str, chosen: Date, today: Date) -> Option<Entry> {
     let mut words: Vec<&str> = input.split_whitespace().collect();
     if words.is_empty() {
         return None;
@@ -70,10 +86,25 @@ fn parse(input: &str, chosen: Date, today: Date) -> Option<Entry> {
     Some(Entry {
         target: format!("calendar:new~{day}{clock}"),
         title,
+        place: String::new(),
     })
 }
 
 impl Desk {
+    pub(super) fn focus_quick_entry(&self, win: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(input) = &self.quick_input
+            && self.doc.as_ref().is_some_and(|doc| {
+                doc.components
+                    .iter()
+                    .any(|c| matches!(c.style.as_str(), "calendar-hours" | "calendar-month"))
+                    && calendar::navigation(doc).is_some_and(|nav| nav.children.len() == 3)
+            })
+        {
+            win.focus(&input.read(cx).focus_handle(cx), cx);
+            return true;
+        }
+        false
+    }
     pub(super) fn quick_bar(&self, nav: &dsl::Component, cx: &mut Context<Self>) -> AnyElement {
         let Some(input) = &self.quick_input else {
             return div().into_any_element();
@@ -151,18 +182,25 @@ fn fill(pending: &mut Option<Entry>, screen: &str, doc: &mut dsl::Document) -> b
     if !pending.as_ref().is_some_and(|e| e.target == screen) {
         return false;
     }
-    if let Some(title) = doc
-        .components
-        .iter_mut()
-        .find(|c| c.id == "calendar-event")
-        .and_then(|c| {
-            c.fields
-                .iter_mut()
-                .find(|f| f.name == "title" && f.value.is_empty())
-        })
+    if let Some(form) = doc.components.iter_mut().find(|c| c.id == "calendar-event")
+        && let Some(title) = form
+            .fields
+            .iter_mut()
+            .find(|f| f.name == "title" && f.value.is_empty())
         && let Some(entry) = pending.take()
     {
         title.value = entry.title;
+        if !entry.place.is_empty() {
+            if let Some(field) = form
+                .fields
+                .iter_mut()
+                .find(|f| f.name == "place" && f.value.is_empty())
+            {
+                field.value = entry.place;
+            } else if let Some(title) = form.fields.iter_mut().find(|f| f.name == "title") {
+                title.value.push_str(&format!(" в «{}»", entry.place));
+            }
+        }
         return true;
     }
     false
@@ -198,6 +236,36 @@ mod tests {
             "calendar:new~2026-12-23T13:00",
             &mut doc
         ));
+    }
+    #[test]
+    fn venue_from_a_timed_phrase_stays_local_and_never_invites_a_guest() {
+        let d = "2026-12-22".parse().unwrap();
+        let mut pending = parse("Обед с Ильёй в субботу в 13 в «Пеликане»", d, d);
+        let mut doc = dsl::Document {
+            components: vec![dsl::Component {
+                id: "calendar-event".into(),
+                fields: ["title", "place", "guests"]
+                    .map(|name| dsl::Field {
+                        name: name.into(),
+                        ..Default::default()
+                    })
+                    .to_vec(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(fill(
+            &mut pending,
+            "calendar:new~2026-12-26T13:00",
+            &mut doc
+        ));
+        let fields = &doc.components[0].fields;
+        assert_eq!(fields[0].value, "Обед с Ильёй");
+        assert_eq!(fields[1].value, "Пеликане");
+        assert_eq!(fields[2].value, "");
+        let p = parse("Работа в «Проекте»", d, d).unwrap();
+        assert_eq!(p.title, "Работа в «Проекте»");
+        assert!(p.place.is_empty());
     }
     #[test]
     fn draft_has_a_local_title_and_only_dates_in_the_route() {

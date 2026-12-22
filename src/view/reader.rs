@@ -306,7 +306,9 @@ impl Desk {
             }
         }
         if let Some(a) = action.cloned() {
-            self.run(a, HashMap::new(), false, win, cx);
+            if !(a.target.starts_with("calendar:new") && self.focus_quick_entry(win, cx)) {
+                self.run(a, HashMap::new(), false, win, cx);
+            }
             cx.stop_propagation()
         }
     }

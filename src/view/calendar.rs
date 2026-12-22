@@ -71,9 +71,16 @@ impl Desk {
         let dates = h_flex()
             .when(planner, |d| {
                 d.child(
-                    text(&nav.title, 20., pal::TEXT)
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .mr(px(8.)),
+                    v_flex()
+                        .mr(px(8.))
+                        .child(text(&nav.title, 20., pal::TEXT).font_weight(FontWeight::SEMIBOLD))
+                        .when(!nav.caption.is_empty(), |d| {
+                            d.child(text(
+                                &format!("{} · {}", nav.caption, nav.meta),
+                                11.,
+                                pal::MUTED,
+                            ))
+                        }),
                 )
             })
             .gap(px(2.))
