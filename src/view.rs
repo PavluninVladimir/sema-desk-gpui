@@ -38,6 +38,7 @@ use std::time::Duration;
 /// Палитра — та же, что у веб-клиента (`style.css`, светлая тема).
 mod pal {
     pub const BG: u32 = 0xFBFAF7;
+    pub const READER: u32 = 0xEEF2F8;
     pub const CARD: u32 = 0xFFFFFF;
     pub const MENU: u32 = 0xF4F2EC;
     pub const SURFACE: u32 = 0xEFEDE6;
@@ -829,6 +830,10 @@ impl Desk {
             self.forget_screen_state();
         }
         self.filter.clear();
+        if let Some(shell) = self.doc.as_ref().and_then(|d| folders::opening(d, &screen)) {
+            self.screen.clone_from(&screen);
+            self.doc = Some(shell);
+        }
         self.load(screen, cx);
     }
 
@@ -850,6 +855,7 @@ impl Desk {
                 match res {
                     Ok(Fetched::Changed(doc, tag)) => {
                         this.sync_screen(doc, tag, screen, cx);
+                        this.await_images(generation, cx);
                         this.refresh_day(cx);
                     }
                     Ok(Fetched::Same) => {}
@@ -1139,6 +1145,36 @@ impl Desk {
         self.apply(doc, asked);
     }
 
+    // На загрузку картинок не распространяем пятисекундную паузу обычного опроса.
+    fn await_images(&self, generation: u64, cx: &mut Context<Self>) {
+        if !self.pictures_loading() { return; }
+        cx.spawn(async move |this, cx| {
+            for delay in [140, 280, 500, 900, 1500] {
+                cx.background_executor().timer(Duration::from_millis(delay)).await;
+                let Ok(Some((client, screen, filter, query, tag, _))) = this.update(cx, |d, _| {
+                    if d.request_generation != generation || !d.pictures_loading() { return None; }
+                    d.poll_job()
+                }) else {break};
+                let asked = screen.clone();
+                let result = cx.background_executor().spawn(async move {
+                    client.screen_query(&screen, &filter, &query, tag.as_deref())
+                }).await;
+                if let Ok(Fetched::Changed(doc, tag)) = result {
+                    let _ = this.update(cx, |d,cx| {
+                        if d.request_generation == generation && d.screen == asked && d.pictures_loading() && !d.busy {
+                            d.sync_screen(doc, tag, asked, cx);
+                            cx.notify();
+                        }
+                    });
+                }
+            }
+        }).detach();
+    }
+
+    fn pictures_loading(&self) -> bool {
+        self.doc.as_ref().is_some_and(|d| d.components.iter().any(|c| c.meta == "mail-images-loading"))
+    }
+
     fn poll_job(&self) -> Option<(Client, String, String, String, Option<String>, u64)> {
         if self.busy || self.pending.is_some() || !matches!(self.phase, Phase::Ready) {
             return None;
@@ -1244,6 +1280,7 @@ impl Desk {
                         this.etag = None;
                         if this.dock.embedded && a.action=="mail_draft_delete" {this.dock.closed=true;}
                         this.apply(doc, current);
+                        this.await_images(generation, cx);
                     }
                     Err(e) => {
                         let retry = draft.as_ref().and_then(|params| e.downcast_ref::<crate::draft::Conflict>()?.retry(params));
@@ -1775,6 +1812,9 @@ impl Desk {
                 .when(!item.preview.is_empty(),|d|d.child(text(&item.preview,12.,pal::MUTED).truncate())))
                 .on_click(cx.listener(move |this,_,_,cx| this.navigate(target.clone(),cx))));
         }
+        if self.busy && server_folder && doc.panel.is_empty() {
+            list = list.child(text("Загружаю письма…", 13., pal::MUTED).p(px(12.)));
+        }
         if shown==0 && !needle.is_empty() {list=list.child(text("Писем не найдено",13.,pal::MUTED).p(px(12.)));}
         column.child(div().id("mail-scroll").flex_1().min_h(px(0.)).overflow_y_scroll().child(list)).into_any_element()
     }
@@ -2138,7 +2178,7 @@ impl Desk {
         if let Some(comp)=writing {toolbar=toolbar.child(self.write_bar(comp,cx)).child(div().flex_1());}
         if writing.is_some() || self.dock.embedded {toolbar=toolbar.child(self.editor_tools(cx));}
         if let Some(comp)=reading {toolbar=toolbar.child(self.reply_bar(comp,cx)).child(div().flex_1());}
-        if self.busy && mail && writing.is_none() {
+        if self.busy && mail && writing.is_none() && !doc.panel.is_empty() {
             toolbar = toolbar.child(text("Загрузка…", 12., pal::FAINT));
         }
         if self.busy && !mail && writing.is_none() {
@@ -2247,7 +2287,8 @@ impl Desk {
                     .child(toolbar.when(mail&&reading.is_some()||writing.is_some(),|t|t.w_full())),
             );
         let html_letter = cfg!(target_os = "macos") && doc.components.iter().any(|c| c.style == "mail-html");
-        let mut main = v_flex().flex_1().min_w(px(0.)).h_full().child(header);
+        let mut main = v_flex().flex_1().min_w(px(0.)).h_full()
+            .when(mail && writing.is_none(), |d| d.bg(c(pal::READER))).child(header);
         if let Some(nav) = calendar_nav {
             main = main.child(div().px(px(28.)).pb(px(6.)).child(self.calendar_bar(doc, nav, cx)));
         } else if !doc.tabs.is_empty() && doc.panel_kind != "mail" && !doc.active_tab.starts_with("mail-client:") {
@@ -2356,6 +2397,17 @@ impl Desk {
     fn comp(&self, comp: &dsl::Component, path: String, cx: &mut Context<Self>) -> AnyElement {
         if comp.style=="mail-parts" {return self.mail_parts(comp,cx);}
         match comp.kind.as_str() {
+            "button" if comp.style=="mail-images" => {
+                let mut row=h_flex().w_full().gap(px(8.)).items_center().flex_wrap();
+                if let Some(a)=comp.actions.first().cloned() {
+                    row=row.child(Button::new("remote-images").small().label(s(&a.label))
+                        .tooltip("Только для этого письма. Отправитель может узнать о прочтении.")
+                        .disabled(self.busy)
+                        .on_click(cx.listener(move |this,_,w,cx|this.run(a.clone(),HashMap::new(),false,w,cx))));
+                }
+                if !comp.text.is_empty() {row=row.child(text(&comp.text,12.,pal::MUTED));}
+                row.into_any_element()
+            },
             "text" if comp.style=="mail-empty" => div().w_full().flex().items_center().justify_center()
                 .child(text(&comp.text,20.,pal::FAINT)).into_any_element(),
             "text" if comp.style=="wiki-search" => {
@@ -2376,11 +2428,11 @@ impl Desk {
             "text" if comp.style=="wiki-body" => div().max_w(px(760.)).py(px(8.))
                 .child(text(&comp.text,15.,pal::TEXT).line_height(px(24.))).into_any_element(),
             #[cfg(target_os = "macos")]
-            "text" if comp.style=="mail-html" => html_letter::Letter {id:path,html:s(&comp.text)}.into_any_element(),
+            "text" if comp.style=="mail-html" => html_letter::Letter {id:"mail-reader".into(),html:s(&comp.text)}.into_any_element(),
             #[cfg(not(target_os = "macos"))]
             "text" if comp.style=="mail-html" => div().py(px(8.)).w_full().min_w(px(0.)).text_size(px(14.)).line_height(px(22.))
                 .child(gpui_kit::component::text::TextView::html(eid(path),s(&comp.text)).selectable(true)).into_any_element(),
-            "text" if comp.style=="mail-body" => div().py(px(8.)).child(text(&comp.text,14.,pal::TEXT)
+            "text" if comp.style=="mail-body" => div().bg(c(pal::CARD)).rounded(px(9.)).p(px(16.)).child(text(&comp.text,14.,pal::TEXT)
                 .line_height(px(22.))).into_any_element(),
             "text" => self.text_block(comp),
             "header" => div()
