@@ -162,10 +162,18 @@ pub fn check() -> Result<Option<Release>> {
     let find = |name: &str| r.assets.iter().find(|a| a.name == name).map(|a| a.browser_download_url.clone());
     Ok(Some(Release {
         version,
-        page: if r.html_url.is_empty() { format!("https://github.com/{REPO}/releases/latest") } else { r.html_url },
+        page: release_page(&r.html_url, &r.tag_name),
         archive: find(asset_name()),
         sums: find("SHA256SUMS"),
     }))
+}
+
+fn release_page(url: &str, tag: &str) -> String {
+    if url.starts_with("https://") {
+        url.to_owned()
+    } else {
+        format!("https://github.com/{REPO}/releases/tag/{tag}")
+    }
 }
 
 /// Где лежит запущенное приложение: …/SemaDesk.app/Contents/MacOS/sema-desk.
@@ -201,18 +209,24 @@ pub enum Progress {
 }
 
 impl Progress {
+    pub fn volume(self) -> Option<String> {
+        let Self::Download { received, total } = self else { return None };
+        let mib = |n: u64| format!("{:.1}", n as f64 / 1_048_576.).replace('.', ",");
+        let done = mib(received);
+        Some(match total.filter(|&n| n > 0 && received <= n) {
+            Some(size) => format!("Загружено {done} из {} МиБ", mib(size)),
+            None => format!("Загружено {done} МиБ"),
+        })
+    }
+
     pub fn display(self) -> (String, Option<f32>) {
         match self {
             Self::Preparing => ("Подготовка загрузки…".into(), None),
-            Self::Download { received, total } => {
-                let mb = received as f64 / 1_048_576.;
-                if let Some(size) = total.filter(|&n| n > 0 && received <= n) {
-                    let share = received as f64 / size as f64;
-                    (format!("Загружено {mb:.1} из {:.1} МиБ · {}%", size as f64 / 1_048_576., (share * 100.).floor() as u32), Some(share as f32))
-                } else {
-                    (format!("Загружено {mb:.1} МиБ"), None)
-                }
+            Self::Download { received, total: Some(size) } if size > 0 && received <= size => {
+                let percent = u128::from(received) * 100 / u128::from(size);
+                (format!("Загрузка… {percent}%"), Some(received as f32 / size as f32))
             }
+            Self::Download { .. } => (self.volume().unwrap_or_default(), None),
             Self::Verifying => ("Проверка целостности архива…".into(), Some(1.)),
             Self::Unpacking => ("Распаковка обновления…".into(), Some(1.)),
             Self::CheckingApp => ("Проверка подписи и версии…".into(), Some(1.)),
@@ -412,16 +426,18 @@ pub fn take_quiet_start() -> bool {
     said.trim() == VERSION
 }
 
-/// Сёма в новом приложении поднялся: отметка для сторожа, прежнее
-/// приложение больше не нужно. Вызывается после первого ответа сервера.
-///
-/// Ждали другую версию — значит, сторож её не дождался и вернул эту:
-/// ответ — номер версии, которая не поднялась.
-pub fn mark_started() -> Option<String> {
+/// Итог первой успешной загрузки приложения после установки.
+#[derive(Debug, PartialEq, Eq)]
+pub enum StartOutcome {
+    Installed,
+    RolledBack(String),
+}
+
+pub fn mark_started() -> Option<StartOutcome> {
     record_start(&state_dir().ok()?, VERSION)
 }
 
-fn record_start(state: &Path, current: &str) -> Option<String> {
+fn record_start(state: &Path, current: &str) -> Option<StartOutcome> {
     let pending = state.join("update-pending");
     let want = std::fs::read_to_string(&pending).ok()?;
     let want = want.trim();
@@ -433,7 +449,11 @@ fn record_start(state: &Path, current: &str) -> Option<String> {
         let _ = std::fs::write(failed, want);
     }
     let _ = std::fs::remove_file(pending);
-    newer(want, current).then(|| want.to_string())
+    if want == current {
+        Some(StartOutcome::Installed)
+    } else {
+        newer(want, current).then(|| StartOutcome::RolledBack(want.to_owned()))
+    }
 }
 
 pub fn last_rollback() -> Option<String> {
@@ -476,11 +496,12 @@ mod tests {
         std::fs::create_dir(&dir).unwrap();
         let pending = dir.join("update-pending");
         std::fs::write(&pending,"1.0.14").unwrap();
-        assert_eq!(record_start(&dir,"1.0.13").as_deref(),Some("1.0.14"));
+        assert_eq!(record_start(&dir, "1.0.13"), Some(super::StartOutcome::RolledBack("1.0.14".into())));
         assert_eq!(record_start(&dir,"1.0.13"),None);
         assert!(dir.join("update-failed").is_file() && !dir.join("update-ok").exists());
         std::fs::write(&pending,"1.0.15").unwrap();
-        assert_eq!(record_start(&dir,"1.0.15"),None);
+        assert_eq!(record_start(&dir, "1.0.15"), Some(super::StartOutcome::Installed));
+        assert_eq!(record_start(&dir, "1.0.15"), None);
         assert!(dir.join("update-ok").is_file() && !dir.join("update-failed").exists());
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -534,10 +555,21 @@ mod download_tests {
     }
 
     #[test]
+    fn download_status_and_release_link_match_the_installation() {
+        let p = Progress::Download { received: 7 * 1_048_576, total: Some(25 * 1_048_576) };
+        assert_eq!(p.display(), ("Загрузка… 28%".into(), Some(0.28)));
+        assert_eq!(p.volume().as_deref(), Some("Загружено 7,0 из 25,0 МиБ"));
+        let page = "https://github.com/example/desk/releases/tag/v1.0.25";
+        assert_eq!(super::release_page(page, "v1.0.25"), page);
+        assert!(super::release_page("", "v1.0.25").ends_with("/releases/tag/v1.0.25"));
+        assert!(super::release_page("file:///bad", "v2").starts_with("https://github.com/"));
+    }
+
+    #[test]
     fn missing_length_does_not_invent_a_percentage() {
         for total in [None, Some(0), Some(1)] {
             let (label, fraction) = Progress::Download { received: 200, total }.display();
-            assert!(!label.contains('%'));
+            assert_eq!(label, "Загружено 0,0 МиБ");
             assert_eq!(fraction, None);
         }
     }

@@ -26,6 +26,7 @@ actions!(
         LinkPort,
         CheckUpdate,
         InstallUpdate,
+        ShowUpdateProgress,
         UpdateInfo,
         ToggleAutoUpdate,
         About,
@@ -68,6 +69,7 @@ fn main() {
         cx.on_action(|_: &LinkPort, cx: &mut App| view::switch_link(link::Link::Port, cx));
         cx.on_action(|_: &CheckUpdate, cx: &mut App| view::check_update(cx));
         cx.on_action(|_: &InstallUpdate, cx: &mut App| view::install_update(cx));
+        cx.on_action(|_: &ShowUpdateProgress, cx: &mut App| view::show_update_progress(cx));
         cx.on_action(|_: &ToggleAutoUpdate, cx: &mut App| view::toggle_auto_update(cx));
         // после обновления без кнопки новое приложение не выходит вперёд
         let quiet = update::take_quiet_start();
@@ -105,6 +107,7 @@ pub fn set_menus(cx: &mut App) {
         items.push(match act {
             view::UpdAct::Check => MenuItem::action(label, CheckUpdate),
             view::UpdAct::Install => MenuItem::action(label, InstallUpdate),
+            view::UpdAct::Progress => MenuItem::action(label, ShowUpdateProgress),
             view::UpdAct::Info => MenuItem::action(label, UpdateInfo).disabled(true),
         });
     }
