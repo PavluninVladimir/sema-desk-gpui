@@ -20,6 +20,7 @@ unsafe extern "C" {
         dy: f64,
         full_w: f64,
         full_h: f64,
+        panel: *const f64,
     );
     fn desk_letter_release(view: *mut c_void);
 }
@@ -44,6 +45,7 @@ impl Drop for Reader {
 pub(super) struct Letter {
     pub(super) id: String,
     pub(super) html: SharedString,
+    pub(super) preparing: bool,
     pub(super) screen: String,
 }
 impl RenderOnce for Letter {
@@ -100,9 +102,16 @@ impl RenderOnce for Letter {
                     0.,
                     0.,
                     0.,
+                    std::ptr::null(),
                 )
             }
-            return div().w_full().flex_1().into_any_element();
+            return div()
+                .w_full()
+                .flex_1()
+                .when(self.preparing, |d| {
+                    d.child(text("Загружаю встроенные изображения…", 12., pal::MUTED).p(px(12.)))
+                })
+                .into_any_element();
         }
         if reader.read(cx).screen != self.screen || reader.read(cx).html != self.html {
             reader.update(cx, |r, _| {
@@ -135,6 +144,7 @@ impl RenderOnce for Letter {
                     0.,
                     0.,
                     0.,
+                    std::ptr::null(),
                 )
             }
             return fallback();
@@ -157,6 +167,7 @@ impl RenderOnce for Letter {
                 // SAFETY: the native parent belongs to the window painting this frame.
                 // The paint closure holds reader and cannot outlive this window.
                 let _keep_alive = reader;
+                let panel = update_dialog::exclusion(window, cx);
                 unsafe {
                     desk_letter_frame(
                         view.as_ptr(),
@@ -169,6 +180,7 @@ impl RenderOnce for Letter {
                         p(clip.origin.y - bounds.origin.y),
                         p(bounds.size.width),
                         p(bounds.size.height),
+                        panel.as_ptr(),
                     )
                 }
             },

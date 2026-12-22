@@ -8,7 +8,10 @@ use meeting_drag::{MeetingDrag, swatch, theme_menu};
 struct MeetingHint(String);
 impl Render for MeetingHint {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if w.context_stack().iter().any(|key| key.contains("PopupMenu")) {
+        if w.context_stack()
+            .iter()
+            .any(|key| key.contains("PopupMenu"))
+        {
             return div().into_any_element();
         }
         Tooltip::new(self.0.clone()).build(w, cx).into_any_element()
@@ -69,7 +72,7 @@ fn layout(rows: &[dsl::Component]) -> Vec<Slot> {
             (end > start).then_some(Slot {
                 index,
                 start,
-                stop: end.max(start + 24).min(1440),
+                stop: end.min(1440),
                 lane: 0,
                 lanes: 1,
             })
@@ -207,7 +210,7 @@ impl Desk {
                             .justify_center()
                             .size(px(25.))
                             .rounded_full()
-                            .when(today, |d| d.bg(c(pal::ACCENT)))
+                            .when(today, |d| d.bg(appearance::solid(pal::ACCENT)))
                             .when(active && !today, |d| {
                                 d.border_1().border_color(c(pal::ACCENT))
                             })
@@ -279,6 +282,7 @@ impl Desk {
                             .flex_1(),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        this.schedule_state.clear_choice();
                         if !this.hidden_calendars.remove(&id) {
                             this.hidden_calendars.insert(id.clone());
                         }
@@ -334,8 +338,8 @@ impl Desk {
             .flex_none()
             .px(px(11.))
             .rounded(px(8.))
-            .bg(c(pal::ACCENT))
-            .hover(|d| d.bg(c(0x173DA8)))
+            .bg(appearance::solid(pal::ACCENT))
+            .hover(|d| d.bg(appearance::solid(0x173DA8)))
             .items_center()
             .justify_between()
             .cursor_pointer()
@@ -367,7 +371,19 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (bg, ink, rule) = colors(&e.role);
+        let drag = (!self.schedule_state.moving())
+            .then(|| MeetingDrag::new(e, day))
+            .flatten();
+        let measure = drag.as_ref().map(|d| d.width.clone());
         let mut block = v_flex()
+            .when_some(measure, |d, width| {
+                d.on_children_prepainted(move |children, _, _| {
+                    if let Some(bounds) = children.first() {
+                        width.set(bounds.size.width);
+                    }
+                })
+                .child(div().absolute().left_0().top_0().w_full().h(px(0.)))
+            })
             .id(eid(key.clone()))
             .relative()
             .size_full()
@@ -402,7 +418,8 @@ impl Desk {
             .when(height >= 34., |d| {
                 d.child(text(&e.text, 11., ink).line_height(px(14.)).truncate())
             });
-        if let Some(a) = e.actions.first().cloned() {
+        if !e.actions.is_empty() {
+            let (item, date) = (e.clone(), day.to_owned());
             let hint = format!(
                 "{} · {}\n{}Правая кнопка — цвет темы",
                 e.text,
@@ -415,14 +432,17 @@ impl Desk {
             );
             block = block
                 .cursor_pointer()
+                .when(self.schedule_state.selected(e), |d| {
+                    d.border_2().border_color(c(pal::ACCENT))
+                })
                 .hover(|d| d.border_1().border_color(c(rule)))
                 .tooltip(move |_, cx| cx.new(|_| MeetingHint(hint.clone())).into())
-                .on_click(cx.listener(move |this, _, w, cx| {
+                .on_click(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    this.run(a.clone(), HashMap::new(), false, w, cx)
+                    this.select_meeting(item.clone(), date.clone(), cx)
                 }));
         }
-        if let Some(data) = MeetingDrag::new(e, day) {
+        if let Some(data) = drag {
             block = meeting_drag::draggable(block, data, height, &key);
         }
         theme_menu(block, e, cx)
@@ -509,12 +529,13 @@ impl Desk {
                                 r.child(text(&e.caption, 12., pal::MUTED))
                             }),
                     );
-                if let Some(a) = e.actions.first().cloned() {
+                if !e.actions.is_empty() {
+                    let (item, date) = (e.clone(), d.id.clone());
                     row = row
                         .cursor_pointer()
                         .hover(|d| d.bg(c(pal::SURFACE)))
-                        .on_click(cx.listener(move |this, _, w, cx| {
-                            this.run(a.clone(), HashMap::new(), false, w, cx)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.select_meeting(item.clone(), date.clone(), cx)
                         }))
                 }
                 group = group.child(theme_menu(row, e, cx));
@@ -634,7 +655,7 @@ impl Desk {
                         .rounded_full()
                         .justify_center()
                         .items_center()
-                        .when(today, |d| d.bg(c(pal::ACCENT)))
+                        .when(today, |d| d.bg(appearance::solid(pal::ACCENT)))
                         .when(!today && d.level == "selected", |d| d.bg(c(pal::ACCENT_BG)))
                         .child(
                             text(&d.text, 14., if today { pal::CARD } else { pal::TEXT })
@@ -688,7 +709,7 @@ impl Desk {
                     }
                 }));
             for slot in layout(events) {
-                let height = ((slot.stop - slot.start) as f32 * HOUR / 60. - 2.).max(16.);
+                let height = meeting_drag::card_height(slot.start, slot.stop);
                 let top = (slot.start as f32 * HOUR / 60. + 1.).min(24. * HOUR - height);
                 track = track.child(
                     div()
@@ -844,10 +865,11 @@ impl Desk {
             )
         })?;
         let mut filtered;
-        let agenda = if self.hidden_calendars.is_empty() {
+        let agenda = if self.hidden_calendars.is_empty() && !self.schedule_state.moving() {
             snapshot
         } else {
             filtered = snapshot.clone();
+            self.schedule_state.project(&mut filtered);
             for day in &mut filtered.children {
                 day.children
                     .retain(|e| !self.hidden_calendars.contains(&e.role))
@@ -855,7 +877,9 @@ impl Desk {
             &filtered
         };
         let show_menu = self.sidebar_visible;
-        let side = width >= px(if show_menu { 1190. } else { 966. }) && !self.full_agenda;
+        let detail = self.schedule_state.has_details();
+        let side =
+            detail || (width >= px(if show_menu { 1190. } else { 966. }) && !self.full_agenda);
         let mut main = v_flex().flex_1().min_w(px(0.)).h_full().bg(c(pal::CARD));
         if let Some(origin) = self.agenda.origin.clone() {
             main = main.child(
@@ -901,23 +925,7 @@ impl Desk {
                 - px(if show_menu { 276. } else { 52. })
                 - px(if side { 280. } else { 0. })
                 - px(28.);
-            let mut year = grid.clone();
-            for month in &mut year.children {
-                for day in &mut month.children {
-                    if !day.id.is_empty() && day_events(agenda, &day.id).is_empty() {
-                        day.dot.clear()
-                    }
-                }
-            }
-            main = main.child(
-                div()
-                    .id("planner-year")
-                    .flex_1()
-                    .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .p(px(14.))
-                    .child(self.year_grid(&year, "planner-months".into(), available, cx)),
-            );
+            main = main.child(self.year_content(grid, agenda, nav, available, side && !detail, cx));
         } else if grid.style == "calendar-month" {
             let mut month = grid.clone();
             for day in &mut month.children {
@@ -954,7 +962,10 @@ impl Desk {
             .flex_1()
             .items_stretch()
             .child(main)
-            .when(side, |r| r.child(self.schedule(agenda, false, cx)));
+            .when(detail, |r| r.child(self.meeting_panel(cx)))
+            .when(side && !detail && grid.style != "calendar-year", |r| {
+                r.child(self.schedule(agenda, false, cx))
+            });
         Some(row.child(header.child(body)).into_any_element())
     }
 }

@@ -8,6 +8,7 @@ mod draft;
 mod dsl;
 mod keystore;
 mod link;
+mod mcp;
 mod phrase;
 mod server;
 mod update;
@@ -38,6 +39,10 @@ actions!(
 );
 
 fn main() {
+    if std::env::args().nth(1).as_deref()==Some("--mcp"){
+        if let Err(e)=mcp::serve(){eprintln!("MCP: {e}");std::process::exit(1);}
+        return;
+    }
     // `--version` отвечает до окна: так установщик обновления проверяет, что
     // новый бинарник вообще запускается, прежде чем поставить его на место.
     if std::env::args().nth(1).as_deref() == Some("--version") {

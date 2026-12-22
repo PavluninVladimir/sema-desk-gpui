@@ -1,6 +1,5 @@
 //! Одно окно на установку. Свернуть можно само окно, загрузка живёт в Desk.
 use super::*;
-use gpui_kit::component::dialog::{DialogEntrance, DialogId};
 use gpui_kit::component::tooltip::Tooltip;
 use std::cell::Cell;
 
@@ -24,7 +23,7 @@ pub(super) struct Installation {
     version: String,
     page: String,
     progress: crate::update::Progress,
-    dialog: Option<DialogId>,
+    visible: bool,
     origin: Option<Point<Pixels>>,
 }
 
@@ -34,7 +33,7 @@ impl Installation {
             version: release.version.clone(),
             page: release.page.clone(),
             progress: Default::default(),
-            dialog: None,
+            visible: true,
             origin: None,
         }
     }
@@ -42,25 +41,26 @@ impl Installation {
     pub(super) fn report(&mut self, value: crate::update::Progress, cx: &mut Context<Self>) {
         if self.progress != value {
             self.progress = value;
-            if self.dialog.is_some() {
+            if self.visible {
                 cx.notify();
             }
         }
     }
 
     pub(super) fn dismiss(&mut self, cx: &mut Context<Self>) {
-        if let Some(id) = self.dialog.take() {
-            cx.defer(move |cx| {
-                if let Some(win) = cx.windows().into_iter().next() {
-                    let _ = win.update(cx, |_, window, cx| window.close_dialog_by_id(id, cx));
-                }
-            });
+        if self.visible {
+            self.visible = false;
+            cx.notify();
+            cx.refresh_windows();
         }
     }
 }
 
 impl Render for Installation {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.visible {
+            return Empty.into_any_element();
+        }
         let (status, fraction) = self.progress.display();
         let downloading = matches!(
             self.progress,
@@ -103,7 +103,18 @@ impl Render for Installation {
             .text_color(c(pal::MUTED))
             .on_click(cx.listener(|view, _, _, cx| view.dismiss(cx)));
         v_flex()
-            .size_full()
+            .id("desk-update-panel")
+            .absolute()
+            .left(origin.x)
+            .top(origin.y)
+            .w(px(WIDTH))
+            .h(px(HEIGHT))
+            .occlude()
+            .shadow_md()
+            .bg(c(pal::CARD))
+            .border_1()
+            .border_color(c(pal::BORDER))
+            .rounded(px(15.))
             .px(px(16.))
             .pt(px(10.))
             .child(
@@ -161,54 +172,43 @@ impl Render for Installation {
                         d.tooltip(move |window, cx| Tooltip::new(volume.clone()).build(window, cx))
                     }),
             )
+            .into_any_element()
     }
 }
 
-/// Действие меню и начало загрузки приходят без заимствования Window.
-/// Не активируем приложение, если автоматическое обновление началось в фоне.
+// Ровно одна панель на всё рабочее окно. Показ не меняет фокус и не
+// создаёт прозрачную подложку над остальными элементами.
 pub fn show_update_progress(cx: &mut App) {
     cx.defer(|cx| {
-        let Some(win) = cx.windows().into_iter().next() else {
-            return;
-        };
         let Some(desk) = cx.try_global::<DeskHandle>().and_then(|h| h.0.upgrade()) else {
             return;
         };
         let Some(view) = desk.read(cx).installation.clone() else {
             return;
         };
-        if view.read(cx).dialog.is_some() {
-            return;
-        }
-        let _ = win.update(cx, |_, window, cx| {
-            let body = view.clone();
-            let id = window.open_dialog(cx, move |dialog, window, cx| {
-                let escape = body.downgrade();
-                let viewport = window.viewport_size();
-                let origin = position(viewport, body.read(cx).origin);
-                // Стандартный диалог расположен по центру горизонтали.
-                let centered = (viewport.width - px(WIDTH)) / 2.;
-                dialog
-                    .width(px(WIDTH))
-                    .h(px(HEIGHT))
-                    .p_0()
-                    .relative()
-                    .left(origin.x - centered)
-                    .margin_top(origin.y)
-                    .bg(c(pal::CARD))
-                    .border_color(c(pal::BORDER))
-                    .rounded(px(15.))
-                    .entrance(DialogEntrance::Fade)
-                    .close_button(false)
-                    .overlay_closable(false)
-                    .on_close(move |_, _, cx| {
-                        let _ = escape.update(cx, |v, _| v.dialog = None);
-                    })
-                    .child(body.clone())
-            });
-            view.update(cx, |v, _| v.dialog = Some(id));
+        view.update(cx, |v, cx| {
+            v.visible = true;
+            cx.notify();
         });
+        cx.refresh_windows();
     });
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn exclusion(window: &Window, cx: &App) -> [f64; 4] {
+    if let Some(desk) = cx.try_global::<DeskHandle>().and_then(|h| h.0.upgrade())
+        && let Some(view) = desk.read(cx).installation.as_ref()
+        && view.read(cx).visible
+    {
+        let pt = position(window.viewport_size(), view.read(cx).origin);
+        return [
+            f32::from(pt.x) as f64,
+            f32::from(pt.y) as f64,
+            WIDTH as f64,
+            HEIGHT as f64,
+        ];
+    }
+    [0.; 4]
 }
 
 #[cfg(test)]
