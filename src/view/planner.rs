@@ -4,8 +4,43 @@ use gpui_kit::component::tooltip::Tooltip;
 #[path = "meeting_drag.rs"]
 mod meeting_drag;
 use meeting_drag::{MeetingDrag, swatch, theme_menu};
+// A native Div tooltip otherwise floats above the colour menu even after a right click.
+struct MeetingHint(String);
+impl Render for MeetingHint {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if w.context_stack().iter().any(|key| key.contains("PopupMenu")) {
+            return div().into_any_element();
+        }
+        Tooltip::new(self.0.clone()).build(w, cx).into_any_element()
+    }
+}
+
 const HOUR: f32 = 48.;
 const AXIS: f32 = 52.;
+
+const NOW_COLOR: u32 = 0xE63130;
+const BADGE_H: f32 = 20.;
+fn time_marker(days: &[dsl::Component], clock: &str) -> Option<(f32, f32)> {
+    if !days.iter().any(|d| d.style == "today") {
+        return None;
+    }
+    let minute = calendar::minutes(clock)?;
+    if minute >= 1440 {
+        return None;
+    }
+    let y = minute as f32 * HOUR / 60.;
+    Some((
+        (y - 1.).clamp(0., 24. * HOUR - 2.),
+        (y - BADGE_H / 2.).clamp(0., 24. * HOUR - BADGE_H),
+    ))
+}
+fn overlaps_hour(top: f32, h: usize) -> bool {
+    let y = h as f32 * HOUR;
+    top < y + 21. && top + BADGE_H > y + 1.
+}
+pub(super) fn color_sample(key: &str) -> Option<u32> {
+    swatch(key)
+}
 
 pub(super) fn colors(source: &str) -> (u32, u32, u32) {
     if source.starts_with("ews:") {
@@ -381,7 +416,7 @@ impl Desk {
             block = block
                 .cursor_pointer()
                 .hover(|d| d.border_1().border_color(c(rule)))
-                .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+                .tooltip(move |_, cx| cx.new(|_| MeetingHint(hint.clone())).into())
                 .on_click(cx.listener(move |this, _, w, cx| {
                     cx.stop_propagation();
                     this.run(a.clone(), HashMap::new(), false, w, cx)
@@ -672,24 +707,38 @@ impl Desk {
                         )),
                 );
             }
-            if today && let Some(minute) = calendar::minutes(clock) {
-                track = track.child(
+            pins = pins.child(track);
+        }
+        let marker = time_marker(&grid.children, clock);
+        if let Some((line, badge)) = marker {
+            // Обе части в координатах встреч. У краёв суток сдвигается только подпись.
+            pins = pins
+                .child(
                     div()
                         .absolute()
-                        .top(px(minute as f32 * HOUR / 60.))
-                        .w_full()
-                        .h(px(1.))
-                        .bg(c(pal::ALERT))
+                        .left(px(AXIS - 6.))
+                        .right(px(0.))
+                        .top(px(line))
+                        .h(px(2.))
+                        .bg(c(NOW_COLOR)),
+                )
+                .child(
+                    h_flex()
+                        .absolute()
+                        .left(px(3.))
+                        .w(px(AXIS - 6.))
+                        .top(px(badge))
+                        .h(px(BADGE_H))
+                        .rounded_full()
+                        .bg(c(NOW_COLOR))
+                        .items_center()
+                        .justify_center()
                         .child(
-                            div()
-                                .size(px(6.))
-                                .mt(px(-2.))
-                                .rounded_full()
-                                .bg(c(pal::ALERT)),
+                            text(clock, 12., pal::CARD)
+                                .line_height(px(16.))
+                                .font_weight(FontWeight::SEMIBOLD),
                         ),
                 );
-            }
-            pins = pins.child(track);
         }
         let mut rows = v_flex()
             .relative()
@@ -713,13 +762,21 @@ impl Desk {
                 .items_stretch()
                 .h(px(HOUR))
                 .child(
-                    text(&slot.text, 11., pal::MUTED)
-                        .w(px(AXIS))
-                        .flex_none()
-                        .text_center()
-                        .pt(px(3.))
-                        .border_t_1()
-                        .border_color(c(pal::SUBTLE)),
+                    text(
+                        if marker.is_some_and(|(_, top)| overlaps_hour(top, h)) {
+                            ""
+                        } else {
+                            &slot.text
+                        },
+                        11.,
+                        pal::MUTED,
+                    )
+                    .w(px(AXIS))
+                    .flex_none()
+                    .text_center()
+                    .pt(px(3.))
+                    .border_t_1()
+                    .border_color(c(pal::SUBTLE)),
                 );
             for (i, day) in grid.children.iter().enumerate() {
                 let weekend = matches!(grid.columns[i].as_str(), "Сб" | "Вс");
@@ -780,10 +837,12 @@ impl Desk {
         if sources.style != "calendar-sources" || snapshot.style != "calendar-agenda" {
             return None;
         }
-        let grid = doc
-            .components
-            .iter()
-            .find(|c| c.style == "calendar-hours" || c.style == "calendar-month")?;
+        let grid = doc.components.iter().find(|c| {
+            matches!(
+                c.style.as_str(),
+                "calendar-hours" | "calendar-month" | "calendar-year"
+            )
+        })?;
         let mut filtered;
         let agenda = if self.hidden_calendars.is_empty() {
             snapshot
@@ -831,10 +890,34 @@ impl Desk {
                 d.child(self.assist_panel("calendar", cx))
             })
             .children(self.bars(cx));
+        let header = main;
+        let mut main = v_flex().flex_1().min_w(px(0.)).h_full();
         if self.full_agenda {
             main = main.child(self.schedule(agenda, true, cx))
         } else if grid.style == "calendar-hours" && calendar::hour_columns(grid) {
             main = main.child(self.time_grid(grid, agenda, &nav.meta, cx))
+        } else if grid.style == "calendar-year" {
+            let available = width
+                - px(if show_menu { 276. } else { 52. })
+                - px(if side { 280. } else { 0. })
+                - px(28.);
+            let mut year = grid.clone();
+            for month in &mut year.children {
+                for day in &mut month.children {
+                    if !day.id.is_empty() && day_events(agenda, &day.id).is_empty() {
+                        day.dot.clear()
+                    }
+                }
+            }
+            main = main.child(
+                div()
+                    .id("planner-year")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .p(px(14.))
+                    .child(self.year_grid(&year, "planner-months".into(), available, cx)),
+            );
         } else if grid.style == "calendar-month" {
             let mut month = grid.clone();
             for day in &mut month.children {
@@ -865,16 +948,34 @@ impl Desk {
         if show_menu {
             row = row.child(self.planner_menu(doc, mini, sources, cx))
         }
-        row = row.child(main);
-        if side {
-            row = row.child(self.schedule(agenda, false, cx))
-        }
-        Some(row.into_any_element())
+        let body = h_flex()
+            .w_full()
+            .min_h(px(0.))
+            .flex_1()
+            .items_stretch()
+            .child(main)
+            .when(side, |r| r.child(self.schedule(agenda, false, cx)));
+        Some(row.child(header.child(body)).into_any_element())
     }
 }
 #[cfg(test)]
 mod tests {
-    use super::{dsl, gaps, layout};
+    use super::{BADGE_H, HOUR, dsl, gaps, layout, overlaps_hour, time_marker};
+    #[test]
+    fn one_clock_for_visible_days_without_overlapping_hour_labels() {
+        for n in [1, 3, 5, 7] {
+            let mut days = vec![dsl::Component::default(); n];
+            assert_eq!(time_marker(&days, "16:03"), None);
+            days[n - 1].style = "today".into();
+            let (line, top) = time_marker(&days, "16:03").unwrap();
+            assert!((line - 16. * HOUR - 1.4).abs() < 0.01);
+            assert!(overlaps_hour(top, 16) && !overlaps_hour(top, 15));
+            assert_eq!(time_marker(&days, "00:00"), Some((0., 0.)));
+            assert_eq!(time_marker(&days, "23:59").unwrap().1, 24. * HOUR - BADGE_H);
+            assert_eq!(time_marker(&days, "24:00"), None);
+            assert_eq!(time_marker(&days, ""), None);
+        }
+    }
     #[test]
     fn agenda_gaps_respect_real_durations_overlaps_and_working_hours() {
         let rows = [

@@ -37,7 +37,25 @@ pub(super) fn theme_menu(
     let desk = cx.weak_entity();
     let group = item.subtitle == "series";
     block
-        .context_menu(move |mut menu, _, _| {
+        .context_menu(move |mut menu, _, cx| {
+            let Some(entity) = desk.upgrade() else {
+                return menu;
+            };
+            let nav = entity
+                .read(cx)
+                .doc
+                .as_deref()
+                .and_then(calendar::navigation);
+            let settings = entity
+                .read(cx)
+                .doc
+                .as_deref()
+                .and_then(|d| {
+                    d.toolbar_menu
+                        .iter()
+                        .find(|a| a.target.starts_with("calendar:colors~"))
+                })
+                .cloned();
             menu = menu.label(if group {
                 "Цвет темы всей серии"
             } else {
@@ -46,13 +64,22 @@ pub(super) fn theme_menu(
             for (key, title, color) in PALETTE {
                 let (desk, id, stamp) = (desk.clone(), id.clone(), stamp.clone());
                 let selected = key == current;
+                let title = nav
+                    .and_then(|n| {
+                        n.props
+                            .iter()
+                            .find(|p| p.label == key && !p.value.is_empty())
+                    })
+                    .map(|p| p.value.as_str())
+                    .unwrap_or(title)
+                    .to_owned();
                 menu = menu.item(
                     PopupMenuItem::element(move |_, _| {
                         h_flex()
                             .gap(px(9.))
                             .items_center()
                             .child(div().rounded_full().size(px(10.)).bg(c(color)))
-                            .child(text(title, 13., pal::TEXT))
+                            .child(text(&title, 13., pal::TEXT).max_w(px(280.)).truncate())
                             .when(selected, |d| d.child(text("✓", 12., pal::ACCENT)))
                     })
                     .on_click(move |_, _, cx| {
@@ -71,6 +98,16 @@ pub(super) fn theme_menu(
                                     cx,
                                 )
                             }
+                        });
+                    }),
+                );
+            }
+            if let Some(settings) = settings {
+                let desk = desk.clone();
+                menu = menu.item(PopupMenuItem::separator()).item(
+                    PopupMenuItem::new("Настроить цвета…").on_click(move |_, win, cx| {
+                        let _ = desk.update(cx, |d, cx| {
+                            d.run(settings.clone(), HashMap::new(), false, win, cx)
                         });
                     }),
                 );

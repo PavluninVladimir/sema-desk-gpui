@@ -231,7 +231,6 @@ impl Desk {
         if !self.workspace_focus.is_focused(win)
             || ev.keystroke.modifiers != Modifiers::default()
             || ev.is_held
-            || self.busy
             || self.centre_open
             || self.dock.active.is_some()
             || self.dock.embedded
@@ -243,6 +242,15 @@ impl Desk {
             return;
         }
         let key = ev.keystroke.key.as_str();
+        // Another selection can supersede an unfinished read. An operation
+        // on the mailbox must still finish before keyboard actions resume.
+        if self.busy
+            && !(matches!(key, "j" | "k" | "о" | "л")
+                && doc.panel_kind == "mail"
+                && doc.components.iter().any(|c| c.meta == "mail-opening"))
+        {
+            return;
+        }
         let mut action = None;
         if let Some(nav) = calendar::navigation(doc) {
             action = match key {

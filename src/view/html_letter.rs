@@ -77,6 +77,33 @@ impl RenderOnce for Letter {
         let Some(view) = reader.read(cx).view else {
             return fallback();
         };
+        // A selected row has a header before its body arrives. Hide the old
+        // view immediately, without navigating to a blank page or destroying
+        // WebKit. Clearing the identity forces a fresh load even for A → B → A.
+        if self.html.is_empty() {
+            if !reader.read(cx).screen.is_empty() {
+                reader.update(cx, |r, _| {
+                    r.screen.clear();
+                    r.html = SharedString::default();
+                });
+            }
+            // SAFETY: null parent only hides this window's retained handle.
+            unsafe {
+                desk_letter_frame(
+                    view.as_ptr(),
+                    std::ptr::null_mut(),
+                    0.,
+                    0.,
+                    0.,
+                    0.,
+                    0.,
+                    0.,
+                    0.,
+                    0.,
+                )
+            }
+            return div().w_full().flex_1().into_any_element();
+        }
         if reader.read(cx).screen != self.screen || reader.read(cx).html != self.html {
             reader.update(cx, |r, _| {
                 r.html = self.html.clone();
