@@ -66,6 +66,7 @@ pub struct Filter {
 pub struct PanelItem {
     pub unread: bool,
     pub starred: bool,
+    pub day_label: String,
     pub preview: String,
     pub id: String,
     pub title: String,

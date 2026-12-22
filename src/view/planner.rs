@@ -1,0 +1,776 @@
+//! Desktop calendar. All navigation and events come from a single server document.
+use super::*;
+use gpui_kit::component::tooltip::Tooltip;
+const HOUR: f32 = 48.;
+const AXIS: f32 = 52.;
+
+pub(super) fn colors(source: &str) -> (u32, u32, u32) {
+    if source.starts_with("ews:") {
+        (pal::WARN_BG, 0x6E4500, pal::WARN)
+    } else if source.starts_with("google:") {
+        (pal::OK_BG, 0x1F5C38, pal::OK)
+    } else {
+        (pal::ACCENT_BG, 0x173DA8, pal::ACCENT)
+    }
+}
+#[derive(Debug, PartialEq)]
+struct Slot {
+    index: usize,
+    start: i32,
+    stop: i32,
+    lane: usize,
+    lanes: usize,
+}
+fn layout(rows: &[dsl::Component]) -> Vec<Slot> {
+    let mut slots: Vec<_> = rows
+        .iter()
+        .enumerate()
+        .filter_map(|(index, e)| {
+            let (a, b) = e.text.split_once('–')?;
+            let (start, end) = (calendar::minutes(a)?, calendar::minutes(b)?);
+            (end > start).then_some(Slot {
+                index,
+                start,
+                stop: end.max(start + 24).min(1440),
+                lane: 0,
+                lanes: 1,
+            })
+        })
+        .collect();
+    slots.sort_by_key(|s| (s.start, -s.stop));
+    let mut ends = Vec::<i32>::new();
+    let mut group = 0;
+    for i in 0..slots.len() {
+        let start = slots[i].start;
+        if ends.iter().all(|&end| end <= start) {
+            for x in &mut slots[group..i] {
+                x.lanes = ends.len()
+            }
+            group = i;
+            ends.clear();
+        }
+        let lane = ends
+            .iter()
+            .position(|&end| end <= start)
+            .unwrap_or(ends.len());
+        if lane == ends.len() {
+            ends.push(0)
+        }
+        ends[lane] = slots[i].stop;
+        slots[i].lane = lane;
+    }
+    for x in &mut slots[group..] {
+        x.lanes = ends.len()
+    }
+    slots
+}
+
+fn day_events<'a>(agenda: &'a dsl::Component, id: &str) -> &'a [dsl::Component] {
+    agenda
+        .children
+        .iter()
+        .find(|x| x.id == id)
+        .map_or(&[], |x| x.children.as_slice())
+}
+
+impl Desk {
+    fn planner_menu(
+        &self,
+        doc: &dsl::Document,
+        mini: &dsl::Component,
+        sources: &dsl::Component,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut panel = v_flex().w_full().gap(px(16.)).p(px(14.)).pt(px(16.));
+        if let Some(new) = doc
+            .toolbar_actions
+            .iter()
+            .find(|a| a.target.starts_with("calendar:new"))
+        {
+            panel = panel.child(self.primary_action(new, "Новое событие", "planner-add", cx));
+        }
+        let mut header = h_flex().items_center().child(
+            text(&mini.title, 13., pal::TEXT)
+                .flex_1()
+                .font_weight(FontWeight::SEMIBOLD)
+                .truncate(),
+        );
+        for (i, a) in mini.actions.iter().take(2).enumerate() {
+            let a = a.clone();
+            header = header.child(
+                Button::new(eid(format!("mini-month-{i}")))
+                    .ghost()
+                    .small()
+                    .icon(
+                        Icon::default()
+                            .path(if i == 0 {
+                                "icons/chevron-left.svg"
+                            } else {
+                                "icons/chevron-right.svg"
+                            })
+                            .size(px(14.)),
+                    )
+                    .tooltip(s(&a.label))
+                    .accessibility_label(s(&a.label))
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.run(a.clone(), HashMap::new(), false, w, cx)
+                    })),
+            );
+        }
+        let mut month = v_flex().gap(px(2.)).child(header).child(
+            h_flex().children(
+                mini.columns
+                    .iter()
+                    .map(|d| text(d, 11., pal::MUTED).flex_1().text_center().py(px(4.))),
+            ),
+        );
+        for (week, days) in mini.children.chunks(7).enumerate() {
+            let mut line = h_flex().items_center();
+            for i in 0..7 {
+                let Some(day) = days.get(i).filter(|d| !d.id.is_empty()) else {
+                    line = line.child(div().flex_1());
+                    continue;
+                };
+                let active = day.level == "selected";
+                let today = day.style == "today";
+                let mut d = h_flex()
+                    .id(eid(format!("pick-{week}-{i}")))
+                    .flex_1()
+                    .h(px(26.))
+                    .items_center()
+                    .justify_center()
+                    .when(day.level == "period" || active, |d| d.bg(c(pal::ACCENT_BG)))
+                    .hover(|d| d.bg(c(pal::BORDER)))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_center()
+                            .size(px(25.))
+                            .rounded_full()
+                            .when(today, |d| d.bg(c(pal::ACCENT)))
+                            .when(active && !today, |d| {
+                                d.border_1().border_color(c(pal::ACCENT))
+                            })
+                            .child(text(
+                                &day.text,
+                                12.,
+                                if today {
+                                    pal::CARD
+                                } else if active {
+                                    pal::ACCENT
+                                } else if i > 4 {
+                                    pal::MUTED
+                                } else {
+                                    pal::TEXT
+                                },
+                            )),
+                    );
+                if let Some(a) = day.actions.first().cloned() {
+                    d = d
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.run(a.clone(), HashMap::new(), false, w, cx)
+                        }))
+                }
+                line = line.child(d);
+            }
+            month = month.child(line)
+        }
+        let mut choices = v_flex()
+            .gap(px(3.))
+            .child(text(&sources.title.to_uppercase(), 11., pal::MUTED).pb(px(4.)));
+        for (i, source) in sources.children.iter().enumerate() {
+            let id = source.id.clone();
+            let on = !self.hidden_calendars.contains(&id);
+            let (_, _, tint) = colors(&id);
+            let label = if source.caption.is_empty() {
+                source.title.clone()
+            } else {
+                format!("{} · {}", source.title, source.caption)
+            };
+            choices = choices.child(
+                h_flex()
+                    .id(eid(format!("source-{i}")))
+                    .gap(px(9.))
+                    .items_center()
+                    .py(px(5.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(c(pal::SURFACE)))
+                    .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
+                    .child(
+                        h_flex()
+                            .size(px(15.))
+                            .flex_none()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(c(tint))
+                            .when(on, |d| {
+                                d.bg(c(tint))
+                                    .child(text("✓", 12., pal::CARD).font_weight(FontWeight::BOLD))
+                            }),
+                    )
+                    .child(
+                        text(&source.title, 13., if on { pal::TEXT } else { pal::MUTED })
+                            .truncate()
+                            .min_w(px(0.))
+                            .flex_1(),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.hidden_calendars.remove(&id) {
+                            this.hidden_calendars.insert(id.clone());
+                        }
+                        cx.notify()
+                    })),
+            );
+        }
+        if let Some(nav) = calendar::navigation(doc).filter(|nav| !nav.caption.is_empty()) {
+            month = month.child(text(&nav.caption, 11., pal::MUTED).pt(px(4.)).text_center());
+        }
+        panel = panel.child(month).child(choices);
+        if let Some(a) = doc
+            .toolbar_menu
+            .iter()
+            .find(|a| a.target == "calendar:google")
+            .cloned()
+        {
+            panel = panel.child(
+                Button::new("manage-calendars")
+                    .ghost()
+                    .small()
+                    .label("Управление календарями")
+                    .tooltip("Подключённые календари")
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.run(a.clone(), HashMap::new(), false, w, cx)
+                    })),
+            );
+        }
+        if let Some((_, status)) = doc.subheading.split_once(" · ") {
+            panel = panel.child(text(status, 12., pal::MUTED));
+        }
+        div()
+            .id("planner-menu")
+            .w(px(224.))
+            .h_full()
+            .flex_none()
+            .overflow_y_scroll()
+            .bg(c(pal::MENU))
+            .border_r_1()
+            .border_color(c(pal::BORDER))
+            .child(panel)
+            .into_any_element()
+    }
+    pub(super) fn primary_action(
+        &self,
+        a: &dsl::Action,
+        title: &'static str,
+        id: &'static str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let a = a.clone();
+        h_flex()
+            .id(id)
+            .w_full()
+            .h(px(34.))
+            .flex_none()
+            .px(px(11.))
+            .rounded(px(8.))
+            .bg(c(pal::ACCENT))
+            .hover(|d| d.bg(c(0x173DA8)))
+            .items_center()
+            .justify_between()
+            .cursor_pointer()
+            .child(text(title, 13., pal::CARD).font_weight(FontWeight::SEMIBOLD))
+            .child(
+                text("C", 11., pal::CARD)
+                    .px(px(6.))
+                    .py(px(1.))
+                    .bg(c(0x3A64DE))
+                    .border_1()
+                    .border_color(c(0x6686E4))
+                    .rounded(px(4.)),
+            )
+            .on_click(cx.listener(move |this, _, w, cx| {
+                if !this.busy {
+                    this.run(a.clone(), HashMap::new(), false, w, cx)
+                }
+            }))
+            .into_any_element()
+    }
+    fn event_card(
+        &self,
+        e: &dsl::Component,
+        key: String,
+        height: f32,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let (bg, ink, rule) = colors(&e.role);
+        let mut block = v_flex()
+            .id(eid(key))
+            .size_full()
+            .min_w(px(0.))
+            .overflow_hidden()
+            .justify_center()
+            .px(px(5.))
+            .rounded(px(6.))
+            .bg(c(bg))
+            .border_l_2()
+            .border_color(c(rule))
+            .child(
+                text(&e.title, 12., ink)
+                    .line_height(px(15.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .when(height < 45., |d| d.truncate())
+                    .when(height >= 45., |d| {
+                        d.line_clamp(if height >= 64. { 3 } else { 2 })
+                    }),
+            )
+            .when(height >= 34., |d| {
+                d.child(text(&e.text, 11., ink).line_height(px(14.)).truncate())
+            });
+        if let Some(a) = e.actions.first().cloned() {
+            let hint = format!("{} · {}", e.text, e.title);
+            block = block
+                .cursor_pointer()
+                .hover(|d| d.border_1().border_color(c(rule)))
+                .tooltip(move |w, cx| Tooltip::new(hint.clone()).build(w, cx))
+                .on_click(cx.listener(move |this, _, w, cx| {
+                    cx.stop_propagation();
+                    this.run(a.clone(), HashMap::new(), false, w, cx)
+                }));
+        }
+        block.into_any_element()
+    }
+    fn schedule(&self, agenda: &dsl::Component, full: bool, cx: &mut Context<Self>) -> AnyElement {
+        let mut list = v_flex().w_full().gap(px(18.)).p(px(16.));
+        let mut days: Vec<_> = agenda.children.iter().collect();
+        if !full {
+            if let Some(i) = days.iter().position(|d| d.level == "selected") {
+                days.rotate_left(i)
+            }
+        }
+        let mut shown = false;
+        for (i, d) in days.into_iter().enumerate() {
+            if d.children.is_empty() {
+                continue;
+            }
+            shown = true;
+            let mut letters = d.title.chars();
+            let title = if d.style == "today" {
+                format!(
+                    "Сегодня, {}",
+                    d.title.split_once(", ").map_or(d.title.as_str(), |v| v.1)
+                )
+            } else {
+                format!(
+                    "{}{}",
+                    letters.next().unwrap_or_default().to_uppercase(),
+                    letters.as_str()
+                )
+            };
+            let mut header = text(&title, 15., pal::TEXT)
+                .font_weight(FontWeight::SEMIBOLD)
+                .id(eid(format!("agenda-day-{i}")));
+            if let Some(a) = d.actions.first().cloned() {
+                header = header
+                    .cursor_pointer()
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.run(a.clone(), HashMap::new(), false, w, cx)
+                    }))
+            }
+            let mut group = v_flex().gap(px(4.)).child(header);
+            for (j, e) in d.children.iter().enumerate() {
+                let (_, _, tint) = colors(&e.role);
+                let mut row = h_flex()
+                    .id(eid(format!("appt-{i}-{j}")))
+                    .gap(px(9.))
+                    .items_start()
+                    .py(px(7.))
+                    .border_b_1()
+                    .border_color(c(pal::SUBTLE))
+                    .child(
+                        text(e.text.split('–').next().unwrap_or(&e.text), 12., tint)
+                            .w(px(66.))
+                            .flex_none(),
+                    )
+                    .child(
+                        v_flex()
+                            .min_w(px(0.))
+                            .flex_1()
+                            .gap(px(3.))
+                            .when(full, |d| d.child(text(&e.text, 12., pal::MUTED)))
+                            .child(text(&e.title, 13., pal::TEXT).font_weight(FontWeight::MEDIUM))
+                            .when(!e.caption.is_empty(), |r| {
+                                r.child(text(&e.caption, 12., pal::MUTED))
+                            }),
+                    );
+                if let Some(a) = e.actions.first().cloned() {
+                    row = row
+                        .cursor_pointer()
+                        .hover(|d| d.bg(c(pal::SURFACE)))
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.run(a.clone(), HashMap::new(), false, w, cx)
+                        }))
+                }
+                group = group.child(row);
+            }
+            list = list.child(group)
+        }
+        if !shown {
+            list = list.child(text("Нет событий за этот период", 13., pal::MUTED));
+        }
+        div()
+            .id(if full {
+                "all-meetings"
+            } else {
+                "side-meetings"
+            })
+            .h_full()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .when(full, |d| d.flex_1())
+            .when(!full, |d| {
+                d.flex_none()
+                    .w(px(280.))
+                    .border_l_1()
+                    .border_color(c(pal::BORDER))
+                    .bg(c(pal::BG))
+            })
+            .child(list)
+            .into_any_element()
+    }
+
+    fn time_grid(
+        &self,
+        grid: &dsl::Component,
+        agenda: &dsl::Component,
+        clock: &str,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut header = h_flex()
+            .flex_none()
+            .w_full()
+            .h(px(48.))
+            .items_stretch()
+            .border_b_1()
+            .border_color(c(pal::BORDER))
+            .child(div().w(px(AXIS)).flex_none());
+        let mut all = h_flex()
+            .w_full()
+            .flex_none()
+            .items_stretch()
+            .py(px(4.))
+            .border_b_1()
+            .border_color(c(pal::BORDER))
+            .child(
+                text("Весь день", 10., pal::MUTED)
+                    .w(px(AXIS))
+                    .pt(px(3.))
+                    .text_center()
+                    .flex_none(),
+            );
+        let mut pins = h_flex()
+            .absolute()
+            .top_0()
+            .left_0()
+            .w_full()
+            .h(px(24. * HOUR))
+            .items_stretch()
+            .child(div().w(px(AXIS)).flex_none());
+        for (i, d) in grid.children.iter().enumerate() {
+            let today = d.style == "today";
+            let mut label = h_flex()
+                .id(eid(format!("col-{i}")))
+                .min_w(px(0.))
+                .flex_1()
+                .gap(px(5.))
+                .items_center()
+                .justify_center()
+                .when(today, |d| d.bg(c(0xF5F7FF)))
+                .child(text(
+                    &grid.columns[i],
+                    12.,
+                    if today { pal::ACCENT } else { pal::MUTED },
+                ))
+                .child(
+                    h_flex()
+                        .size(px(26.))
+                        .rounded_full()
+                        .justify_center()
+                        .items_center()
+                        .when(today, |d| d.bg(c(pal::ACCENT)))
+                        .when(!today && d.level == "selected", |d| d.bg(c(pal::ACCENT_BG)))
+                        .child(
+                            text(&d.text, 14., if today { pal::CARD } else { pal::TEXT })
+                                .font_weight(FontWeight::SEMIBOLD),
+                        ),
+                );
+            if let Some(a) = d.actions.first().cloned() {
+                label = label
+                    .cursor_pointer()
+                    .hover(|d| d.bg(c(pal::SURFACE)))
+                    .on_click(cx.listener(move |this, _, w, cx| {
+                        this.run(a.clone(), HashMap::new(), false, w, cx)
+                    }))
+            }
+            header = header.child(label);
+            let events = day_events(agenda, &d.id);
+            let mut fixed = v_flex()
+                .min_w(px(0.))
+                .flex_1()
+                .gap(px(2.))
+                .px(px(3.))
+                .min_h(px(21.));
+            for (j, e) in events
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| !e.text.contains('–'))
+            {
+                fixed = fixed.child(div().h(px(21.)).child(self.event_card(
+                    e,
+                    format!("allday-{i}-{j}"),
+                    21.,
+                    cx,
+                )));
+            }
+            all = all.child(fixed);
+            let mut track = div().flex_1().min_w(px(0.)).relative();
+            for slot in layout(events) {
+                let height = ((slot.stop - slot.start) as f32 * HOUR / 60. - 2.).max(16.);
+                let top = (slot.start as f32 * HOUR / 60. + 1.).min(24. * HOUR - height);
+                track = track.child(
+                    div()
+                        .absolute()
+                        .left(relative(slot.lane as f32 / slot.lanes as f32))
+                        .top(px(top))
+                        .w(relative(1. / slot.lanes as f32))
+                        .h(px(height))
+                        .px(px(if slot.lanes == 1 { 3. } else { 1. }))
+                        .child(self.event_card(
+                            &events[slot.index],
+                            format!("timed-{i}-{}", slot.index),
+                            height,
+                            cx,
+                        )),
+                );
+            }
+            if today && let Some(minute) = calendar::minutes(clock) {
+                track = track.child(
+                    div()
+                        .absolute()
+                        .top(px(minute as f32 * HOUR / 60.))
+                        .w_full()
+                        .h(px(1.))
+                        .bg(c(pal::ALERT))
+                        .child(
+                            div()
+                                .size(px(6.))
+                                .mt(px(-2.))
+                                .rounded_full()
+                                .bg(c(pal::ALERT)),
+                        ),
+                );
+            }
+            pins = pins.child(track);
+        }
+        let mut rows = v_flex()
+            .relative()
+            .id("calendar-scroll")
+            .flex_1()
+            .w_full()
+            .min_h(px(0.))
+            .overflow_y_scroll()
+            .track_scroll(&self.hours_scroll);
+        let span = calendar::workday(&grid.meta);
+        for (h, slot) in grid.children[0]
+            .children
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.text.contains(':'))
+        {
+            let (start, end) = calendar::work_part(&slot.text, span);
+            let mut line = h_flex()
+                .flex_none()
+                .w_full()
+                .items_stretch()
+                .h(px(HOUR))
+                .child(
+                    text(&slot.text, 11., pal::MUTED)
+                        .w(px(AXIS))
+                        .flex_none()
+                        .text_center()
+                        .pt(px(3.))
+                        .border_t_1()
+                        .border_color(c(pal::SUBTLE)),
+                );
+            for (i, day) in grid.children.iter().enumerate() {
+                let weekend = matches!(grid.columns[i].as_str(), "Сб" | "Вс");
+                let mut cell = div()
+                    .id(eid(format!("slot-{i}-{h}")))
+                    .relative()
+                    .min_w(px(0.))
+                    .flex_1()
+                    .border_l_1()
+                    .border_t_1()
+                    .border_color(c(pal::SUBTLE))
+                    .bg(c(pal::OUTSIDE_HOURS))
+                    .when(!weekend && end > start, |d| {
+                        d.child(
+                            div()
+                                .absolute()
+                                .top(relative(start as f32 / 60.))
+                                .h(relative((end - start) as f32 / 60.))
+                                .w_full()
+                                .bg(c(if day.style == "today" {
+                                    0xFAFBFF
+                                } else {
+                                    pal::CARD
+                                })),
+                        )
+                    });
+                if let Some(a) = day.children[h].actions.first().cloned() {
+                    cell = cell
+                        .cursor_pointer()
+                        .hover(|d| d.border_color(c(pal::ACCENT_BG)))
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.run(a.clone(), HashMap::new(), false, w, cx)
+                        }))
+                }
+                line = line.child(cell)
+            }
+            rows = rows.child(line);
+        }
+        v_flex()
+            .w_full()
+            .flex_1()
+            .min_h(px(0.))
+            .child(header)
+            .child(all)
+            .child(rows.child(pins))
+            .into_any_element()
+    }
+    pub(super) fn planner(
+        &self,
+        doc: &dsl::Document,
+        nav: &dsl::Component,
+        width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let [mini, sources, snapshot] = nav.children.as_slice() else {
+            return None;
+        };
+        if sources.style != "calendar-sources" || snapshot.style != "calendar-agenda" {
+            return None;
+        }
+        let grid = doc
+            .components
+            .iter()
+            .find(|c| c.style == "calendar-hours" || c.style == "calendar-month")?;
+        let mut filtered;
+        let agenda = if self.hidden_calendars.is_empty() {
+            snapshot
+        } else {
+            filtered = snapshot.clone();
+            for day in &mut filtered.children {
+                day.children
+                    .retain(|e| !self.hidden_calendars.contains(&e.role))
+            }
+            &filtered
+        };
+        let show_menu = self.sidebar_visible;
+        let side = width >= px(if show_menu { 1190. } else { 966. }) && !self.full_agenda;
+        let mut main = v_flex().flex_1().min_w(px(0.)).h_full().bg(c(pal::CARD));
+        if let Some(origin) = self.agenda.origin.clone() {
+            main = main.child(
+                Button::new("planner-back")
+                    .ghost()
+                    .small()
+                    .label("‹ К письмам")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.agenda.origin = None;
+                        this.forget_screen_state();
+                        this.load(origin.clone(), cx)
+                    })),
+            )
+        }
+        main = main
+            .child(
+                div()
+                    .px(px(14.))
+                    .py(px(12.))
+                    .border_b_1()
+                    .border_color(c(pal::BORDER))
+                    .child(self.calendar_bar(doc, nav, cx))
+                    .child(self.quick_bar(nav, cx)),
+            )
+            .children(self.bars(cx));
+        if self.full_agenda {
+            main = main.child(self.schedule(agenda, true, cx))
+        } else if grid.style == "calendar-hours" && calendar::hour_columns(grid) {
+            main = main.child(self.time_grid(grid, agenda, &nav.meta, cx))
+        } else if grid.style == "calendar-month" {
+            let mut month = grid.clone();
+            for day in &mut month.children {
+                if day.id.is_empty() {
+                    continue;
+                }
+                let events = day_events(agenda, &day.id);
+                day.children = events.iter().take(3).cloned().collect();
+                day.caption = format!("{} · {}", day.title, events.len());
+                if events.len() > 3 {
+                    day.badge = format!("+ ещё {}", events.len() - 3)
+                }
+            }
+            main = main.child(
+                div()
+                    .id("planner-month")
+                    .flex_1()
+                    .min_h(px(0.))
+                    .overflow_y_scroll()
+                    .child(self.date_grid(&month, "planner-grid".into(), false, cx)),
+            );
+        } else {
+            return None;
+        }
+        let mut row = h_flex()
+            .size_full()
+            .child(self.rail(doc, show_menu, false, cx));
+        if show_menu {
+            row = row.child(self.planner_menu(doc, mini, sources, cx))
+        }
+        row = row.child(main);
+        if side {
+            row = row.child(self.schedule(agenda, false, cx))
+        }
+        Some(row.into_any_element())
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::{dsl, layout};
+    #[test]
+    fn minute_lanes_reuse_space_without_covering_neighbours() {
+        let appointments = [
+            "10:30–10:45",
+            "09:00–11:00",
+            "09:15–10:30",
+            "11:00–12:00",
+            "Весь день",
+            "23:45–24:00",
+        ]
+        .map(|s| dsl::Component {
+            text: s.into(),
+            ..Default::default()
+        });
+        let rows = layout(&appointments);
+        assert_eq!(
+            rows.iter()
+                .map(|s| (s.index, s.lane, s.lanes))
+                .collect::<Vec<_>>(),
+            [(1, 0, 2), (2, 1, 2), (0, 1, 2), (3, 0, 1), (5, 0, 1)]
+        );
+        assert_eq!((rows[2].start, rows[4].stop), (630, 1440));
+    }
+}

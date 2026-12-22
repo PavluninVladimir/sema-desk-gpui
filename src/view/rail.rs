@@ -2,7 +2,7 @@
 use super::*;
 
 pub(super) const RAIL: f32 = 52.;
-pub(super) const MENU: f32 = 218.;
+pub(super) const MENU: f32 = 236.;
 const KEY: &str = "sidebarVisible";
 
 pub(super) fn initial() -> bool {

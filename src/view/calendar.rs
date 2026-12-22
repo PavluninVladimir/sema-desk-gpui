@@ -20,7 +20,7 @@ fn year_columns(width: Pixels) -> usize {
     }
 }
 
-fn hour_columns(grid: &dsl::Component) -> bool {
+pub(super) fn hour_columns(grid: &dsl::Component) -> bool {
     matches!(grid.columns.len(), 1 | 7)
         && grid.children.len() == grid.columns.len()
         && !grid.children[0].children.is_empty()
@@ -67,7 +67,15 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+        let planner = !nav.children.is_empty() && !nav.title.is_empty();
         let dates = h_flex()
+            .when(planner, |d| {
+                d.child(
+                    text(&nav.title, 20., pal::TEXT)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .mr(px(8.)),
+                )
+            })
             .gap(px(2.))
             .items_center()
             .child(self.calendar_icon(
@@ -76,7 +84,7 @@ impl Desk {
                 &nav.actions[0],
                 cx,
             ))
-            .child(self.button(&nav.actions[1], "today".into(), true, cx))
+            .child(self.button(&nav.actions[1], "today".into(), false, cx))
             .child(self.calendar_icon(
                 "next-period",
                 "icons/chevron-right.svg",
@@ -90,8 +98,14 @@ impl Desk {
             .iter()
             .any(|a| a.action == "desk_refresh_exchange");
         for a in doc.toolbar_actions.iter().chain(&doc.toolbar_menu) {
+            if planner && a.target == "calendar:google" && self.sidebar_visible {
+                continue;
+            }
             if a.target.starts_with("calendar:new") {
-                actions = actions.child(self.calendar_icon("new-event", "icons/plus.svg", a, cx));
+                if !planner || !self.sidebar_visible {
+                    actions =
+                        actions.child(self.calendar_icon("new-event", "icons/plus.svg", a, cx));
+                }
             } else if a.action == "desk_refresh_exchange"
                 || (a.action == "calendar_google_refresh" && !has_exchange)
             {
@@ -142,6 +156,54 @@ impl Desk {
                 });
             actions = actions.child(gear);
         }
+        let mut tabs = h_flex()
+            .items_center()
+            .rounded(px(8.))
+            .overflow_hidden()
+            .border_1()
+            .border_color(c(pal::BORDER));
+        for (i, t) in doc.tabs.iter().enumerate() {
+            let id = t.id.clone();
+            let active = id == doc.active_tab && !self.full_agenda;
+            tabs = tabs.child(
+                text(&t.title, 13., if active { pal::ACCENT } else { pal::TEXT })
+                    .id(eid(format!("period-{i}")))
+                    .px(px(8.))
+                    .py(px(6.))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(c(pal::SURFACE)))
+                    .when(active, |d| {
+                        d.bg(c(pal::ACCENT_BG)).font_weight(FontWeight::SEMIBOLD)
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.full_agenda = false;
+                        this.navigate(id.clone(), cx)
+                    })),
+            );
+        }
+        tabs = tabs.child(
+            text(
+                "Повестка",
+                13.,
+                if self.full_agenda {
+                    pal::ACCENT
+                } else {
+                    pal::TEXT
+                },
+            )
+            .id("switch-agenda")
+            .cursor_pointer()
+            .px(px(9.))
+            .py(px(6.))
+            .hover(|d| d.bg(c(pal::SURFACE)))
+            .when(self.full_agenda, |d| {
+                d.bg(c(pal::ACCENT_BG)).font_weight(FontWeight::SEMIBOLD)
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.full_agenda = !this.full_agenda;
+                cx.notify()
+            })),
+        );
         h_flex()
             .w_full()
             .items_center()
@@ -149,7 +211,8 @@ impl Desk {
             .flex_wrap()
             .gap(px(8.))
             .child(dates)
-            .when(!doc.tabs.is_empty(), |r| {
+            .when(planner, |r| r.child(tabs))
+            .when(!planner && !doc.tabs.is_empty(), |r| {
                 r.child(self.tabs(&doc.tabs, &doc.active_tab, "tab", false, cx))
             })
             .child(actions)
@@ -157,7 +220,7 @@ impl Desk {
     }
 }
 
-fn minutes(value: &str) -> Option<i32> {
+pub(super) fn minutes(value: &str) -> Option<i32> {
     let (h, m) = value.split_once(':')?;
     let (h, m) = (h.parse::<i32>().ok()?, m.parse::<i32>().ok()?);
     ((0..24).contains(&h) && (0..60).contains(&m) || h == 24 && m == 0).then(|| h * 60 + m)
@@ -171,7 +234,7 @@ fn hour_rule(shaded: bool) -> u32 {
     }
 }
 
-fn workday(value: &str) -> (i32, i32) {
+pub(super) fn workday(value: &str) -> (i32, i32) {
     value
         .split_once('-')
         .and_then(|(a, b)| Some((minutes(a)?, minutes(b)?)))
@@ -180,7 +243,7 @@ fn workday(value: &str) -> (i32, i32) {
 }
 
 // Светлая часть часа в минутах. Вне неё меняется только фон.
-fn work_part(slot: &str, span: (i32, i32)) -> (i32, i32) {
+pub(super) fn work_part(slot: &str, span: (i32, i32)) -> (i32, i32) {
     let Some(t) = minutes(slot) else {
         return (0, 60);
     };
@@ -519,17 +582,20 @@ impl Desk {
                         );
                     }
                     for (j, event) in day.children.iter().enumerate() {
+                        let (fill, ink, _) = super::planner::colors(&event.role);
                         let mut block = v_flex()
                             .id(eid(format!("{key}.e{j}")))
                             .mx(px(3.))
                             .mb(px(4.))
                             .px(px(5.))
                             .py(px(4.))
-                            .bg(c(pal::ACCENT_BG))
+                            .bg(c(fill))
                             .rounded(px(5.))
                             .min_w(px(0.))
                             .child(
-                                text(&event.text, 11., pal::ACCENT).font_weight(FontWeight::MEDIUM),
+                                text(&event.text, 11., ink)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .truncate(),
                             )
                             .child(text(&event.title, 12., pal::TEXT).truncate());
                         if let Some(action) = event.actions.first().cloned() {
@@ -543,6 +609,19 @@ impl Desk {
                                 }));
                         }
                         cell = cell.child(block);
+                    }
+                    if !day.badge.is_empty()
+                        && let Some(a) = day.actions.first().cloned()
+                    {
+                        cell = cell.child(
+                            text(&day.badge, 11., pal::ACCENT)
+                                .id(eid(format!("{key}.more")))
+                                .px(px(5.))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    this.run(a.clone(), HashMap::new(), false, w, cx)
+                                })),
+                        );
                     }
                 }
                 line = line.child(cell);

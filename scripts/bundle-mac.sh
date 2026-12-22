@@ -42,6 +42,7 @@ server_version=$(cat build/server/VERSION)
 
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
 cp Brand/SemaDesk.icns "$app/Contents/Resources/"
+cp Brand/fonts/OFL.txt "$app/Contents/Resources/GolosText-license.txt"
 mv "$work/sema-desk" "$work/sema-server" "$app/Contents/MacOS/"
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

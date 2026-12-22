@@ -464,14 +464,14 @@ impl Desk {
             let mut line = h_flex()
                 .items_center()
                 .w_full()
-                .min_h(px(42.))
+                .min_h(px(40.))
                 .flex_none()
                 .px(px(15.))
                 .gap(px(6.))
                 .py(px(5.))
                 .border_b_1()
                 .border_color(c(pal::SUBTLE))
-                .child(div().w(px(64.)).flex_none().child(text(
+                .child(div().w(px(56.)).flex_none().child(text(
                     match name {
                         "account" => "От",
                         "bcc" => "СК",
@@ -714,6 +714,7 @@ impl Desk {
             };
             tools = tools.child(
                 Button::new(eid(format!("fmt-{bit}")))
+                    .small()
                     .ghost()
                     .tooltip(tip)
                     .accessibility_label(tip)
@@ -775,6 +776,18 @@ impl Desk {
                         }),
                 ),
             )
+            .when(form == comp.id, |d| {
+                d.child(
+                    h_flex()
+                        .flex_none()
+                        .w_full()
+                        .py(px(10.))
+                        .px(px(14.))
+                        .border_t_1()
+                        .border_color(c(pal::BORDER))
+                        .child(self.write_bar(comp, cx)),
+                )
+            })
             .into_any_element()
     }
 }
