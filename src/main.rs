@@ -46,6 +46,11 @@ fn main() {
     watch_signals();
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(|cx: &mut App| {
         gpui_kit::init(cx);
+        if let Err(err) = cx.text_system().add_fonts(vec![std::borrow::Cow::Borrowed(
+            include_bytes!("../Brand/fonts/GolosText.ttf").as_slice(),
+        )]) {
+            eprintln!("Golos Text: {err}");
+        }
         gpui_kit::component::set_locale("ru");
         cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
         cx.on_action(|_: &About, cx: &mut App| view::about(cx));

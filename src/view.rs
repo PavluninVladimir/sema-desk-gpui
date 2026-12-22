@@ -7,6 +7,8 @@
 
 mod attachments;
 mod calendar;
+mod planner;
+mod quick_event;
 mod event_fields;
 mod mail_return;
 mod mail_menu;
@@ -38,7 +40,7 @@ use std::time::Duration;
 /// Палитра — та же, что у веб-клиента (`style.css`, светлая тема).
 mod pal {
     pub const BG: u32 = 0xFBFAF7;
-    pub const READER: u32 = 0xEEF2F8;
+    pub const READER: u32 = 0xFBFAF7;
     pub const CARD: u32 = 0xFFFFFF;
     pub const MENU: u32 = 0xF4F2EC;
     pub const SURFACE: u32 = 0xEFEDE6;
@@ -184,6 +186,12 @@ pub struct Desk {
     sidebar_visible: bool,
     alerts: alerts::Alerts,
     agenda: agenda::Agenda,
+    quick_input: Option<Entity<InputState>>,
+    quick_pending: Option<quick_event::Entry>,
+    workspace_focus: FocusHandle,
+    mail_filter: reader::Filter,
+    hidden_calendars: HashSet<String>,
+    full_agenda: bool,
     hours_scroll: ScrollHandle,
     closed_mailboxes: HashSet<String>,
     favorite_folders: folders::Favorites,
@@ -518,6 +526,12 @@ impl Desk {
             sidebar_visible: rail::initial(),
             alerts: alerts::Alerts::load(),
             agenda: Default::default(),
+            quick_input: None,
+            quick_pending: None,
+            workspace_focus: cx.focus_handle(),
+            mail_filter: reader::Filter::All,
+            hidden_calendars: HashSet::new(),
+            full_agenda: false,
             hours_scroll: ScrollHandle::new(),
             closed_mailboxes: HashSet::new(),
             favorite_folders: folders::Favorites::read(crate::server::data_dir().ok().as_deref()),
@@ -806,6 +820,8 @@ impl Desk {
 
     fn navigate(&mut self, screen: String, cx: &mut Context<Self>) {
         if self.start_letter(&screen,cx){return;}
+        if !screen.starts_with("calendar:"){self.full_agenda=false;self.quick_input=None;}
+        if !screen.starts_with("calendar:new~"){self.quick_pending=None;}
         self.dock.active=None;
         self.agenda.origin=None;
         let screen = self.mail_return.navigate(&self.screen, screen);
@@ -876,6 +892,7 @@ impl Desk {
             self.alerts.update(&mut doc);
         }
         if !self.dock.embedded {dock::panel(&mut doc,&built,self.doc.as_ref());}
+        self.fill_quick_entry(&built,&mut doc);
         if built != self.screen {
             self.inputs.clear();
             self.areas.clear();
@@ -891,6 +908,9 @@ impl Desk {
                 self.hours_scroll = ScrollHandle::new();
                 self.hours_scroll.scroll_to_top_of_item(first);
             }
+        }
+        if self.doc.as_ref().is_some_and(|old|old.active_tab!=doc.active_tab){
+            self.mail_filter=reader::Filter::All;
         }
         self.screen = built;
         self.filter = doc.active_filter.clone();
@@ -1335,6 +1355,9 @@ impl Desk {
     /// документ только читается.
     fn ensure_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(doc) = self.doc.clone() else { return };
+        if self.quick_input.is_none() && calendar::navigation(&doc).is_some_and(|nav|nav.children.len()==3){
+            self.quick_input=Some(cx.new(|cx|InputState::new(window,cx).placeholder("+   Создать событие словами, например «Обед в субботу в 13»")));
+        }
         if let Some(search) = doc.components.iter().find(|c|c.style=="wiki-search") {
             if self.wiki_search.is_none() || self.wiki_query!=search.text {
                 self.wiki_query=search.text.clone();
@@ -1551,7 +1574,8 @@ impl Desk {
             .bg(c(pal::MENU))
             .border_r_1()
             .border_color(c(pal::BORDER))
-            .child(
+            .when(mail,|d|d.child(self.mail_brand(doc,cx)))
+            .when(!mail,|d|d.child(
                 h_flex()
                     .gap(px(8.))
                     .px(px(16.))
@@ -1566,7 +1590,7 @@ impl Desk {
                         h_flex().flex_1().min_w(px(0.)).items_center().justify_between()
                                 .child(text("Сёма", 14., pal::TEXT).font_weight(FontWeight::SEMIBOLD)),
                     ),
-            )
+            ))
             .child(
                 div()
                     .id("menu")
@@ -1735,13 +1759,14 @@ impl Desk {
             .on_click(cx.listener(move|this,_,window,cx|this.run(act.clone(),HashMap::new(),false,window,cx)))
     }
 
-    fn mail_list(&self, doc: &dsl::Document, cx: &mut Context<Self>) -> AnyElement {
+    fn mail_list(&self, doc: &dsl::Document, menu_visible:bool, cx: &mut Context<Self>) -> AnyElement {
         let compose = doc.toolbar_actions.iter().find(|a|mail_menu::is_new(a));
         let server_folder = doc.active_tab.starts_with("mail-client:folder~");
+        let compose=compose.filter(|_| !menu_visible);
         let mut column = v_flex().size_full().min_w(px(0.))
-            .bg(c(pal::CARD)).border_r_1().border_color(c(pal::BORDER))
-            .child(h_flex().w_full().items_center().gap(px(6.)).px(px(12.)).pt(px(14.))
-                .child(text(&doc.panel_title, 15., pal::TEXT).font_weight(FontWeight::SEMIBOLD).min_w(px(0.)).flex_1().truncate())
+            .bg(c(pal::BG)).border_r_1().border_color(c(pal::BORDER))
+            .child(h_flex().w_full().items_center().gap(px(6.)).px(px(14.)).pt(px(14.))
+                .child(text(&doc.panel_title, 20., pal::TEXT).font_weight(FontWeight::SEMIBOLD).min_w(px(0.)).flex_1().truncate())
                 .when_some(compose,|d,a|d.child(if server_folder {
                     let action=a.clone();
                     Button::new("compose-letter").ghost().small().icon(Icon::default().path("icons/square-pen.svg"))
@@ -1750,7 +1775,7 @@ impl Desk {
                 }else{self.compose_button(a,cx)}))
                 .when(self.dock.active.is_some(),|d|d.child(self.agenda_button(cx).small())));
         if let Some(input) = &self.mail_search {
-            column = column.child(h_flex().gap(px(4.)).p(px(10.))
+            column = column.child(h_flex().gap(px(4.)).px(px(14.)).py(px(10.))
                 .child(div().flex_1().min_w(px(0.)).child(Input::new(input)))
                 .child(Button::new("mail-find").ghost().icon(Icon::default().path("icons/search.svg"))
                     .tooltip("Найти письма").on_click(cx.listener(|this,_,_,cx|this.find_mail(false,cx))))
@@ -1765,6 +1790,8 @@ impl Desk {
                 })));
         }
         if !self.dock.editors.is_empty() {column=column.child(self.parked(cx));}
+        column=column.child(self.mail_filters(doc,cx));
+        let mut day="";
         let mut list = v_flex().w_full();
         let needle=if dock::local_list(doc) {self.mail_query.trim().to_lowercase()}else{String::new()};
         let mut shown=0;
@@ -1776,7 +1803,11 @@ impl Desk {
                 if row.id==doc.active_panel {active_group=Some(row.group.as_str());}
             }
         }
-        for (i,(item,count,nested)) in reader::ordered(&doc.panel,&self.expanded_threads,&needle).into_iter().enumerate() {
+        for (i,(item,count,nested)) in reader::filtered(&doc.panel,&self.expanded_threads,&needle,self.mail_filter).into_iter().enumerate() {
+            if !nested && !item.day_label.is_empty() && day!=item.day_label {
+                day=&item.day_label;
+                list=list.child(text(&day.to_uppercase(),11.,pal::MUTED).px(px(14.)).pt(px(12.)).pb(px(6.)));
+            }
             shown+=1;
             let target = item.id.clone();
             let group=item.group.clone();
@@ -1791,15 +1822,15 @@ impl Desk {
                 2 => (pal::WARN,pal::WARN_BG),
                 _ => (pal::ACCENT,pal::ACCENT_BG)
             };
-            list = list.child(h_flex().id(eid(format!("mail-{i}"))).items_start().pl(px(if nested{35.}else{10.})).pr(px(12.)).py(px(if server_folder{9.}else{12.})).gap(px(8.))
-                .border_t_1().border_color(c(pal::SUBTLE)).cursor_pointer()
+            list = list.child(h_flex().id(eid(format!("mail-{i}"))).items_start().pl(px(if nested{34.}else{14.})).pr(px(14.)).py(px(10.)).gap(px(10.))
+                .border_b_1().border_color(c(pal::SUBTLE)).cursor_pointer()
                 .when(selected,|d| d.bg(c(pal::ACCENT_BG)))
-                .when(!selected, |d| d.hover(|d| d.bg(c(pal::BG))))
+                .when(!selected, |d| d.hover(|d| d.bg(c(pal::SURFACE))))
                 .when(count>1,|d|d.child(Button::new(eid(format!("thread-{i}"))).ghost().small()
                     .label(s(&count.to_string())).icon(Icon::default().path(if open{"icons/chevron-down.svg"}else{"icons/chevron-right.svg"}).size(px(13.)))
                     .tooltip(if open{"Свернуть переписку"}else{"Развернуть переписку"})
                     .on_click(cx.listener(move|this,_,_,cx|{cx.stop_propagation();if !this.expanded_threads.remove(&group){this.expanded_threads.insert(group.clone());}cx.notify()}))))
-                .when(item.kind=="letter"&&count<2, |d| d.child(div().flex_none().size(px(30.)).rounded_full()
+                .when(item.kind=="letter", |d| d.child(div().flex_none().size(px(32.)).rounded_full()
                     .flex().items_center().justify_center().bg(c(if selected {pal::CARD} else {bg}))
                     .child(text(&initials,11.,ink).font_weight(FontWeight::SEMIBOLD))))
                 .child(v_flex().min_w(px(0.)).flex_1().gap(px(3.))
@@ -1815,7 +1846,7 @@ impl Desk {
         if self.busy && server_folder && doc.panel.is_empty() {
             list = list.child(text("Загружаю письма…", 13., pal::MUTED).p(px(12.)));
         }
-        if shown==0 && !needle.is_empty() {list=list.child(text("Писем не найдено",13.,pal::MUTED).p(px(12.)));}
+        if shown==0 && (!needle.is_empty() || self.mail_filter!=reader::Filter::All) {list=list.child(text("Писем не найдено",13.,pal::MUTED).p(px(12.)));}
         column.child(div().id("mail-scroll").flex_1().min_h(px(0.)).overflow_y_scroll().child(list)).into_any_element()
     }
 
@@ -2166,6 +2197,9 @@ impl Desk {
     }
 
     fn ready(&self, doc: &dsl::Document, width: Pixels, cx: &mut Context<Self>) -> AnyElement {
+        if self.centre_search.is_none() && !self.dock.embedded
+            && let Some(nav)=calendar::navigation(doc)
+            && let Some(screen)=self.planner(doc,nav,width,cx) {return screen;}
         let heading = if doc.heading.is_empty() { &doc.title } else { &doc.heading };
         let mail = doc.panel_kind == "mail";
         let compact=mail && agenda::compact(width);
@@ -2175,9 +2209,15 @@ impl Desk {
         let writing=doc.components.iter().find(|c|c.id=="mail-editor");
         let reading=doc.components.iter().find(|c|reader::commands(c));
         let mut toolbar = h_flex().gap(px(if mail{3.}else{8.})).items_center().flex_wrap().max_w_full();
-        if let Some(comp)=writing {toolbar=toolbar.child(self.write_bar(comp,cx)).child(div().flex_1());}
+        if writing.is_some() {
+            let title=if heading.is_empty(){"Новое письмо"}else{heading};
+            toolbar=toolbar.child(text(title,20.,pal::TEXT).font_weight(FontWeight::SEMIBOLD).min_w(px(0.)).truncate().flex_1());
+        }
         if writing.is_some() || self.dock.embedded {toolbar=toolbar.child(self.editor_tools(cx));}
-        if let Some(comp)=reading {toolbar=toolbar.child(self.reply_bar(comp,cx)).child(div().flex_1());}
+        if let Some(comp)=reading {
+            let roomy=width-px(nav_width+if self.agenda.open{agenda::WIDTH}else{0.})>=px(950.);
+            toolbar=toolbar.child(self.reply_bar(comp,roomy,cx)).child(div().flex_1());
+        }
         if self.busy && mail && writing.is_none() && !doc.panel.is_empty() {
             toolbar = toolbar.child(text("Загрузка…", 12., pal::FAINT));
         }
@@ -2235,15 +2275,22 @@ impl Desk {
                 })));
         }
         if mail {toolbar=toolbar.child(self.agenda_button(cx));}
+        let letter_head=mail&&writing.is_none()&&doc.components.iter().any(|c|matches!(c.style.as_str(),"mail-body"|"mail-html"));
         let mut crumb: Option<AnyElement> = None;
         let mut comps: Vec<AnyElement> = Vec::new();
-        for (i, comp) in doc.components.iter().enumerate() {
+        let mut skip=0;
+        if letter_head {
+            let (summary,consumed)=self.mail_heading(doc);
+            comps.push(summary);
+            skip=consumed;
+        }
+        for (i, comp) in doc.components.iter().enumerate().skip(skip) {
             if mail && comp.id == "mail-move" {
                 if picking { comps.insert(0, self.comp(comp, format!("c.{i}"), cx)); }
                 continue;
             }
             if comp.kind == "crumb" && crumb.is_none() {
-                if !self.dock.embedded {crumb = Some(self.crumb(comp, cx));}
+                if !self.dock.embedded && !letter_head {crumb = Some(self.crumb(comp, cx));}
                 continue;
             }
             if calendar_nav.is_some() && comp.style == "calendar-nav" || reader::commands(comp) { continue; }
@@ -2265,9 +2312,9 @@ impl Desk {
                 })).into_any_element());
         }
         let header = v_flex().flex_none()
-            .when(writing.is_some(),|d|d.bg(c(pal::CARD)).border_b_1().border_color(c(pal::SUBTLE)))
+            .when(writing.is_some()||mail,|d|d.bg(c(pal::CARD)).border_b_1().border_color(c(pal::BORDER)))
             .px(px(if mail||writing.is_some(){12.}else{28.}))
-            .pt(px(if writing.is_some(){10.}else{18.}))
+            .pt(px(if writing.is_some()||mail{11.}else{18.}))
             .pb(px(10.))
             .gap(px(4.))
             .when_some(crumb, |d, cr| d.child(cr))
@@ -2275,7 +2322,7 @@ impl Desk {
                 h_flex()
                     .w_full().flex_wrap().gap(px(10.))
                     .items_center()
-                    .when(writing.is_none() && (reading.is_none()||!mail)&&!heading.is_empty(),|row|row.child(
+                    .when(!letter_head&&writing.is_none() && (reading.is_none()||!mail)&&!heading.is_empty(),|row|row.child(
                         v_flex()
                             .flex_grow(1.)
                             .flex_basis(px(if mail {78.}else{190.}))
@@ -2308,11 +2355,12 @@ impl Desk {
         main = main.child(
             div()
                 .id("content")
+                .when(writing.is_some(),|d|d.p(px(12.)))
                 .flex_1()
                 .min_h(px(0.))
                 .overflow_y_scroll()
-                .child(v_flex().w_full().when(writing.is_some(),|d| d.h_full().bg(c(pal::CARD)))
-                    .when(writing.is_none(),|d|d.px(px(if mail{18.}else{28.})).pt(px(6.)).pb(px(28.)).gap(px(12.)))
+                .child(v_flex().w_full().when(writing.is_some(),|d|d.h_full().bg(c(pal::CARD)).rounded(px(12.)).border_1().border_color(c(pal::BORDER)).overflow_hidden())
+                    .when(writing.is_none(),|d|d.px(px(if mail{20.}else{28.})).pt(px(if mail{16.}else{6.})).pb(px(28.)).gap(px(12.)))
                     .when(html_letter, |d| d.h_full().pb(px(10.)))
                     .when(timetable, |d| d.h_full().min_h(px(210.)))
                     .when(empty_letter,|d| d.h_full().justify_center()).children(bars).children(comps)),
@@ -2359,12 +2407,12 @@ impl Desk {
         if doc.panel_kind == "mail" {
             use gpui_kit::component::resizable::{h_resizable,resizable_panel};
             let available=width-px(nav_width+if self.agenda.open{agenda::WIDTH}else{0.});
-            let initial=if available < px(750.) {px(260.)} else {px(332.)};
+            let initial=if available < px(750.) {px(268.)} else if available < px(940.){px(334.)}else{px(380.)};
             let content=if let Some(editor)=&self.dock.active {
                 div().size_full().min_w(px(0.)).child(editor.clone()).into_any_element()
             } else {main.w_full().into_any_element()};
             let split=h_resizable("mail-split")
-                .child(resizable_panel().size(initial).size_range(px(248.)..px(620.)).child(self.mail_list(doc,cx)))
+                .child(resizable_panel().size(initial).size_range(px(248.)..px(620.)).child(self.mail_list(doc,show_menu,cx)))
                 .child(resizable_panel().size_range(px(320.)..Pixels::MAX).child(content));
             row=row.child(div().h_full().flex_1().min_w(px(0.)).child(split));
             if self.agenda.open {row=row.child(self.agenda_view(cx));}
@@ -2756,7 +2804,8 @@ impl Desk {
         let form = form_key(comp, &path);
         // В боковой панели и в рабочей области рядом с ней поле занимает
         // всю строку. Иначе колонка подписи отнимает у ввода 300 пикселей.
-        let rows = form_in_rows(&comp.style, self.centre_open, self.centre_search.is_some());
+        let event=form=="calendar-event";
+        let rows = event || form_in_rows(&comp.style, self.centre_open, self.centre_search.is_some());
         let show_more = self.more.contains(&form);
         let hidden = comp.fields.iter().filter(|f| f.more).count();
         let mut col = v_flex().gap(px(12.));
@@ -2781,7 +2830,8 @@ impl Desk {
                     .gap(px(16.))
                     .items_start()
                     .py(px(4.))
-                    .child(div().w(px(300.)).flex_none().child(label))
+                    .when(event,|d|d.border_b_1().border_color(c(pal::SUBTLE)).pb(px(10.)))
+                    .child(div().w(px(if event{138.}else{300.})).flex_none().child(label))
                     .child(div().flex_1().min_w(px(0.)).child(control))
                     .into_any_element()
             } else {
@@ -2824,7 +2874,7 @@ impl Desk {
             })));
         }
         col = col.child(buttons);
-        div().p(px(14.)).rounded(px(10.)).bg(c(pal::CARD)).border_1().border_color(c(pal::BORDER)).child(col).into_any_element()
+        div().p(px(if event{18.}else{14.})).rounded(px(if event{12.}else{10.})).bg(c(pal::CARD)).border_1().border_color(c(pal::BORDER)).child(col).into_any_element()
     }
 
     fn control(&self, form: &str, f: &dsl::Field, cx: &mut Context<Self>) -> AnyElement {
@@ -3177,7 +3227,13 @@ impl Render for Desk {
         } else {
             body
         };
-        div().size_full().bg(c(pal::BG)).text_color(c(pal::TEXT)).child(body)
+        let workspace=!self.centre_open && !self.dock.embedded && self.centre_search.is_none()
+            && self.doc.as_ref().is_some_and(|doc|doc.panel_kind=="mail" || calendar::navigation(doc).is_some());
+        if workspace && window.focused(cx).is_none(){window.focus(&self.workspace_focus,cx);}
+        div().id("desk-workspace").size_full().bg(c(pal::BG)).text_color(c(pal::TEXT))
+            .when(workspace || self.dock.embedded || self.doc.as_ref().is_some_and(|d|d.active=="calendar"),|d|d.font_family("Golos Text"))
+            .when(workspace,|d|d.track_focus(&self.workspace_focus)
+                .on_key_down(cx.listener(Self::workspace_key))).child(body)
     }
 }
 

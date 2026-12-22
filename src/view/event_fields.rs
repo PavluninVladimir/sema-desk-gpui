@@ -1,7 +1,7 @@
 //! Поля дат и времени. Снаружи остаются обычные значения UI-DSL.
 use super::*;
-use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_kit::component::date_picker::{DatePicker, DatePickerEvent, DatePickerState};
+use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
 use jiff::civil::{Date, Weekday};
 
 fn slots(can_end_at_midnight: bool, current: &str) -> Vec<String> {
@@ -133,10 +133,14 @@ impl Desk {
                 r.child(self.time_control(&Self::field_key(form, time), tip, cx))
             });
         Some(
-            v_flex()
-                .gap(px(6.))
-                .child(text(caption, 13., pal::TEXT))
-                .child(row)
+            h_flex()
+                .items_center()
+                .gap(px(16.))
+                .pb(px(10.))
+                .border_b_1()
+                .border_color(c(pal::SUBTLE))
+                .child(text(caption, 13., pal::MUTED).w(px(138.)).flex_none())
+                .child(row.flex_1().min_w(px(0.)))
                 .into_any_element(),
         )
     }
