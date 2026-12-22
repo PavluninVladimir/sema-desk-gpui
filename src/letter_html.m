@@ -5,6 +5,7 @@
 // turns links into inert fragments so WebKit never sees a remote resource.
 @interface DeskLetterView : WKWebView <WKNavigationDelegate>
 @property(nonatomic) NSInteger loadState;
+@property(nonatomic) NSUInteger revision;
 @property(nonatomic,strong) WKNavigation *documentLoad;
 @end
 
@@ -83,23 +84,54 @@ void desk_letter_load(void *ptr, const uint8_t *bytes, size_t count) {
         @"<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; script-src 'none'; style-src 'unsafe-inline'; img-src data:; connect-src 'none'; base-uri 'none'; form-action 'none'; frame-src 'none'; object-src 'none'\">"
         @"<meta name='referrer' content='no-referrer'><meta http-equiv='x-dns-prefetch-control' content='off'>"
         @"<style>html{background:#fff;color:#1b1d22;font:15px/1.48 -apple-system,sans-serif;overflow-wrap:anywhere}"
-        @"body{margin:0;padding:14px 16px 24px}*{box-sizing:border-box;max-width:100%!important}"
-        @"img{height:auto!important;vertical-align:middle}table{border-spacing:0;border-collapse:collapse;max-width:100%!important}"
-        @"td,th{overflow-wrap:anywhere;white-space:normal}pre{overflow-wrap:anywhere}body{min-width:0}"
-        @"table[style*='width:'],table[role=presentation]{table-layout:fixed}"
-        @"table[role=presentation]:not([style*='width:']){width:100%}"
-        @"@media(max-width:760px){table{width:100%!important;table-layout:fixed}td,th{width:auto!important}}"
-        @"img{object-fit:contain}td img,th img{max-width:100%!important}"
-        @"table[role=presentation]{margin-inline:auto}table:not([role]) th,table:not([role]) th~td{background:#f2f4f8}"
-        @"th,td{vertical-align:top}table:not([cellpadding]):not([role])>tbody>tr>td,th{padding:4px 7px}"
+        @"body{margin:0;padding:14px 16px 24px;min-width:0}*{box-sizing:border-box}"
+        @"img{max-width:100%!important;height:auto!important;vertical-align:middle;object-fit:contain}"
+        @"table{max-width:100%!important;border-spacing:0;table-layout:auto}"
+        @"td,th{overflow-wrap:anywhere;white-space:normal;vertical-align:top}"
+        @"div,section,figure,article,header,footer,p,center,pre,blockquote{max-width:100%!important}"
+        @"table[role=presentation]{border-collapse:collapse}"
+        // Desktop newsletter columns often retain the original width on a
+        // nested table even when its neighbouring image was suppressed.
+        @"tr[data-desk-columns]>td:only-child,tr[data-desk-columns]>td:only-child :is(table,div){width:100%!important;max-width:100%!important}"
+        @"tr[data-desk-columns] :is(h1,h2,h3,h4,p,span,div){-webkit-hyphens:auto;hyphens:auto;text-wrap:pretty}"
+        @"tr[data-desk-columns] :is(h1,h2,h3,h4){text-wrap:balance}"
+        @"@media(min-width:621px){tr[data-desk-columns]>td:not(:only-child) :is(h1,h2,h3){font-size:1.25rem}}"
+        @"@media(max-width:620px){"
+        @"tr[data-desk-columns],tr[data-desk-columns]>td{display:block!important;width:100%!important;max-width:100%!important}"
+        @"tr[data-desk-columns]>td :is(table,div){width:100%!important;max-width:100%!important}"
+        @"tr[data-desk-columns]>td+td{padding-top:10px}"
+        @"tr[data-desk-columns]>td img:only-child{display:block!important;margin-inline:auto!important}"
+        @"}"
+        @"table:not([role]) th{background:#f2f4f8}"
+        @"@media(max-width:480px){body{padding:10px}blockquote{padding-left:.6em}}"
         @"p{margin:0 0 .85em}p:last-child{margin-bottom:0}h1,h2,h3,h4{line-height:1.24;margin:.6em 0 .42em}"
         @"a[href]{color:#1f51c7;text-decoration:underline;cursor:pointer}pre{white-space:pre-wrap}"
         @"blockquote{border-left:3px solid #dfe4ea;margin:1em 0;padding-left:1em;color:#484d57}"
         @"body>:first-child{margin-top:0}</style></head><body>";
+    web.revision++;
     web.loadState = 0;
     web.hidden = YES;
     web.documentLoad = [web loadHTMLString:[[head stringByAppendingString:fragment] stringByAppendingString:@"</body></html>"] baseURL:nil];
     if (!web.documentLoad) web.loadState = -1;
+}
+// Only for another snapshot of the same letter. Keep the existing document,
+// its CSP and its scroll position. Never evaluate mail content as code.
+void desk_letter_update(void *ptr, const uint8_t *bytes, size_t count) {
+    DeskLetterView *web = (__bridge DeskLetterView *)ptr;
+    if (web.loadState != 1) { desk_letter_load(ptr,bytes,count); return; }
+    NSString *fragment = [[NSString alloc] initWithBytes:bytes length:count encoding:NSUTF8StringEncoding];
+    if (!fragment) return;
+    NSUInteger revision = ++web.revision;
+    [web callAsyncJavaScript:@"const y=window.scrollY,x=window.scrollX;"
+        @"const range=document.createRange();range.selectNodeContents(document.body);"
+        @"const next=range.createContextualFragment(fragment);"
+        @"document.body.replaceChildren(next);window.scrollTo(x,y);"
+        arguments:@{@"fragment":fragment} inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld
+        completionHandler:^(id result, NSError *error) {
+            if (error && web.revision == revision && web.navigationDelegate)
+                desk_letter_load((__bridge void *)web, (const uint8_t *)fragment.UTF8String,
+                                 [fragment lengthOfBytesUsingEncoding:NSUTF8StringEncoding]);
+        }];
 }
 int desk_letter_state(void *ptr) {
     return (int)((__bridge DeskLetterView *)ptr).loadState;

@@ -179,6 +179,14 @@ impl Client {
         Ok(resp.body_mut().with_config().limit(BODY_LIMIT).read_json()?)
     }
 
+    pub fn assist<T: serde::de::DeserializeOwned>(&self, req: &impl Serialize) -> Result<T> {
+        let mut response = self.agent.post(&format!("{}/api/desk/assist", self.base))
+            .header("Authorization", &format!("Bearer {}", self.token))
+            .send_json(req)?;
+        anyhow::ensure!(response.status().is_success(), "Подсказки недоступны");
+        Ok(response.body_mut().with_config().limit(2 << 20).read_json()?)
+    }
+
     pub fn mail_part(&self, path: &str) -> Result<Vec<u8>> {
         anyhow::ensure!(path.starts_with("/api/mail-incoming/") && !path.contains("..")
             && path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/_-?=".contains(&b)), "Некорректное вложение");

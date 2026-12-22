@@ -6,6 +6,7 @@
 //! только со знаком `$`, всё остальное делает Сёма через `/api/action`.
 
 mod attachments;
+mod assistance;
 mod calendar;
 mod planner;
 mod quick_event;
@@ -155,7 +156,9 @@ pub struct Desk {
     phase: Phase,
     server: Option<Arc<Mutex<Embedded>>>,
     client: Option<Client>,
-    doc: Option<dsl::Document>,
+    doc: Option<Arc<dsl::Document>>,
+    mail_html: SharedString,
+    assist: assistance::Assistance,
     etag: Option<String>,
     request_generation: u64,
     draft_notice: Option<String>,
@@ -303,7 +306,11 @@ fn ask(
         let Some(win) = cx.windows().into_iter().next() else { return };
         let rx = win.update(cx, |_, window, cx| {
             window.activate_window();
-            window.prompt(level, &message, Some(&detail), answers, cx)
+            let buttons = answers.iter().map(|&title| match title {
+                "Отмена" => PromptButton::cancel(title),
+                _ => PromptButton::from(title),
+            }).collect::<Vec<_>>();
+            window.prompt(level, &message, Some(&detail), &buttons, cx)
         });
         let Ok(rx) = rx else {
             eprintln!("Sema Desk: окно занято, вопрос «{message}» не показан");
@@ -499,6 +506,8 @@ impl Desk {
             server: None,
             client: None,
             doc: None,
+            mail_html: SharedString::default(),
+            assist: assistance::Assistance::default(),
             etag: None,
             request_generation: 0,
             draft_notice: None,
@@ -687,6 +696,7 @@ impl Desk {
     // ── переходы и действия ────────────────────────────────────────────
 
     fn forget_screen_state(&mut self) {
+        self.assist.clear();
         self.inputs.clear();
         self.areas.clear();
         self.letter=None;self.signatures=None;
@@ -848,7 +858,7 @@ impl Desk {
         self.filter.clear();
         if let Some(shell) = self.doc.as_ref().and_then(|d| folders::opening(d, &screen)) {
             self.screen.clone_from(&screen);
-            self.doc = Some(shell);
+            self.doc = Some(Arc::new(shell));
         }
         self.load(screen, cx);
     }
@@ -891,9 +901,10 @@ impl Desk {
         if !self.dock.embedded {
             self.alerts.update(&mut doc);
         }
-        if !self.dock.embedded {dock::panel(&mut doc,&built,self.doc.as_ref());}
+        if !self.dock.embedded {dock::panel(&mut doc,&built,self.doc.as_deref());}
         self.fill_quick_entry(&built,&mut doc);
         if built != self.screen {
+            self.assist.clear();
             self.inputs.clear();
             self.areas.clear();
             self.letter=None;self.signatures=None;
@@ -904,7 +915,7 @@ impl Desk {
             self.composer = None;
         }
         if let Some(first) = calendar::start_hour(&doc) {
-            if self.doc.as_ref().and_then(calendar::start_hour).is_none() {
+            if self.doc.as_deref().and_then(calendar::start_hour).is_none() {
                 self.hours_scroll = ScrollHandle::new();
                 self.hours_scroll.scroll_to_top_of_item(first);
             }
@@ -914,7 +925,11 @@ impl Desk {
         }
         self.screen = built;
         self.filter = doc.active_filter.clone();
-        self.doc = Some(doc);
+        // HTML may contain megabytes of decoded inline pictures. Share the
+        // immutable document and its display buffer across frames.
+        self.mail_html = doc.components.iter_mut().find(|c| c.style == "mail-html")
+            .map(|c| SharedString::from(std::mem::take(&mut c.text))).unwrap_or_default();
+        self.doc = Some(Arc::new(doc));
     }
 
     /// Экран перечитывается раз в пять секунд, пока человек ничего не
@@ -1355,6 +1370,10 @@ impl Desk {
     /// документ только читается.
     fn ensure_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(doc) = self.doc.clone() else { return };
+        if self.assist.open {
+            let query=(doc.panel_kind=="mail").then(|| self.mail_search.as_ref().map(|q|q.read(cx).value().to_string()).unwrap_or_default());
+            self.assist.init(query,window,cx);
+        }
         if self.quick_input.is_none() && calendar::navigation(&doc).is_some_and(|nav|nav.children.len()==3){
             self.quick_input=Some(cx.new(|cx|InputState::new(window,cx).placeholder("+   Создать событие словами, например «Обед в субботу в 13»")));
         }
@@ -2238,6 +2257,8 @@ impl Desk {
                     cx.notify();
                 })));
         }
+        let assist_mode = if writing.is_some() {Some("write")} else if doc.components.iter().any(|c|c.id=="calendar-event"){Some("event")} else if mail && !matches!(doc.active_tab.as_str(),"mail-client:drafts"|"mail-client:sent"){Some("mail")} else {None};
+        if let Some(mode)=assist_mode {toolbar=toolbar.child(self.assist_button(mode,cx));}
         if mail {toolbar=toolbar.child(self.agenda_button(cx));}
         let letter_head=mail&&writing.is_none()&&doc.components.iter().any(|c|matches!(c.style.as_str(),"mail-body"|"mail-html"));
         let mut crumb: Option<AnyElement> = None;
@@ -2300,6 +2321,7 @@ impl Desk {
         let html_letter = cfg!(target_os = "macos") && doc.components.iter().any(|c| c.style == "mail-html");
         let mut main = v_flex().flex_1().min_w(px(0.)).h_full()
             .when(mail && writing.is_none(), |d| d.bg(c(pal::READER))).child(header);
+        if let Some(mode)=assist_mode && self.assist.open {main=main.child(self.assist_panel(mode,cx));}
         if let Some(nav) = calendar_nav {
             main = main.child(div().px(px(28.)).pb(px(6.)).child(self.calendar_bar(doc, nav, cx)));
         } else if !doc.tabs.is_empty() && doc.panel_kind != "mail" && !doc.active_tab.starts_with("mail-client:") {
@@ -2440,10 +2462,10 @@ impl Desk {
             "text" if comp.style=="wiki-body" => div().max_w(px(760.)).py(px(8.))
                 .child(text(&comp.text,15.,pal::TEXT).line_height(px(24.))).into_any_element(),
             #[cfg(target_os = "macos")]
-            "text" if comp.style=="mail-html" => html_letter::Letter {id:"mail-reader".into(),html:s(&comp.text)}.into_any_element(),
+            "text" if comp.style=="mail-html" => html_letter::Letter {id:"mail-reader".into(),html:self.mail_html.clone(),screen:self.screen.clone()}.into_any_element(),
             #[cfg(not(target_os = "macos"))]
             "text" if comp.style=="mail-html" => div().py(px(8.)).w_full().min_w(px(0.)).text_size(px(14.)).line_height(px(22.))
-                .child(gpui_kit::component::text::TextView::html(eid(path),s(&comp.text)).selectable(true)).into_any_element(),
+                .child(gpui_kit::component::text::TextView::html(eid(path),self.mail_html.clone()).selectable(true)).into_any_element(),
             "text" if comp.style=="mail-body" => div().bg(c(pal::CARD)).rounded(px(9.)).p(px(16.)).child(text(&comp.text,14.,pal::TEXT)
                 .line_height(px(22.))).into_any_element(),
             "text" => self.text_block(comp),
@@ -2777,6 +2799,7 @@ impl Desk {
             col = col.child(text(&comp.title, 13., pal::TEXT).font_weight(FontWeight::SEMIBOLD));
         }
         for f in comp.fields.iter().filter(|f| !f.more || show_more) {
+            if form=="connect" && matches!(f.name.as_str(),"base_url"|"custom_model") && self.values.get("connect/provider").map(String::as_str)!=Some("Свой адрес") {continue;}
             if form == "calendar-event" {
                 if matches!(f.name.as_str(), "start_time" | "end_time") { continue; }
                 if let Some(row) = self.event_row(&form, f, cx) {

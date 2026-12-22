@@ -7,6 +7,7 @@ use std::{ffi::c_void, ptr::NonNull, time::Instant};
 unsafe extern "C" {
     fn desk_letter_new() -> *mut c_void;
     fn desk_letter_load(view: *mut c_void, bytes: *const u8, len: usize);
+    fn desk_letter_update(view: *mut c_void, bytes: *const u8, len: usize);
     fn desk_letter_state(view: *mut c_void) -> i32;
     fn desk_letter_frame(
         view: *mut c_void,
@@ -29,6 +30,7 @@ struct Reader {
     view: Option<NonNull<c_void>>,
     html: SharedString,
     started: Instant,
+    screen: String,
 }
 impl Drop for Reader {
     fn drop(&mut self) {
@@ -42,6 +44,7 @@ impl Drop for Reader {
 pub(super) struct Letter {
     pub(super) id: String,
     pub(super) html: SharedString,
+    pub(super) screen: String,
 }
 impl RenderOnce for Letter {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
@@ -69,16 +72,24 @@ impl RenderOnce for Letter {
             view: NonNull::new(unsafe { desk_letter_new() }),
             html: SharedString::default(),
             started: Instant::now(),
+            screen: String::new(),
         });
         let Some(view) = reader.read(cx).view else {
             return fallback();
         };
-        if reader.read(cx).html != self.html {
+        if reader.read(cx).screen != self.screen || reader.read(cx).html != self.html {
             reader.update(cx, |r, _| {
                 r.html = self.html.clone();
                 r.started = Instant::now();
                 // SAFETY: the NSString constructor copies exactly this borrowed UTF-8 slice.
-                unsafe { desk_letter_load(view.as_ptr(), r.html.as_bytes().as_ptr(), r.html.len()) }
+                let load = if r.screen == self.screen {
+                    desk_letter_update
+                } else {
+                    desk_letter_load
+                };
+                r.screen = self.screen;
+                // SAFETY: both operations copy into an NSString before returning.
+                unsafe { load(view.as_ptr(), r.html.as_bytes().as_ptr(), r.html.len()) }
             });
         }
         // SAFETY: reader retains the handle until after paint.

@@ -442,6 +442,13 @@ impl Desk {
         let mut skip = 0;
         let (subject, sender, detail) = match doc.components.as_slice() {
             [subject, sender, ..]
+                if subject.kind == "header" && sender.kind == "text" && sender.style.is_empty() =>
+            {
+                skip = 2;
+                let (name, info) = sender.text.split_once(" · ").unwrap_or((&sender.text, ""));
+                (subject.text.as_str(), name, info)
+            }
+            [subject, sender, ..]
                 if subject.kind == "header"
                     && sender.kind == "row"
                     && sender.actions.is_empty() =>
