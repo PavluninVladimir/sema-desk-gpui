@@ -16,6 +16,8 @@ mod mail_menu;
 mod folders;
 mod rail;
 mod alerts;
+mod update_dialog;
+pub use update_dialog::show_update_progress;
 mod agenda;
 mod letter;
 #[cfg(target_os = "macos")]
@@ -206,15 +208,11 @@ pub struct Desk {
     phrase_shown: bool,
     /// Вышедший выпуск Sema Desk новее этой сборки.
     update: Option<crate::update::Release>,
-    update_busy: bool,
-    update_progress: crate::update::Progress,
-    update_error: Option<String>,
+    installation: Option<Entity<update_dialog::Installation>>,
     /// Выпуск, отложенный кнопкой «Позже»: до следующего не напоминать.
     update_later: Option<String>,
     /// Идёт проверка, начатая из меню.
     update_checking: bool,
-    /// Проверку начал человек: итог сказать окном.
-    update_asked: bool,
     /// Этот запуск — после обновления без кнопки: сказать об этом в окне.
     updated_quietly: bool,
     /// Версия, которая не поднялась и которую сторож откатил: без кнопки
@@ -260,6 +258,7 @@ impl Global for UpdateMenu {}
 pub enum UpdAct {
     Check,
     Install,
+    Progress,
     /// Только надпись: строка серая.
     Info,
 }
@@ -280,7 +279,7 @@ pub fn update_lines(st: &UpdateMenu) -> Vec<(String, UpdAct)> {
     }
     if let Some(v) = &st.version {
         if st.busy {
-            out.push((format!("Ставлю Sema Desk {v}…"), UpdAct::Info));
+            out.push(("Показать ход обновления…".into(), UpdAct::Progress));
         } else if st.installable {
             out.push((format!("Обновить до {v} и перезапустить"), UpdAct::Install));
         } else {
@@ -305,9 +304,9 @@ fn ask(
     cx.defer(move |cx| {
         let Some(win) = cx.windows().into_iter().next() else { return };
         let rx = win.update(cx, |_, window, cx| {
-            window.activate_window();
+            // Системный лист привязан к Desk и не выводит фоновое окно вперёд.
             let buttons = answers.iter().map(|&title| match title {
-                "Отмена" => PromptButton::cancel(title),
+                "Отмена" | "Позже" => PromptButton::cancel(title),
                 _ => PromptButton::from(title),
             }).collect::<Vec<_>>();
             window.prompt(level, &message, Some(&detail), &buttons, cx)
@@ -436,15 +435,6 @@ pub fn toggle_auto_update(cx: &mut App) {
     });
 }
 
-/// «Позже» в окне вопроса — как кнопка «Позже» на полосе.
-fn postpone_update(version: Option<String>, cx: &mut App) {
-    let Some(handle) = cx.try_global::<DeskHandle>().map(|h| h.0.clone()) else { return };
-    let _ = handle.update(cx, |desk, cx| {
-        desk.update_later = version;
-        cx.notify();
-    });
-}
-
 /// «Обновить до …» из меню: поставить сам или открыть страницу выпуска.
 pub fn install_update(cx: &mut App) {
     let Some(handle) = cx.try_global::<DeskHandle>().map(|h| h.0.clone()) else { return };
@@ -552,12 +542,9 @@ impl Desk {
             phrase: None,
             phrase_shown: false,
             update: None,
-            update_busy: false,
-            update_progress: Default::default(),
-            update_error: None,
+            installation: None,
             update_later: None,
             update_checking: false,
-            update_asked: false,
             updated_quietly: false,
             update_failed: None,
             watching: false,
@@ -590,22 +577,26 @@ impl Desk {
                 // (для разработки и проверок), иначе — тот, что выберет Сёма.
                 let first = std::env::var("SEMA_DESK_SCREEN").unwrap_or_default();
                 self.navigate(first, cx);
-                self.info = note.or_else(|| {
-                    std::mem::take(&mut self.updated_quietly).then(|| {
-                        format!(
-                            "Sema Desk обновился сам до {}: Сёма внутри — тоже, данные на месте.",
-                            crate::update::VERSION
-                        )
-                    })
-                });
-                if let Some(v) = crate::update::mark_started() {
+                let quiet = std::mem::take(&mut self.updated_quietly);
+                let result = crate::update::mark_started();
+                if let Some(crate::update::StartOutcome::RolledBack(v)) = result {
                     self.update_failed = Some(v.clone());
                     self.update_later = Some(v.clone());
+                    let mut detail = format!("Восстановлена версия {}. Обновление до {v} приостановлено.", crate::update::VERSION);
+                    if let Some(note) = note { detail.push_str(&format!("\n\n{note}")); }
                     ask(cx, PromptLevel::Warning,
                         format!("Не удалось запустить Sema Desk {v}"),
-                        format!("Восстановлена версия {}. Почтой можно пользоваться. Обновление до {v} приостановлено. Повторить проверку?", crate::update::VERSION),
+                        format!("{detail}\n\nПовторить проверку?"),
                         &["Повторить проверку", "Позже"],
                         |choice, cx| if choice == 0 { check_update(cx) });
+                } else if quiet || result.is_some() {
+                    ask(cx, PromptLevel::Info,
+                        format!("Sema Desk обновлён до {}", crate::update::VERSION),
+                        note.unwrap_or_else(|| "Обновление установлено. Можно продолжать работу.".into()),
+                        &["Готово"], |_, _| {});
+                } else if let Some(note) = note {
+                    ask(cx, PromptLevel::Warning, "Подключение к Сёме".into(), note,
+                        &["Готово"], |_, _| {});
                 }
                 // после смены связи сервер новый, а опрос тот же: второй
                 // круг опроса удвоил бы запросы (выпуски проверяются с окна)
@@ -969,8 +960,7 @@ impl Desk {
     }
 
     /// Выпуски Sema Desk на GitHub: первая проверка через минуту после
-    /// запуска, дальше раз в шесть часов. Ставит человек кнопкой на полосе
-    /// или пунктом меню «Сёма»; «Проверить обновления…» — не дожидаясь.
+    /// запуска, дальше раз в шесть часов. Вручную — из меню «Сёма».
     fn start_update_watch(cx: &mut Context<Self>) {
         let first = if std::env::var("SEMA_DESK_UPDATE_URL").is_ok_and(|v| !v.is_empty()) { 3 } else { 60 };
         cx.spawn(async move |this, cx| {
@@ -979,7 +969,7 @@ impl Desk {
                 cx.background_executor().timer(wait).await;
                 wait = Duration::from_secs(6 * 3600);
                 let res = cx.background_executor().spawn(async move { crate::update::check() }).await;
-                if this.update(cx, |this, cx| this.got_release(res, cx)).is_err() {
+                if this.update(cx, |this, cx| this.got_release(res, false, cx)).is_err() {
                     break;
                 }
             }
@@ -989,62 +979,61 @@ impl Desk {
 
     /// «Проверить обновления…»: сразу, и отложенный «Позже» выпуск снова виден.
     fn check_update_now(&mut self, cx: &mut Context<Self>) {
-        if self.update_checking || self.update_busy {
+        if self.update_checking || self.installation.is_some() {
             return;
         }
-        self.update_asked = true;
         self.update_checking = true;
-        self.update_later = None;
         self.sync_update_menu(cx);
         let task = cx.background_executor().spawn(async move { crate::update::check() });
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |this, cx| {
                 this.update_checking = false;
-                this.got_release(res, cx);
+                this.got_release(res, true, cx);
             });
         })
         .detach();
     }
 
-    fn got_release(&mut self, res: anyhow::Result<Option<crate::update::Release>>, cx: &mut Context<Self>) {
-        let asked = std::mem::take(&mut self.update_asked);
+    fn got_release(&mut self, res: anyhow::Result<Option<crate::update::Release>>, asked: bool, cx: &mut Context<Self>) {
+        if self.installation.is_some() || (!asked && self.update_checking) {
+            return;
+        }
+        let mut announce = asked;
         let found = match &res {
             Ok(r) => Ok(r.as_ref().map(|r| (r.version.clone(), r.installable()))),
             Err(e) => Err(format!("{e:#}")),
         };
         match res {
             Ok(Some(r)) => {
+                let version = r.version.clone();
+                let automatic = crate::update::auto() && r.installable();
                 self.update = Some(r);
-                let away = cx.active_window().is_none();
-                if !asked { self.try_auto_install(away, cx); }
+                if !asked {
+                    self.try_auto_install(cx.active_window().is_none(), cx);
+                    // Автоматическая установка дождётся ухода из окна.
+                    announce = !automatic
+                        && self.update_later.as_ref() != Some(&version)
+                        && self.update_failed.as_ref() != Some(&version);
+                }
+                // Пока вопрос открыт, фоновый таймер не должен перезапускать
+                // приложение. «Позже» сохраняет отсрочку, согласие снимает её.
+                if announce { self.update_later = Some(version); }
             }
             Ok(None) => self.update = None,
             Err(e) => eprintln!("Sema Desk: проверка обновлений: {e:#}"),
         }
         self.sync_update_menu(cx);
-        cx.notify();
-        if asked {
+        if announce {
             let say = check_say(&found, crate::update::VERSION, crate::update::translocated());
-            let later = found.as_ref().ok().cloned().flatten().map(|(v, _)| v);
-            cx.defer(move |cx| match say {
+            match say {
                 CheckSay::Install { message, detail } => {
-                    ask(cx, PromptLevel::Info, message, detail, &["Обновить и перезапустить", "Позже"], move |i, cx| {
-                        if i == 0 {
-                            install_update(cx);
-                        } else {
-                            postpone_update(later, cx);
-                        }
-                    })
+                    ask(cx, PromptLevel::Info, message, detail, &["Обновить и перезапустить", "Позже"],
+                        |i, cx| if i == 0 { install_update(cx) })
                 }
                 CheckSay::Page { message, detail } => {
-                    ask(cx, PromptLevel::Info, message, detail, &["Открыть страницу выпуска", "Позже"], move |i, cx| {
-                        if i == 0 {
-                            install_update(cx);
-                        } else {
-                            postpone_update(later, cx);
-                        }
-                    })
+                    ask(cx, PromptLevel::Info, message, detail, &["Открыть страницу выпуска", "Позже"],
+                        |i, cx| if i == 0 { install_update(cx) })
                 }
                 CheckSay::Latest { message, detail } => {
                     ask(cx, PromptLevel::Info, message, detail, &["Готово"], |_, _| {})
@@ -1052,7 +1041,7 @@ impl Desk {
                 CheckSay::Failed { message, detail } => {
                     ask(cx, PromptLevel::Warning, message, detail, &["Готово"], |_, _| {})
                 }
-            });
+            }
         }
     }
 
@@ -1062,7 +1051,7 @@ impl Desk {
         let st = UpdateMenu {
             version: self.update.as_ref().map(|r| r.version.clone()),
             installable: self.update.as_ref().is_some_and(|r| r.installable()),
-            busy: self.update_busy,
+            busy: self.installation.is_some(),
             checking: self.update_checking,
         };
         if cx.try_global::<UpdateMenu>() != Some(&st) {
@@ -1079,14 +1068,12 @@ impl Desk {
         let Some(r) = &self.update else { return };
         let go = away
             && !matches!(self.phase, Phase::Starting(_))
-            && !self.update_asked
             && !self.update_checking
             && crate::update::auto()
             && r.installable()
-            && !self.update_busy
+            && self.installation.is_none()
             && self.update_later.as_ref() != Some(&r.version)
-            && self.update_failed.as_ref() != Some(&r.version)
-            && self.update_error.is_none();
+            && self.update_failed.as_ref() != Some(&r.version);
         if go {
             self.install_update(true, cx);
         }
@@ -1106,32 +1093,25 @@ impl Desk {
     /// `quiet` — без кнопки: новое приложение поднимется в фоне.
     fn install_update(&mut self, quiet: bool, cx: &mut Context<Self>) {
         let Some(r) = self.update.clone() else { return };
-        if self.update_busy {
+        if self.installation.is_some() {
             return;
         }
-        self.update_busy = true;
-        self.update_error = None;
-        self.sync_update_menu(cx);
-        cx.notify();
         let r_version = r.version.clone();
-        self.update_progress = Default::default();
+        let view = cx.new(|_| update_dialog::Installation::new(&r));
+        let target = view.downgrade();
+        self.installation = Some(view);
+        self.sync_update_menu(cx);
+        show_update_progress(cx);
         // Один снимок вместо очереди событий на каждую порцию архива.
-        let latest = Arc::new(Mutex::new(self.update_progress));
+        let latest = Arc::new(Mutex::new(crate::update::Progress::default()));
         let progress = latest.clone();
         let task = cx.background_executor().spawn(async move {
             crate::update::stage(&r, |p| *progress.lock().unwrap() = p)
         });
-        cx.spawn(async move |this, cx| loop {
+        cx.spawn(async move |_, cx| loop {
             cx.background_executor().timer(Duration::from_millis(100)).await;
             let value = *latest.lock().unwrap();
-            let active = this.update(cx, |this, cx| {
-                if this.update_busy && this.update_progress != value {
-                    this.update_progress = value;
-                    cx.notify();
-                }
-                this.update_busy
-            });
-            if !matches!(active, Ok(true)) { break; }
+            if target.update(cx, |view, cx| view.report(value, cx)).is_err() { break; }
         }).detach();
         cx.spawn(async move |this, cx| {
             let res = task.await;
@@ -1140,12 +1120,12 @@ impl Desk {
                 match done {
                     Ok(()) => cx.quit(),
                     Err(e) => {
-                        this.update_busy = false;
-                        this.update_error = Some(format!("{e:#}"));
+                        if let Some(view) = this.installation.take() {
+                            view.update(cx, update_dialog::Installation::dismiss);
+                        }
                         this.update_later = Some(r_version.clone());
                         this.sync_update_menu(cx);
                         cx.notify();
-                        // полосы в окне может не быть (Сёма не поднялся) — скажем окном
                         let detail = e.to_string();
                         if e.is::<crate::update::InterruptedDownload>() {
                             let message = format!("Загрузка Desk {r_version} прервалась");
@@ -2000,80 +1980,6 @@ impl Desk {
                     })
                     .into_any_element(),
             );
-        }
-        if let Some(r) = self.update.clone().filter(|r| self.update_later.as_ref() != Some(&r.version)) {
-            let msg = match &self.update_error {
-                Some(e) => format!("Не удалось обновить Desk до {}. {e}", r.version),
-                None if crate::update::translocated() => format!(
-                    "Есть Sema Desk {} — у вас {}. {}.",
-                    r.version,
-                    crate::update::VERSION,
-                    crate::update::MOVE_TO_APPLICATIONS
-                ),
-                None if self.update_failed.as_ref()==Some(&r.version) => format!(
-                    "Автоматическая установка {} приостановлена после отката.", r.version),
-                None if crate::update::auto() && r.installable() => format!(
-                    "Есть Sema Desk {} — у вас {}. Поставится сам, когда вы переключитесь на другое приложение; \
-                     Сёма внутри обновится вместе с ним, данные останутся на месте.",
-                    r.version,
-                    crate::update::VERSION
-                ),
-                None => format!(
-                    "Есть Sema Desk {} — у вас {}. Сёма внутри обновится вместе с приложением, данные останутся на месте.",
-                    r.version,
-                    crate::update::VERSION
-                ),
-            };
-            if self.update_busy {
-                let (label, fraction) = self.update_progress.display();
-                out.push(v_flex().p(px(12.)).rounded(px(8.)).gap(px(8.)).bg(c(pal::INFO_BG))
-                    .child(h_flex().flex_wrap().gap(px(8.)).justify_between()
-                        .child(text(&format!("Обновление Sema Desk {}", r.version), 13., pal::TEXT).font_weight(FontWeight::SEMIBOLD))
-                        .child(text(&label, 13., pal::TEXT)))
-                    .when_some(fraction, |d, f| d.child(
-                        div().h(px(6.)).w_full().rounded_full().bg(c(pal::CARD)).child(
-                            div().h_full().w(relative(f)).rounded_full().bg(c(pal::ACCENT)))))
-                    .into_any_element());
-            } else {
-                let level = if self.update_error.is_some() { "alert" } else { "info" };
-                let main = if r.installable() {
-                    Button::new("update-install")
-                        .primary()
-                        .small()
-                        .label("Обновить и перезапустить")
-                        .disabled(self.update_busy)
-                        .on_click(cx.listener(|this, _, _, cx| this.install_update(false, cx)))
-                        .into_any_element()
-                } else {
-                    let page = r.page.clone();
-                    Button::new("update-page")
-                        .primary()
-                        .small()
-                        .label("Открыть страницу выпуска")
-                        .on_click(move |_, _, _| open_path(&page))
-                        .into_any_element()
-                };
-                let later = r.version.clone();
-                out.push(
-                    h_flex()
-                        .gap(px(12.))
-                        .items_center()
-                        .p(px(12.))
-                        .rounded(px(8.))
-                        .bg(c(level_bg(level)))
-                        .child(div().flex_1().min_w(px(0.)).child(text(&msg, 13., pal::TEXT)))
-                        .child(main)
-                        .child(Button::new("update-later").outline().small().label("Позже").disabled(self.update_busy).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                this.update_later = Some(later.clone());
-                                this.update_error = None;
-                                this.sync_update_menu(cx);
-                                cx.notify();
-                            }),
-                        ))
-                        .into_any_element(),
-                );
-            }
         }
         match &self.pending {
             Some(Pending::Confirm { action, params }) => {
@@ -3251,12 +3157,12 @@ mod tests {
     }
 
     #[test]
-    fn menu_while_checking_or_installing_has_no_actions() {
+    fn checking_is_disabled_and_installation_only_reopens_progress() {
         let checking = UpdateMenu { checking: true, ..Default::default() };
         assert_eq!(update_lines(&checking), vec![("Проверяю обновления…".into(), UpdAct::Info)]);
         let busy = UpdateMenu { version: Some("1.0.7".into()), installable: true, busy: true, ..Default::default() };
         let lines = update_lines(&busy);
-        assert_eq!(lines, vec![("Ставлю Sema Desk 1.0.7…".into(), UpdAct::Info)]);
+        assert_eq!(lines, vec![("Показать ход обновления…".into(), UpdAct::Progress)]);
     }
 
     #[test]
