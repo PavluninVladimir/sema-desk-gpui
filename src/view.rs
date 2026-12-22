@@ -2728,7 +2728,9 @@ impl Desk {
             let control = self.control(&form, f, cx);
             let label = v_flex()
                 .gap(px(2.))
-                .child(text(&f.label, 13., pal::TEXT))
+                .child(h_flex().items_center().gap(px(7.))
+                    .when_some((form=="calendar-colors").then(||planner::color_sample(&f.name)).flatten(),|d,color|d.child(dot(color)))
+                    .child(text(&f.label, 13., pal::TEXT)))
                 .when(!f.hint.is_empty(), |d| d.child(text(&f.hint, 12., pal::MUTED)));
             col = col.child(if rows {
                 h_flex()

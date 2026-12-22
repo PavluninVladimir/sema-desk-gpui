@@ -126,8 +126,12 @@ fn isolated_restart() -> Result<()> {
                 "доступ к областям должен быть в настройках памяти");
         }
         if screen == "calendar" {
-            ensure!(d.tabs.len()==4 && d.components.iter().any(|c| c.style=="calendar-hours" && c.children.len()==7),
-                "нет четырёх видов и недельной сетки");
+            ensure!(d.tabs.iter().map(|t| t.id.as_str()).eq([
+                "calendar:day", "calendar:three", "calendar:work", "calendar:seven",
+                "calendar:month", "calendar:year",
+            ]), "неполное меню календаря");
+            ensure!(d.components.iter().any(|c| c.style=="calendar-hours" && c.children.len()==7),
+                "нет недельной сетки");
         }
     }
     let Fetched::Changed(task, _) = client.screen("tasks:personal~new", "", None)? else {

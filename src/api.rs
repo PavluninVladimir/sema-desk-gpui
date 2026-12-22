@@ -188,7 +188,7 @@ impl Client {
     }
 
     pub fn mail_part(&self, path: &str) -> Result<Vec<u8>> {
-        anyhow::ensure!(path.starts_with("/api/mail-incoming/") && !path.contains("..")
+        anyhow::ensure!((path.starts_with("/api/mail-incoming/") || path.starts_with("/api/meeting-file/")) && !path.contains("..")
             && path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/_-?=".contains(&b)), "Некорректное вложение");
         let mut resp = self.agent.get(&format!("{}{path}", self.base))
             .header("Authorization", &format!("Bearer {}", self.token)).call()?;

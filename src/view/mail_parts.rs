@@ -14,7 +14,72 @@ fn safe_name(name: &str) -> String {
         leaf.to_owned()
     }
 }
+#[cfg(target_os = "macos")]
+fn preview_meeting_file(name: &str, data: &[u8]) -> std::io::Result<()> {
+    use std::{fs, os::unix::fs::DirBuilderExt, process::Command, time::SystemTime};
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("sema-preview-{}-{now}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+    let path = dir.join(safe_name(name));
+    let preview = (|| {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)?
+            .write_all(data)?;
+        let status = Command::new("/usr/bin/qlmanage")
+            .arg("-p")
+            .arg(&path)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()?;
+        if !status.success() {
+            return Err(std::io::Error::other("Quick Look"));
+        }
+        Ok(())
+    })();
+    let _ = fs::remove_file(&path);
+    let _ = fs::remove_dir(&dir);
+    preview
+}
 impl Desk {
+    #[cfg(target_os = "macos")]
+    fn preview_meeting_part(&mut self, action: dsl::Action, label: String, cx: &mut Context<Self>) {
+        let Some(client) = self.client.clone() else {
+            return;
+        };
+        self.info = Some("Загружаем файл для просмотра…".into());
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { client.mail_part(&action.target) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.info = None;
+                cx.notify()
+            });
+            let ok = if let Ok(bytes) = result {
+                cx.background_executor()
+                    .spawn(async move { preview_meeting_file(&label, &bytes).is_ok() })
+                    .await
+            } else {
+                false
+            };
+            if !ok {
+                let _ = this.update(cx, |this, cx| {
+                    this.error =
+                        Some("Не удалось открыть файл встречи. Попробуйте сохранить его.".into());
+                    cx.notify()
+                });
+            }
+        })
+        .detach();
+    }
+
     fn save_mail_part(&mut self, action: dsl::Action, label: String, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
@@ -38,7 +103,7 @@ impl Desk {
  }).await;
  let _=this.update(cx,|this,cx|{
  this.info=None;
- match result{Ok(())=>this.info=Some("Вложение сохранено".into()),Err(_)=>this.error=Some("Не удалось сохранить вложение. Обновите письмо и выберите свободное имя файла.".into())}
+ match result{Ok(())=>this.info=Some("Вложение сохранено".into()),Err(_)=>this.error=Some("Не удалось сохранить вложение. Обновите данные и выберите свободное имя файла.".into())}
  cx.notify()
  });
  }).detach();
@@ -85,6 +150,48 @@ impl Desk {
                     continue;
                 };
                 let name = row.subtitle.clone();
+                #[cfg(target_os = "macos")]
+                if a.target.starts_with("/api/meeting-file/") {
+                    let (preview, preview_name) = (a.clone(), name.clone());
+                    let row = h_flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .min_w(px(0.))
+                        .w_full()
+                        .py(px(4.))
+                        .child(Icon::default().path("icons/paperclip.svg").size(px(15.)))
+                        .child(
+                            text(&name, 13., pal::TEXT)
+                                .flex_1()
+                                .min_w(px(0.))
+                                .truncate(),
+                        )
+                        .child(text(&row.caption, 12., pal::MUTED))
+                        .child(
+                            Button::new(eid(format!("preview-{i}")))
+                                .outline()
+                                .small()
+                                .label("Открыть")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.preview_meeting_part(
+                                        preview.clone(),
+                                        preview_name.clone(),
+                                        cx,
+                                    )
+                                })),
+                        )
+                        .child(
+                            Button::new(eid(format!("download-{i}")))
+                                .outline()
+                                .small()
+                                .label("Сохранить…")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.save_mail_part(a.clone(), name.clone(), cx)
+                                })),
+                        );
+                    files = files.child(row);
+                    continue;
+                }
                 let tip = format!("Сохранить {} {}", name, row.caption);
                 files = files.child(
                     h_flex()
