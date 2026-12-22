@@ -21,7 +21,7 @@ fn year_columns(width: Pixels) -> usize {
 }
 
 pub(super) fn hour_columns(grid: &dsl::Component) -> bool {
-    matches!(grid.columns.len(), 1 | 7)
+    matches!(grid.columns.len(), 1 | 5 | 7)
         && grid.children.len() == grid.columns.len()
         && !grid.children[0].children.is_empty()
         && grid
@@ -674,7 +674,11 @@ mod tests {
             r#"{"columns":["Пн"],"children":[{"children":[{"text":"09:00"}]}]}"#,
         )
         .unwrap();
-        assert!(super::hour_columns(&grid));
+        for n in 1..=7 {
+            grid.columns.resize(n, String::new());
+            grid.children.resize(n, grid.children[0].clone());
+            assert_eq!(super::hour_columns(&grid), matches!(n, 1 | 5 | 7));
+        }
         grid.children[0].children.clear();
         assert!(!super::hour_columns(&grid));
         grid.columns.clear();

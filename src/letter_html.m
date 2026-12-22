@@ -90,6 +90,18 @@ void desk_letter_load(void *ptr, const uint8_t *bytes, size_t count) {
         @"td,th{overflow-wrap:anywhere;white-space:normal;vertical-align:top}"
         @"div,section,figure,article,header,footer,p,center,pre,blockquote{max-width:100%!important}"
         @"table[role=presentation]{border-collapse:collapse}"
+        // Desktop newsletter columns often retain the original width on a
+        // nested table even when its neighbouring image was suppressed.
+        @"tr[data-desk-columns]>td:only-child,tr[data-desk-columns]>td:only-child :is(table,div){width:100%!important;max-width:100%!important}"
+        @"tr[data-desk-columns] :is(h1,h2,h3,h4,p,span,div){-webkit-hyphens:auto;hyphens:auto;text-wrap:pretty}"
+        @"tr[data-desk-columns] :is(h1,h2,h3,h4){text-wrap:balance}"
+        @"@media(min-width:621px){tr[data-desk-columns]>td:not(:only-child) :is(h1,h2,h3){font-size:1.25rem}}"
+        @"@media(max-width:620px){"
+        @"tr[data-desk-columns],tr[data-desk-columns]>td{display:block!important;width:100%!important;max-width:100%!important}"
+        @"tr[data-desk-columns]>td :is(table,div){width:100%!important;max-width:100%!important}"
+        @"tr[data-desk-columns]>td+td{padding-top:10px}"
+        @"tr[data-desk-columns]>td img:only-child{display:block!important;margin-inline:auto!important}"
+        @"}"
         @"table:not([role]) th{background:#f2f4f8}"
         @"@media(max-width:480px){body{padding:10px}blockquote{padding-left:.6em}}"
         @"p{margin:0 0 .85em}p:last-child{margin-bottom:0}h1,h2,h3,h4{line-height:1.24;margin:.6em 0 .42em}"
