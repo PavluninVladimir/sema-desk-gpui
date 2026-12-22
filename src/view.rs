@@ -2705,7 +2705,12 @@ impl Desk {
             col = col.child(text(&comp.title, 13., pal::TEXT).font_weight(FontWeight::SEMIBOLD));
         }
         for f in comp.fields.iter().filter(|f| !f.more || show_more) {
-            if form=="connect" && matches!(f.name.as_str(),"base_url"|"custom_model") && self.values.get("connect/provider").map(String::as_str)!=Some("Свой адрес") {continue;}
+            if form == "connect"
+                && matches!(f.name.as_str(), "provider_label" | "base_url" | "custom_model")
+                && self.values.get("connect/provider").map(String::as_str) != Some("Свой адрес")
+            {
+                continue;
+            }
             if form == "calendar-event" {
                 if matches!(f.name.as_str(), "start_time" | "end_time") { continue; }
                 if let Some(row) = self.event_row(&form, f, cx) {
