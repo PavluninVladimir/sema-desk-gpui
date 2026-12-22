@@ -408,10 +408,14 @@ impl Desk {
         .into_iter()
         .enumerate()
         {
-            let count = filtered(&doc.panel, &empty, "", mode)
+            let count = if doc.mail_page.is_some() && mode != Filter::Threads {
+                doc.panel.iter().filter(|row| row.kind=="letter" && match mode {
+                    Filter::Unread=>row.unread, Filter::Starred=>row.starred,_=>true
+                }).count()
+            } else {filtered(&doc.panel, &empty, "", mode)
                 .into_iter()
                 .filter(|(it, _, _)| it.kind == "letter")
-                .count();
+                .count()};
             let active = mode == self.mail_filter;
             if count == 0 && !active {
                 continue;
@@ -439,6 +443,7 @@ impl Desk {
                         if active { pal::ACCENT } else { pal::MUTED },
                     ))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        this.history.scroll.reset(0);
                         this.mail_filter = mode;
                         cx.notify()
                     })),
@@ -446,7 +451,7 @@ impl Desk {
         }
         tabs.into_any_element()
     }
-    pub(super) fn mail_heading(&self, doc: &dsl::Document) -> (AnyElement, usize) {
+    pub(super) fn mail_heading(&self, doc: &dsl::Document,cx:&mut Context<Self>) -> (AnyElement, usize) {
         let mut skip = 0;
         let (subject, sender, detail) = match doc.components.as_slice() {
             [subject, sender, ..]
@@ -488,8 +493,12 @@ impl Desk {
             )
             .child(
                 h_flex()
+                    .id("mail-sender")
                     .gap(px(10.))
                     .items_center()
+                    .when(doc.mail_sender.is_some(), |row| row.cursor_pointer()
+                        .tooltip(|win,cx|gpui_kit::component::tooltip::Tooltip::new("Контакт отправителя").build(win,cx))
+                        .on_click(cx.listener(|this,_,_,cx|this.toggle_sender(cx))))
                     .child(
                         h_flex()
                             .size(px(32.))
@@ -498,10 +507,8 @@ impl Desk {
                             .justify_center()
                             .rounded_full()
                             .bg(c(pal::ACCENT_BG))
-                            .child(
-                                text(&initials(name), 12., pal::ACCENT)
-                                    .font_weight(FontWeight::SEMIBOLD),
-                            ),
+                            .overflow_hidden()
+                            .child(self.sender.avatar(doc.mail_sender.as_ref().map_or("",|s|s.key.as_str()), &initials(name),pal::ACCENT)),
                     )
                     .child(
                         v_flex()
@@ -512,8 +519,10 @@ impl Desk {
                             .when(!detail.is_empty(), |d| {
                                 d.child(text(detail, 12., pal::MUTED))
                             }),
-                    ),
-            );
+                    )
+                    .when(doc.mail_sender.is_some(),|row|row.child(Icon::default().path("icons/chevron-down.svg").size(px(14.)))),
+            )
+            .when_some(self.sender_card(doc,cx),|top,card|top.child(card));
         (top.into_any_element(), skip)
     }
 }

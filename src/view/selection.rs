@@ -25,6 +25,7 @@ pub(super) fn opening(doc: &mut dsl::Document, target: &str) -> bool {
     .join(" · ");
     // A list excerpt has neither the original layout nor the images.
     // Replace the header immediately but reserve the reader for the body.
+    doc.mail_sender = None;
     doc.screen = target.to_owned();
     doc.active_panel.clone_from(&doc.screen);
     doc.heading.clear();

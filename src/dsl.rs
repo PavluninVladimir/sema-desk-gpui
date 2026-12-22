@@ -40,6 +40,8 @@ pub struct Document {
     pub toolbar_menu: Vec<Action>,
     pub notice: Option<Notice>,
     pub panel: Vec<PanelItem>,
+    pub mail_page: Option<MailPage>,
+    pub mail_sender: Option<MailSender>,
     pub panel_title: String,
     pub panel_kind: String,
     pub active_panel: String,
@@ -71,7 +73,26 @@ pub struct Filter {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
+pub struct MailSender {
+    pub key: String,
+    pub name: String,
+    pub email: String,
+    pub exchange: bool,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MailPage {
+    pub key: String,
+    pub total: usize,
+    pub next: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 pub struct PanelItem {
+    pub thread_keys: Vec<String>,
+    pub sender_key: String,
     pub unread: bool,
     pub starred: bool,
     pub day_label: String,

@@ -17,6 +17,8 @@ mod annual;
 mod quick_event;
 mod event_fields;
 mod mail_return;
+mod history;
+mod sender;
 mod mail_menu;
 mod folders;
 mod rail;
@@ -193,6 +195,8 @@ pub struct Desk {
     wiki_return: Option<String>,
     wiki_query: String,
     wiki_search: Option<Entity<InputState>>,
+    history: history::History,
+    sender: sender::State,
     mail_return: mail_return::MailReturn,
     mail_expanded: bool,
     sidebar_visible: bool,
@@ -531,6 +535,8 @@ impl Desk {
             wiki_return: None,
             wiki_query: String::new(),
             wiki_search: None,
+            history: Default::default(),
+            sender: Default::default(),
             mail_return: Default::default(),
             sidebar_visible: rail::initial(),
             alerts: alerts::Alerts::load(),
@@ -818,7 +824,7 @@ impl Desk {
         } else if let Some(input) = &self.mail_search {
             self.mail_query = input.read(cx).value().trim().to_string();
         }
-        if dock::local_list(doc) {cx.notify();return;}
+        if dock::local_list(doc) {self.history.scroll.reset(0);cx.notify();return;}
         self.load(target, cx);
     }
 
@@ -867,6 +873,8 @@ impl Desk {
             self.screen.clone_from(&screen);
             self.mail_html = SharedString::default();
         } else if let Some(shell) = self.doc.as_ref().and_then(|d| folders::opening(d, &screen)) {
+            self.history = Default::default();
+            self.mail_filter = reader::Filter::All;
             self.screen.clone_from(&screen);
             self.doc = Some(Arc::new(shell));
         }
@@ -912,6 +920,7 @@ impl Desk {
             self.alerts.update(&mut doc);
         }
         if !self.dock.embedded {dock::panel(&mut doc,&built,self.doc.as_deref());}
+        self.history.applied(&mut doc, self.doc.as_deref(), &built);
         self.fill_quick_entry(&built,&mut doc);
         if built != self.screen {
             self.assist.clear();
@@ -1163,7 +1172,7 @@ impl Desk {
         .detach();
     }
 
-    fn sync_screen(&mut self, mut doc: dsl::Document, tag: Option<String>, asked: String, cx: &App) {
+    fn sync_screen(&mut self, mut doc: dsl::Document, tag: Option<String>, asked: String, cx: &mut Context<Self>) {
         self.draft_notice = None;
         if self.screen == asked && (doc.screen.is_empty() || doc.screen == asked) {
             if let Some(old) = &self.doc {
@@ -1179,6 +1188,7 @@ impl Desk {
         // При ручном возврате исходной цифры нужна новая сверка и без записи сервера.
         self.etag = if self.draft_notice.is_some() { None } else { tag };
         self.apply(doc, asked);
+        self.refresh_sender(cx);
     }
 
     // На загрузку картинок не распространяем пятисекундную паузу обычного опроса.
@@ -1317,6 +1327,7 @@ impl Desk {
                         this.etag = None;
                         if this.dock.embedded && a.action=="mail_draft_delete" {this.dock.closed=true;}
                         this.apply(doc, current);
+                        this.refresh_sender(cx);
                         this.await_images(generation, cx);
                     }
                     Err(e) => {
@@ -1664,8 +1675,11 @@ impl Desk {
                 .when_some(if folder {Some(folders::icon(&scr.icon))}else if account {None}else{nav_icon(&scr.id)}, |d, icon| d.child(Icon::default().path(icon).size(px(16.))))
                 .child(div().flex_1().min_w(px(0.)).truncate()
                     .when(account && title.chars().count()>23, |d| d.text_size(px(12.))).child(s(title)));
-            if depth > 0 && (title != scr.title || title.chars().count() > 19) {
-                let name = scr.title.clone();
+            if depth > 0 && (title != scr.title || title.chars().count() > 19 || folder && !scr.badge.is_empty()) {
+                let name = if folder && !scr.badge.is_empty() {
+                    let count = if scr.icon == "file-pen" { "черновиков" } else { "непрочитанных" };
+                    format!("{} · {} {}", scr.title, scr.badge, count)
+                } else { scr.title.clone() };
                 row = row.tooltip(move |win,cx| gpui_kit::component::tooltip::Tooltip::new(name.clone()).build(win,cx));
             }
             if selected {
@@ -1773,31 +1787,37 @@ impl Desk {
         }
         if !self.dock.editors.is_empty() {column=column.child(self.parked(cx));}
         column=column.child(self.mail_filters(doc,cx));
-        let mut day="";
-        let mut list = v_flex().w_full();
         let needle=if dock::local_list(doc) {self.mail_query.trim().to_lowercase()}else{String::new()};
-        let mut shown=0;
-        let mut unread_groups=HashSet::new();
-        let mut active_group=None;
-        for row in &doc.panel {
-            if !row.group.is_empty() {
-                if row.unread {unread_groups.insert(row.group.as_str());}
-                if row.id==doc.active_panel {active_group=Some(row.group.as_str());}
-            }
+        let rows=history::visible(doc,&self.expanded_threads,&needle,self.mail_filter);
+        if self.busy && server_folder && doc.panel.is_empty() {
+            column=column.child(text("Загружаю письма…", 13., pal::MUTED).p(px(12.)));
+        } else if rows.is_empty() && (!needle.is_empty() || self.mail_filter!=reader::Filter::All) {
+            let empty=if doc.mail_page.as_ref().is_some_and(|p|!p.next.is_empty()) {"Среди загруженных писем совпадений нет"} else {"Писем не найдено"};
+            column=column.child(text(empty,13.,pal::MUTED).p(px(12.)));
         }
-        let visible=reader::filtered(&doc.panel,&self.expanded_threads,&needle,self.mail_filter);
-        for (i,&(item,count,nested)) in visible.iter().enumerate() {
-            let more=visible.get(i+1).is_some_and(|(next,_,child)| *child && next.group==item.group);
-            if !nested && !item.day_label.is_empty() && day!=item.day_label {
-                day=&item.day_label;
-                list=list.child(text(&day.to_uppercase(),11.,pal::MUTED).px(px(14.)).pt(px(12.)).pb(px(6.)));
+        let count=rows.len();
+        let state=self.history.scroll.clone();
+        let before=state.item_count();
+        if before==0 && count>0 {state.reset_with_uniform_height(count,px(86.));}
+        else if count!=before {state.splice(before.min(count)..before,count.saturating_sub(before));}
+        let owner=cx.weak_entity();
+        state.set_scroll_handler(move|event,_,cx|{
+            if count>0 && event.visible_range.end.saturating_add(5)>=count {
+                let _=owner.update(cx,|this,cx|this.older_mail(false,cx));
             }
-            shown+=1;
+        });
+        let owner=cx.weak_entity();
+        let snapshot=self.doc.clone().expect("displayed mail document");
+        let body=gpui_kit::list(state,move|i,_,cx|{
+            let Some(&history::Row{index,count,nested,more,day,unread,selected})=rows.get(i) else{return div().into_any_element()};
+            let item=&snapshot.panel[index];
+            owner.update(cx,|this,cx|{
+            let result=v_flex().w_full().when(day,|d|d.child(text(&item.day_label.to_uppercase(),11.,pal::MUTED).px(px(14.)).pt(px(12.)).pb(px(6.))));
             let target = item.id.clone();
             let group=item.group.clone();
-            let open=self.expanded_threads.contains(&group);
-            let unread = item.unread || count>1 && !open && unread_groups.contains(group.as_str());
-            let selected = target == doc.active_panel || count>1 && !open && active_group==Some(group.as_str());
+            let open=this.expanded_threads.contains(&group);
+
+
             let initials: String = item.title.split_whitespace().take(2)
                 .filter_map(|word| word.chars().find(|c| c.is_alphanumeric()))
                 .flat_map(char::to_uppercase).collect();
@@ -1806,7 +1826,7 @@ impl Desk {
                 2 => (pal::WARN,pal::WARN_BG),
                 _ => (pal::ACCENT,pal::ACCENT_BG)
             };
-            list = list.child(h_flex().id(eid(format!("mail-{i}"))).items_start().pl(px(if nested{34.}else{14.})).pr(px(14.)).py(px(10.)).gap(px(10.))
+            let result = result.child(h_flex().id(eid(format!("mail-{i}"))).items_start().pl(px(if nested{34.}else{14.})).pr(px(14.)).py(px(10.)).gap(px(10.))
                 .border_b_1().border_color(c(pal::SUBTLE)).cursor_pointer()
                 .when(selected,|d| d.bg(c(pal::ACCENT_BG)))
                 .when(!selected, |d| d.hover(|d| d.bg(c(pal::SURFACE))))
@@ -1824,7 +1844,7 @@ impl Desk {
                     .on_click(cx.listener(move|this,_,_,cx|{cx.stop_propagation();if !this.expanded_threads.remove(&group){this.expanded_threads.insert(group.clone());}cx.notify()}))))
                 .when(item.kind=="letter", |d| d.child(div().flex_none().size(px(32.)).rounded_full()
                     .flex().items_center().justify_center().bg(c(if selected {pal::CARD} else {bg}))
-                    .child(text(&initials,11.,ink).font_weight(FontWeight::SEMIBOLD))))
+                    .overflow_hidden().child(this.sender.avatar(&item.sender_key,&initials,ink))))
                 .child(v_flex().min_w(px(0.)).flex_1().gap(px(3.))
                 .child(h_flex().w_full().gap(px(6.)).items_center()
                     .when(unread,|d|d.child(dot(pal::ACCENT)))
@@ -1834,12 +1854,14 @@ impl Desk {
                 .when(!item.subtitle.is_empty(),|d|d.child(text(&item.subtitle,13.,if server_folder && unread {pal::ACCENT}else{pal::TEXT}).truncate()))
                 .when(!item.preview.is_empty(),|d|d.child(text(&item.preview,12.,pal::MUTED).truncate())))
                 .on_click(cx.listener(move |this,_,_,cx| this.navigate(target.clone(),cx))));
+            result.into_any_element()
+            }).unwrap_or_else(|_|div().into_any_element())
+        }).flex_1().min_h(px(0.)).w_full();
+        column=column.child(body);
+        if let Some(page)=&doc.mail_page {
+            column=column.child(self.history_bar(page,doc.panel.len(),cx));
         }
-        if self.busy && server_folder && doc.panel.is_empty() {
-            list = list.child(text("Загружаю письма…", 13., pal::MUTED).p(px(12.)));
-        }
-        if shown==0 && (!needle.is_empty() || self.mail_filter!=reader::Filter::All) {list=list.child(text("Писем не найдено",13.,pal::MUTED).p(px(12.)));}
-        column.child(div().id("mail-scroll").flex_1().min_h(px(0.)).overflow_y_scroll().child(list)).into_any_element()
+        column.into_any_element()
     }
 
     fn panel(&self, doc: &dsl::Document, cx: &mut Context<Self>) -> AnyElement {
@@ -2209,7 +2231,7 @@ impl Desk {
         let mut comps: Vec<AnyElement> = Vec::new();
         let mut skip=0;
         if letter_head {
-            let (summary,consumed)=self.mail_heading(doc);
+            let (summary,consumed)=self.mail_heading(doc,cx);
             comps.push(summary);
             skip=consumed;
         }
