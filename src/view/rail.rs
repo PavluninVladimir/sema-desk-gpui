@@ -25,14 +25,60 @@ fn icon(id: &str) -> &'static str {
     }
 }
 
+// Ровно один пункт основной полосы определяет контекст. Для списков
+// нескольких ящиков и писем активный адрес может быть глубже дерева.
+pub(super) fn section<'a>(doc: &'a dsl::Document, current: &str) -> Option<&'a dsl::Screen> {
+    let active = if doc.panel_kind == "mail" || doc.active_tab.starts_with("mail-client:") {
+        "inbox"
+    } else if doc.active.is_empty() {
+        current
+    } else {
+        &doc.active
+    };
+    doc.screens
+        .iter()
+        .find(|s| s.id == active)
+        .or_else(|| doc.screens.iter().find(|s| contains_screen(s, active)))
+}
+
+// Сервер может также прислать общий входящий ящик среди отдельных ящиков.
+// Не повторяем глобальные переходы, но сохраняем уникальные вложенные пункты.
+pub(super) fn children<'a>(
+    roots: &[dsl::Screen],
+    items: &'a [dsl::Screen],
+) -> Vec<&'a dsl::Screen> {
+    let mut result = Vec::new();
+    for item in items {
+        if roots.iter().any(|r| r.id == item.id) {
+            result.extend(children(roots, &item.children));
+        } else {
+            result.push(item);
+        }
+    }
+    result
+}
+
+pub(super) fn context<'a>(doc: &'a dsl::Document, current: &str) -> Option<&'a dsl::Screen> {
+    if !doc.panel.is_empty() && doc.panel_kind != "mail" {
+        return None;
+    }
+    section(doc, current).filter(|s| {
+        s.add.is_some()
+            || (s.id == "inbox"
+                && (doc.tabs.len() > 1 || doc.toolbar_actions.iter().any(mail_menu::is_new)))
+            || !children(&doc.screens, &s.children).is_empty()
+    })
+}
+
 impl Desk {
     pub(super) fn rail(
         &self,
         doc: &dsl::Document,
-        shown: bool,
+        visibility: Option<bool>,
         compact: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let shown = visibility.unwrap_or(false);
         let hint = if shown {
             "Скрыть боковое меню"
         } else {
@@ -56,14 +102,12 @@ impl Desk {
                 cx.notify()
             }));
         let (bell, ordered) = sidebar_order(&doc.screens);
+        let selected = section(doc, &self.screen);
         let mut list = v_flex().items_center().gap(px(6.));
         let mut foot = v_flex().items_center().gap(px(6.));
         for scr in ordered.into_iter().chain(bell) {
             let target = scr.id.clone();
-            let active = doc.active == target
-                || contains_screen(scr, &doc.active)
-                || (target == "inbox"
-                    && (doc.panel_kind == "mail" || doc.active_tab.starts_with("mail-client:")));
+            let active = selected.is_some_and(|s| s.id == target);
             let title = if scr.badge.is_empty() {
                 scr.title.clone()
             } else {
@@ -98,7 +142,11 @@ impl Desk {
             .py(px(12.))
             .items_center()
             .gap(px(12.))
-            .child(toggle)
+            .child(if visibility.is_some() {
+                toggle.into_any_element()
+            } else {
+                div().flex_none().h(px(32.)).into_any_element()
+            })
             .child(
                 div()
                     .id("rail-scroll")
@@ -110,5 +158,92 @@ impl Desk {
             )
             .child(foot)
             .into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{children, context, dsl, section};
+    fn screen(id: &str, children: Vec<dsl::Screen>) -> dsl::Screen {
+        dsl::Screen {
+            id: id.into(),
+            children,
+            ..Default::default()
+        }
+    }
+    fn leaf(id: &str) -> dsl::Screen {
+        screen(id, vec![])
+    }
+    #[test]
+    fn only_the_active_branch_supplies_links() {
+        let doc = dsl::Document {
+            screens: vec![
+                screen("inbox", vec![leaf("inbox@a")]),
+                screen("ask", vec![screen("my", vec![leaf("topic~1")])]),
+                leaf("settings"),
+            ],
+            active: "topic~1".into(),
+            ..Default::default()
+        };
+        let chosen = context(&doc, "inbox").unwrap();
+        assert_eq!(chosen.id, "ask");
+        assert_eq!(children(&doc.screens, &chosen.children)[0].id, "my");
+        let setup = dsl::Document {
+            active: "setup".into(),
+            ..doc
+        };
+        assert!(context(&setup, "ask").is_none());
+    }
+    #[test]
+    fn repeated_root_is_not_a_second_link_and_unique_nested_links_survive() {
+        let mut doc = dsl::Document {
+            screens: vec![
+                screen(
+                    "inbox",
+                    vec![
+                        leaf("inbox"),
+                        leaf("inbox@a"),
+                        leaf("inbox@b"),
+                        screen("calendar", vec![leaf("nested")]),
+                        leaf("notifications"),
+                    ],
+                ),
+                leaf("calendar"),
+                leaf("notifications"),
+            ],
+            panel_kind: "mail".into(),
+            panel: vec![dsl::PanelItem::default()],
+            active: "inbox@b".into(),
+            ..Default::default()
+        };
+        let chosen = context(&doc, "inbox@b").unwrap();
+        assert_eq!(chosen.id, "inbox");
+        let ids = children(&doc.screens, &chosen.children)
+            .into_iter()
+            .map(|s| s.id.as_str())
+            .collect::<Vec<_>>();
+        assert_eq!(ids, ["inbox@a", "inbox@b", "nested"]);
+        doc.panel.clear();
+        doc.panel_kind.clear();
+        doc.active_tab = "mail-client:sent".into();
+        assert_eq!(context(&doc, "mail-client:sent").unwrap().id, "inbox");
+    }
+    #[test]
+    fn an_existing_panel_or_leaf_does_not_get_a_copy_of_the_rail() {
+        let mut doc = dsl::Document {
+            screens: vec![
+                leaf("health"),
+                screen("settings", vec![leaf("settings:behavior")]),
+            ],
+            active: "settings".into(),
+            panel: vec![dsl::PanelItem::default()],
+            panel_kind: "sections".into(),
+            ..Default::default()
+        };
+        assert_eq!(section(&doc, "settings:behavior").unwrap().id, "settings");
+        assert!(context(&doc, "settings:behavior").is_none());
+        doc.panel.clear();
+        doc.active = "health".into();
+        assert!(context(&doc, "health").is_none());
     }
 }

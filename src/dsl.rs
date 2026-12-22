@@ -11,6 +11,13 @@ use std::collections::HashMap;
 /// типы компонентов не ломают экран: они показываются строкой-заглушкой.
 pub const DICTIONARY: u32 = 33;
 
+// Go сериализует пустой nil-срез значений роли как null даже внутри map.
+// Другие типы остаются ошибками протокола.
+fn option_sets<'de, D: Deserializer<'de>>(d: D) -> Result<HashMap<String, Vec<String>>, D::Error> {
+    let sets: HashMap<String, Option<Vec<String>>> = null_default(d)?;
+    Ok(sets.into_iter().map(|(k, v)| (k, v.unwrap_or_default())).collect())
+}
+
 fn null_default<'de, D, T>(d: D) -> Result<T, D::Error>
 where
     D: Deserializer<'de>,
@@ -47,6 +54,7 @@ pub struct Document {
     pub active_subtab: String,
     pub filters: Vec<Filter>,
     pub active_filter: String,
+    #[serde(deserialize_with = "option_sets")]
     pub option_sets: HashMap<String, Vec<String>>,
     #[serde(deserialize_with = "null_default")]
     pub components: Vec<Component>,
@@ -115,6 +123,8 @@ pub struct Screen {
 pub struct Select {
     pub name: String,
     pub value: String,
+    // С optionsRef сервер передаёт options: null, даже если набор заполнен.
+    #[serde(deserialize_with = "null_default")]
     pub options: Vec<String>,
     pub action: Action,
     pub label: String,
@@ -269,6 +279,24 @@ mod tests {
         .unwrap();
         assert!(d.components.is_empty());
         assert_eq!(d.screens[0].id, "inbox");
+    }
+
+    #[test]
+    fn models_without_providers_keep_valid_choices_and_roles() {
+        let doc: Document = serde_json::from_str(
+            r#"{"screen":"settings:models","optionSets":{"модели":null,"запасные":["нет"],"слышащие":["нет","голос"]},"components":[{"type":"table","children":[{"cells":[{"select":{"optionsRef":"модели","options":null}},{"select":{"optionsRef":"слышащие","options":null}}]}]}]}"#
+        ).unwrap();
+        let select = doc.components[0].children[0].cells[0].select.as_ref().unwrap();
+        assert!(select.options.is_empty());
+        assert!(doc.option_sets[&select.options_ref].is_empty());
+        let speech = doc.components[0].children[0].cells[1].select.as_ref().unwrap();
+        assert_eq!(doc.option_sets[&speech.options_ref], ["нет", "голос"]);
+        assert_eq!(doc.option_sets["запасные"], ["нет"]);
+        assert_eq!(doc.option_sets["слышащие"], ["нет", "голос"]);
+        let full: Document = serde_json::from_str(r#"{"optionSets":{"модели":["A","B"]}}"#).unwrap();
+        assert_eq!(full.option_sets["модели"], ["A","B"]);
+        assert!(serde_json::from_str::<Document>(r#"{"optionSets":null}"#).unwrap().option_sets.is_empty());
+        assert!(serde_json::from_str::<Document>(r#"{"optionSets":{"модели":42}}"#).is_err());
     }
 
     #[test]
