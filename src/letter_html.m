@@ -121,6 +121,12 @@ void desk_letter_load(void *ptr, const uint8_t *bytes, size_t count) {
         @"<style>html{background:#fff;color:#1b1d22;font:15px/1.48 -apple-system,sans-serif;overflow-wrap:anywhere}"
         @"body{margin:0;padding:14px 16px 24px;min-width:0}*{box-sizing:border-box}"
         @"img{max-width:100%!important;height:auto!important;vertical-align:middle;object-fit:contain}"
+        // A percentage alone is indefinite while WebKit sizes table columns.
+        @"[data-desk-alt]{display:inline-block;max-width:100%;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;vertical-align:middle;font-size:.85em;color:#686d75}"
+        @":is(td,th) [data-desk-alt]{max-width:min(32vw,14em);margin-inline:3px}"
+        // A 100%-wide sibling can leave a zero-width cell. Bound the
+        // standalone logo against the viewport while WebKit sizes the row.
+        @"tr:has(>td[style*='width:100%;'])>td:not([style*='width:100%;']):not(:has(table)) img:only-child{max-width:min(32vw,160px)!important}"
         @"table{max-width:100%!important;border-spacing:0;table-layout:auto}"
         @"td,th{overflow-wrap:anywhere;white-space:normal;vertical-align:top}"
         @"div,section,figure,article,header,footer,p,center,pre,blockquote{max-width:100%!important}"
