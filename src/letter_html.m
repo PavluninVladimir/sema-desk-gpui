@@ -90,6 +90,14 @@ void desk_letter_load(void *ptr, const uint8_t *bytes, size_t count) {
         @"td,th{overflow-wrap:anywhere;white-space:normal;vertical-align:top}"
         @"div,section,figure,article,header,footer,p,center,pre,blockquote{max-width:100%!important}"
         @"table[role=presentation]{border-collapse:collapse}"
+        // Preserve the flow of small aligned tables (mail actions, badges).
+        // Contain floats inside the block and let narrow action rows wrap.
+        @"div:has(>table[style*='float:']),section:has(>table[style*='float:']){display:flow-root}"
+        @"div,section,td,span,p,center{flex-wrap:wrap}"
+        @"a,table{max-width:100%}"
+        // Center the whole newsletter panel, not just the text in it.
+        // Explicit margins in the message still win over these defaults.
+        @":where(center,[align=center],[style*='text-align:center;'])>:where(table,div,section,article){margin-inline:auto}"
         // Desktop newsletter columns often retain the original width on a
         // nested table even when its neighbouring image was suppressed.
         @"tr[data-desk-columns]>td:only-child,tr[data-desk-columns]>td:only-child :is(table,div){width:100%!important;max-width:100%!important}"

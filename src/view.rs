@@ -25,6 +25,7 @@ mod html_letter;
 mod signatures;
 mod mail_parts;
 mod reader;
+mod selection;
 mod dock;
 use crate::api::{ActionRequest, Client, Fetched};
 use crate::dsl;
@@ -847,7 +848,13 @@ impl Desk {
             self.forget_screen_state();
         }
         self.filter.clear();
-        if let Some(shell) = self.doc.as_ref().and_then(|d| folders::opening(d, &screen)) {
+        if (screen.starts_with("mail-client:letter~") || screen.starts_with("mail-client:received~"))
+            && self.screen != screen
+            && self.doc.as_mut().is_some_and(|doc| selection::opening(Arc::make_mut(doc), &screen))
+        {
+            self.screen.clone_from(&screen);
+            self.mail_html = SharedString::default();
+        } else if let Some(shell) = self.doc.as_ref().and_then(|d| folders::opening(d, &screen)) {
             self.screen.clone_from(&screen);
             self.doc = Some(Arc::new(shell));
         }
@@ -2345,7 +2352,7 @@ impl Desk {
                         .disabled(self.busy)
                         .on_click(cx.listener(move |this,_,w,cx|this.run(a.clone(),HashMap::new(),false,w,cx))));
                 }
-                if !comp.text.is_empty() {row=row.child(text(&comp.text,12.,pal::MUTED));}
+                if !comp.text.is_empty() {row=row.child(text(&comp.text,12.,pal::MUTED).min_w(px(0.)).max_w_full());}
                 row.into_any_element()
             },
             "text" if comp.style=="mail-empty" => div().w_full().flex().items_center().justify_center()
