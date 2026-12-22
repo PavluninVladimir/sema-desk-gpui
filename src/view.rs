@@ -5,10 +5,15 @@
 //! а показывается строкой «пока виден только в браузере»; свои действия —
 //! только со знаком `$`, всё остальное делает Сёма через `/api/action`.
 
+mod appearance;
+mod mcp_control;
+mod roles;
 mod attachments;
 mod assistance;
 mod calendar;
 mod planner;
+mod calendar_sync;
+mod annual;
 mod quick_event;
 mod event_fields;
 mod mail_return;
@@ -75,28 +80,28 @@ mod pal {
 /// кнопка синяя, как в браузере, опасная — красная.
 pub fn apply_theme(cx: &mut App) {
     Theme::update(cx, |t| {
-        t.colors.primary = c(pal::ACCENT);
+        t.colors.primary = appearance::solid(pal::ACCENT);
         t.colors.primary_hover = rgb(0x1A45C0).into();
         t.colors.primary_active = rgb(0x163BA6).into();
-        t.colors.primary_foreground = c(pal::CARD);
-        t.colors.danger = c(pal::ALERT);
+        t.colors.primary_foreground = appearance::ink(pal::CARD);
+        t.colors.danger = appearance::solid(pal::ALERT);
         t.colors.danger_hover = rgb(0xA52C1B).into();
         t.colors.danger_active = rgb(0x8E2617).into();
-        t.colors.danger_foreground = c(pal::CARD);
-        t.colors.button_primary = c(pal::ACCENT);
+        t.colors.danger_foreground = appearance::ink(pal::CARD);
+        t.colors.button_primary = appearance::solid(pal::ACCENT);
         t.colors.button_primary_hover = rgb(0x1A45C0).into();
         t.colors.button_primary_active = rgb(0x163BA6).into();
-        t.colors.button_primary_foreground = c(pal::CARD);
-        t.colors.button_danger = c(pal::ALERT);
+        t.colors.button_primary_foreground = appearance::ink(pal::CARD);
+        t.colors.button_danger = appearance::solid(pal::ALERT);
         t.colors.button_danger_hover = rgb(0xA52C1B).into();
         t.colors.button_danger_active = rgb(0x8E2617).into();
-        t.colors.button_danger_foreground = c(pal::CARD);
+        t.colors.button_danger_foreground = appearance::ink(pal::CARD);
         t.colors.caret = c(pal::ACCENT);
         t.colors.selection = c(pal::ACCENT_BG);
-        t.colors.ring = c(pal::ACCENT);
+        t.colors.ring = appearance::solid(pal::ACCENT);
         t.colors.border = c(pal::BORDER);
         t.colors.input = c(pal::BORDER);
-        t.colors.switch = rgb(0xCFCBC1).into();
+        t.colors.switch = c(0xCFCBC1);
         t.colors.background = c(pal::CARD);
         t.colors.foreground = c(pal::TEXT);
         t.colors.accent = c(pal::SURFACE);
@@ -105,7 +110,7 @@ pub fn apply_theme(cx: &mut App) {
 }
 
 fn c(hex: u32) -> Hsla {
-    rgb(hex).into()
+    rgb(appearance::color(hex)).into()
 }
 
 fn eid(s: impl Into<String>) -> ElementId {
@@ -162,6 +167,7 @@ pub struct Desk {
     doc: Option<Arc<dsl::Document>>,
     mail_html: SharedString,
     assist: assistance::Assistance,
+    schedule_state: calendar_sync::CalendarState,
     etag: Option<String>,
     request_generation: u64,
     draft_notice: Option<String>,
@@ -225,6 +231,7 @@ pub struct Desk {
     link_label: String,
     centre: Option<Entity<Desk>>,
     centre_open: bool,
+    appearance_observer: Option<Subscription>,
     centre_requested: bool,
     centre_focus: FocusHandle,
     centre_search: Option<Entity<InputState>>,
@@ -462,7 +469,7 @@ impl Desk {
         // Библиотека перезагружает тему из своего реестра в конце первого
         // цикла событий — поверх цветов, поставленных в main. Окно
         // открывается позже, и здесь цвета Сёмы уже не перетираются.
-        apply_theme(cx);
+        appearance::restore(cx);
         let quit = cx.on_app_quit(|this: &mut Desk, _cx| {
             if let Some(server) = this.server.take() {
                 if let Ok(mut s) = server.lock() {
@@ -476,6 +483,7 @@ impl Desk {
         // новая версия бывает ровно тем, что чинит запуск.
         Self::start_update_watch(cx);
         Self::start_auto_install_watch(cx);
+        Self::start_mcp_watch(cx);
         let updated_quietly = cx.try_global::<QuietStart>().is_some_and(|q| q.0);
         let task = cx.background_executor().spawn(async move { crate::server::start() });
         cx.spawn(async move |this, cx| {
@@ -499,6 +507,7 @@ impl Desk {
             doc: None,
             mail_html: SharedString::default(),
             assist: assistance::Assistance::default(),
+            schedule_state: Default::default(),
             etag: None,
             request_generation: 0,
             draft_notice: None,
@@ -552,6 +561,7 @@ impl Desk {
             link_label: String::new(),
             centre: None,
             centre_open: false,
+            appearance_observer: None,
             centre_requested: false,
             centre_focus: cx.focus_handle(),
             centre_search: None,
@@ -768,7 +778,7 @@ impl Desk {
                     target.update(cx, |desk, cx| desk.navigate("settings".into(), cx));
                 })));
         }
-        top = top.child(Button::new("centre-close").label("Закрыть")
+        top = top.child(self.theme_picker(cx)).child(Button::new("centre-close").label("Закрыть")
             .on_click(cx.listener(|this, _, win, cx| this.hide_centre(win, cx))));
         v_flex().h_full().min_w(px(0.)).border_l_1().border_color(c(pal::BORDER))
             .bg(c(pal::BG)).child(top).child(div().flex_1().min_h(px(0.)).child(panel.clone()))
@@ -821,6 +831,8 @@ impl Desk {
     }
 
     fn navigate(&mut self, screen: String, cx: &mut Context<Self>) {
+        self.schedule_state.clear_choice();
+        self.schedule_state.year_day=None;
         if self.start_letter(&screen,cx){return;}
         if !screen.starts_with("calendar:"){self.full_agenda=false;self.quick_input=None;}
         if !screen.starts_with("calendar:new~"){self.quick_pending=None;}
@@ -935,7 +947,8 @@ impl Desk {
     /// нечего. Провод живого обновления (`/api/ws`) — следующий шаг.
     fn start_poll(&mut self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| loop {
-            cx.background_executor().timer(Duration::from_secs(5)).await;
+            let waiting=this.read_with(cx,|d,_| d.doc.as_deref().and_then(calendar::navigation).is_some_and(|n|n.level=="loading")).unwrap_or(false);
+            cx.background_executor().timer(Duration::from_millis(if waiting{800}else{5000})).await;
             let job = match this.update(cx, |this, _| this.poll_job()) {
                 Ok(job) => job,
                 Err(_) => break,
@@ -1107,6 +1120,7 @@ impl Desk {
         let view = cx.new(|_| update_dialog::Installation::new(&r));
         let target = view.downgrade();
         self.installation = Some(view);
+        cx.notify();
         self.sync_update_menu(cx);
         show_update_progress(cx);
         // Один снимок вместо очереди событий на каждую порцию архива.
@@ -1171,7 +1185,7 @@ impl Desk {
     fn await_images(&self, generation: u64, cx: &mut Context<Self>) {
         if !self.pictures_loading() { return; }
         cx.spawn(async move |this, cx| {
-            for delay in [140, 280, 500, 900, 1500] {
+            for delay in [60, 120, 200, 320, 500, 850, 1500, 2500] {
                 cx.background_executor().timer(Duration::from_millis(delay)).await;
                 let Ok(Some((client, screen, filter, query, tag, _))) = this.update(cx, |d, _| {
                     if d.request_generation != generation || !d.pictures_loading() { return None; }
@@ -1227,6 +1241,7 @@ impl Desk {
             return;
         }
         match a.action.as_str() {
+            "$mcp_open" if confirmed => self.accept_mcp(a.target, cx),
             "$desk_alerts" | "$push" => self.change_alerts(cx),
             "$close-letter" if self.dock.embedded => {self.dock.closed=true;cx.notify();},
             "$goto" => self.navigate(a.target, cx),
@@ -1494,7 +1509,7 @@ fn open_path(path: &str) {
 // ── рисование ───────────────────────────────────────────────────────────
 
 fn text(v: &str, size: f32, color: u32) -> Div {
-    div().text_size(px(size)).text_color(c(color)).child(s(v))
+    div().text_size(px(size)).text_color(appearance::ink(color)).child(s(v))
 }
 
 fn capsule(v: &str, level: &str) -> Div {
@@ -1770,7 +1785,9 @@ impl Desk {
                 if row.id==doc.active_panel {active_group=Some(row.group.as_str());}
             }
         }
-        for (i,(item,count,nested)) in reader::filtered(&doc.panel,&self.expanded_threads,&needle,self.mail_filter).into_iter().enumerate() {
+        let visible=reader::filtered(&doc.panel,&self.expanded_threads,&needle,self.mail_filter);
+        for (i,&(item,count,nested)) in visible.iter().enumerate() {
+            let more=visible.get(i+1).is_some_and(|(next,_,child)| *child && next.group==item.group);
             if !nested && !item.day_label.is_empty() && day!=item.day_label {
                 day=&item.day_label;
                 list=list.child(text(&day.to_uppercase(),11.,pal::MUTED).px(px(14.)).pt(px(12.)).pb(px(6.)));
@@ -1793,6 +1810,14 @@ impl Desk {
                 .border_b_1().border_color(c(pal::SUBTLE)).cursor_pointer()
                 .when(selected,|d| d.bg(c(pal::ACCENT_BG)))
                 .when(!selected, |d| d.hover(|d| d.bg(c(pal::SURFACE))))
+                // The connector lives in the existing gutter and never shrinks the subject.
+                .relative()
+                .when(nested || more,|d|d.child(div().absolute().left(px(16.)).w(px(2.))
+                    .top(px(if nested{-1.}else{42.})).bg(c(pal::ACCENT).opacity(0.42))
+                    .when(more,|line|line.bottom(px(-1.)))
+                    .when(!more,|line|line.h(px(28.)))))
+                .when(nested,|d|d.child(div().absolute().left(px(17.)).top(px(25.)).h(px(2.)).w(px(12.))
+                    .bg(c(pal::ACCENT).opacity(0.42)).rounded_full()))
                 .when(count>1,|d|d.child(Button::new(eid(format!("thread-{i}"))).ghost().small()
                     .label(s(&count.to_string())).icon(Icon::default().path(if open{"icons/chevron-down.svg"}else{"icons/chevron-right.svg"}).size(px(13.)))
                     .tooltip(if open{"Свернуть переписку"}else{"Развернуть переписку"})
@@ -2148,6 +2173,12 @@ impl Desk {
                     toolbar = toolbar.child(self.button(a, format!("toolmenu-{i}"), false, cx));
                 }
             }
+            if doc.active == "settings" && self.centre_search.is_none() && !self.dock.embedded {
+                toolbar = toolbar.child(self.theme_picker(cx));
+            }
+            if self.screen=="settings:system" && !self.dock.embedded {
+                toolbar = toolbar.child(self.mcp_picker(cx));
+            }
             if doc.active != "settings" && !self.dock.embedded && self.centre_search.is_none() && has_settings(&doc.screens) {
                 let gear = Button::new("centre-open");
                 let gear = if doc.active == "calendar" || mail || doc.active_tab.starts_with("mail-client:") {
@@ -2375,7 +2406,7 @@ impl Desk {
             "text" if comp.style=="wiki-body" => div().max_w(px(760.)).py(px(8.))
                 .child(text(&comp.text,15.,pal::TEXT).line_height(px(24.))).into_any_element(),
             #[cfg(target_os = "macos")]
-            "text" if comp.style=="mail-html" => html_letter::Letter {id:"mail-reader".into(),html:self.mail_html.clone(),screen:self.screen.clone()}.into_any_element(),
+            "text" if comp.style=="mail-html" => html_letter::Letter {id:"mail-reader".into(),preparing:comp.level=="inline-pending",html:if comp.level=="inline-pending"{SharedString::default()}else{self.mail_html.clone()},screen:self.screen.clone()}.into_any_element(),
             #[cfg(not(target_os = "macos"))]
             "text" if comp.style=="mail-html" => div().py(px(8.)).w_full().min_w(px(0.)).text_size(px(14.)).line_height(px(22.))
                 .child(gpui_kit::component::text::TextView::html(eid(path),self.mail_html.clone()).selectable(true)).into_any_element(),
@@ -2583,7 +2614,7 @@ impl Desk {
                     .flex_none()
                     .size(px(28.))
                     .rounded_full()
-                    .bg(c(pal::FAINT))
+                    .bg(appearance::solid(pal::FAINT))
                     .flex()
                     .items_center()
                     .justify_center()
@@ -2617,7 +2648,7 @@ impl Desk {
             let share = (p / 100.).clamp(0., 1.) as f32;
             body = body.child(
                 div().mt(px(4.)).h(px(4.)).w(px(160.)).rounded(px(2.)).bg(c(pal::SURFACE)).child(
-                    div().h_full().w(px(160. * share)).rounded(px(2.)).bg(c(pal::ACCENT)),
+                    div().h_full().w(px(160. * share)).rounded(px(2.)).bg(appearance::solid(pal::ACCENT)),
                 ),
             );
         }
@@ -2635,8 +2666,12 @@ impl Desk {
         for b in comp.badges.iter().take(2) {
             row = row.child(capsule(&b.text, if b.level.is_empty() { &b.color } else { &b.level }));
         }
-        for (i, sel) in comp.selects.iter().enumerate() {
-            row = row.child(self.inline_select(sel, format!("{path}.s{i}"), cx));
+        if !comp.selects.is_empty() {
+            let mut controls = h_flex().flex_wrap().justify_end().max_w(relative(0.52)).min_w(px(0.)).gap(px(5.));
+            for (i, sel) in comp.selects.iter().enumerate() {
+                controls = controls.child(self.inline_select(sel, format!("{path}.s{i}"), cx));
+            }
+            row = row.child(controls);
         }
         for (i, a) in buttons.iter().enumerate() {
             row = row.child(self.button(a, format!("{path}.a{i}"), true, cx));
@@ -2664,37 +2699,47 @@ impl Desk {
         row.into_any_element()
     }
 
-    /// Список прямо в строке: выбор применяется сразу. Пока — сегментами;
-    /// длинный список (наборы моделей) Sema Desk показывает значением.
+    /// Узкое поле никогда не отдаёт место заголовка длинным названиям моделей.
     fn inline_select(&self, sel: &dsl::Select, path: String, cx: &mut Context<Self>) -> AnyElement {
-        let doc_sets = self.doc.as_ref().map(|d| &d.option_sets);
-        let options: Vec<String> = if !sel.options_ref.is_empty() {
-            doc_sets.and_then(|m| m.get(&sel.options_ref)).cloned().unwrap_or_default()
-        } else {
+        use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+        let options = if sel.options_ref.is_empty() {
             sel.options.clone()
+        } else {
+            self.doc.as_ref().and_then(|d| d.option_sets.get(&sel.options_ref)).cloned().unwrap_or_default()
         };
-        let mut row = h_flex().gap(px(4.)).items_center().flex_none();
+        let mut row = h_flex().gap(px(4.)).items_center().min_w(px(0.)).max_w_full();
         if !sel.label.is_empty() {
-            row = row.child(text(&sel.label, 12., pal::FAINT));
+            row = row.child(text(&sel.label, 12., pal::FAINT).flex_none());
         }
-        if options.len() > 4 || options.is_empty() {
-            return row.child(capsule(if sel.value.is_empty() { "—" } else { &sel.value }, "")).into_any_element();
-        }
-        for (i, o) in options.iter().enumerate() {
-            let on = *o == sel.value;
-            let mut a = sel.action.clone();
-            let name = sel.name.clone();
-            let val = o.clone();
-            let mut b = Button::new(eid(format!("{path}.{i}"))).small().label(s(o));
-            b = if on { b.primary() } else { b.outline() };
-            a.label = o.clone();
-            row = row.child(b.disabled(self.busy).on_click(cx.listener(move |this, _, window, cx| {
-                let mut params = HashMap::new();
-                params.insert(name.clone(), val.clone());
-                this.run(a.clone(), params, false, window, cx)
-            })));
-        }
-        row.into_any_element()
+        let value=sel.value.clone();
+        let description=roles::select_label(&value,&sel.action.action);
+        let label=description.split_once(" · ").map_or(description.as_str(),|v|v.0);
+        let desk=cx.weak_entity();
+        let name=sel.name.clone();
+        let action=sel.action.clone();
+        let button=Button::new(eid(path)).small().outline()
+            .min_w(px(0.)).max_w_full()
+            .child(text(label, 12., pal::TEXT).min_w(px(0.)).truncate())
+            .child(Icon::default().path("icons/chevron-down.svg").size(px(13.)).flex_none())
+            .tooltip(s(&description)).accessibility_label(s(&description))
+            .disabled(self.busy || options.is_empty())
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                menu = menu.max_w(px(540.)).max_h(px(320.)).scrollable(true);
+                for option in &options {
+                    let desk=desk.clone();
+                    let mut a=action.clone();
+                    let (key,val)=(name.clone(),option.clone());
+                    a.label=val.clone();
+                    menu=menu.item(PopupMenuItem::new(s(&roles::select_label(option,&a.action))).checked(*option==value)
+                        .on_click(move |_,win,cx| {
+                            let _=desk.update(cx, |this,cx| {
+                                this.run(a.clone(),HashMap::from([(key.clone(),val.clone())]),false,win,cx);
+                            });
+                        }));
+                }
+                menu
+            });
+        row.child(button).into_any_element()
     }
 
     fn form(&self, comp: &dsl::Component, path: String, cx: &mut Context<Self>) -> AnyElement {
@@ -2967,7 +3012,7 @@ impl Desk {
                     .py(px(6.))
                     .gap(px(12.))
                     .bg(c(pal::BG))
-                    .children(comp.columns.iter().map(|col| div().flex_1().child(text(col, 11., pal::FAINT)))),
+                    .children(comp.columns.iter().map(|col| div().flex_1().min_w(px(0.)).child(text(col, 11., pal::FAINT)))),
             );
         }
         for (i, ch) in comp.children.iter().enumerate() {
@@ -2976,15 +3021,19 @@ impl Desk {
                 continue;
             }
             let mut r = h_flex().px(px(14.)).py(px(8.)).gap(px(12.)).border_t_1().border_color(c(pal::SUBTLE));
-            r = r.child(div().flex_1().child(text(ch.name(), 13., pal::TEXT)));
+            let title=if comp.id=="roles-table" { self.role_title(ch,&format!("{path}.{i}"),cx) }
+                else {text(ch.name(),13.,pal::TEXT).into_any_element()};
+            r = r.child(div().flex_1().min_w(px(0.)).child(title));
             for (j, cell) in ch.cells.iter().enumerate() {
                 let v = if let Some(sel) = &cell.select {
                     self.inline_select(sel, format!("{path}.{i}.{j}"), cx)
+                } else if !cell.action.action.is_empty() {
+                    self.button(&cell.action,format!("{path}.{i}.{j}.go"),true,cx)
                 } else {
                     text(if cell.text.is_empty() { &cell.state } else { &cell.text }, 13., level_color(&cell.level).unwrap_or(pal::TEXT))
                         .into_any_element()
                 };
-                r = r.child(div().flex_1().child(v));
+                r = r.child(div().flex_1().min_w(px(0.)).overflow_hidden().child(v));
             }
             t = t.child(r);
         }
@@ -3083,6 +3132,9 @@ fn contains_screen(scr: &dsl::Screen, id: &str) -> bool {
 
 impl Render for Desk {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.centre_search.is_none() && !self.dock.embedded && self.appearance_observer.is_none() {
+            self.appearance_observer = Some(appearance::observe(window));
+        }
         if std::mem::take(&mut self.centre_requested) {
             self.show_centre(window, cx);
         }
@@ -3141,6 +3193,14 @@ impl Render for Desk {
             .when(workspace || self.dock.embedded || self.doc.as_ref().is_some_and(|d|d.active=="calendar"),|d|d.font_family("Golos Text"))
             .when(workspace,|d|d.track_focus(&self.workspace_focus)
                 .on_key_down(cx.listener(Self::workspace_key))).child(body)
+            .when_some(self.installation.clone(), |d, panel| {
+                let handle=panel.clone();
+                d.child(panel).on_key_down(move |event, window, cx| {
+                    if event.keystroke.key=="escape" && !window.has_active_dialog(cx) {
+                        handle.update(cx,update_dialog::Installation::dismiss);
+                    }
+                })
+            })
     }
 }
 

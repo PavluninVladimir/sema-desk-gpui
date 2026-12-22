@@ -23,13 +23,8 @@ pub(super) fn opening(doc: &mut dsl::Document, target: &str) -> bool {
     .filter(|s| !s.is_empty())
     .collect::<Vec<_>>()
     .join(" · ");
-    let preview = if live {
-        String::new()
-    } else {
-        row.preview.clone()
-    };
-    let warm_html =
-        cfg!(target_os = "macos") && doc.components.iter().any(|c| c.style == "mail-html");
+    // A list excerpt has neither the original layout nor the images.
+    // Replace the header immediately but reserve the reader for the body.
     doc.screen = target.to_owned();
     doc.active_panel.clone_from(&doc.screen);
     doc.heading.clear();
@@ -51,25 +46,16 @@ pub(super) fn opening(doc: &mut dsl::Document, target: &str) -> bool {
         },
         dsl::Component {
             kind: "text".into(),
-            style: "mail-body".into(),
+            style: if cfg!(target_os = "macos") {
+                "mail-html"
+            } else {
+                "mail-body"
+            }
+            .into(),
             meta: "mail-opening".into(),
-            text: preview,
             ..Default::default()
         },
     ];
-    if warm_html {
-        // Keep the native view alive across archived HTML letters too. The
-        // preview is plain text from the list and never interpreted as HTML.
-        if doc.components[2].text.is_empty() {
-            doc.components[2].style = "mail-html".into();
-        } else {
-            doc.components.push(dsl::Component {
-                kind: "text".into(),
-                style: "mail-html".into(),
-                ..Default::default()
-            });
-        }
-    }
     true
 }
 
@@ -115,7 +101,7 @@ mod tests {
     }
 
     #[test]
-    fn local_message_has_immediate_snippet_but_page_links_are_not_letters() {
+    fn local_message_does_not_flash_a_plain_snippet_and_ignores_page_links() {
         let mut doc = dsl::Document {
             panel_kind: "mail".into(),
             ..Default::default()
@@ -128,7 +114,8 @@ mod tests {
             ..Default::default()
         });
         assert!(opening(&mut doc, id));
-        assert_eq!(doc.components[2].text, "Первое предложение");
+        assert!(doc.components[2].text.is_empty());
+        assert_eq!(doc.panel[0].preview, "Первое предложение");
         doc.panel[0].kind = "page".into();
         assert!(!opening(&mut doc, id));
     }

@@ -135,6 +135,7 @@ pub(super) struct MeetingDrag {
     end: i32,
     edge: Edge,
     offset: Rc<Cell<Pixels>>,
+    pub(super) width: Rc<Cell<Pixels>>,
     pub(super) track: Rc<Cell<Pixels>>,
 }
 fn clock(t: i32) -> String {
@@ -169,6 +170,7 @@ impl MeetingDrag {
             end,
             edge: Edge::Move,
             offset: Rc::default(),
+            width: Rc::default(),
             track: Rc::default(),
         })
     }
@@ -255,7 +257,7 @@ impl MeetingDrag {
                         ("confirmed".into(), "true".into()),
                         ("notify".into(), notify.to_string()),
                     ]);
-                    desk.post(
+                    desk.save_move(
                         dsl::Action {
                             action: "desk_calendar_move".into(),
                             target,
@@ -269,16 +271,46 @@ impl MeetingDrag {
         )
     }
 }
-struct Preview(MeetingDrag);
+pub(super) fn card_height(a: i32, b: i32) -> f32 {
+    ((b - a) as f32 * HOUR / 60. - 2.).max(6.)
+}
+struct Preview(MeetingDrag, Pixels);
 impl Render for Preview {
     fn render(&mut self, w: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let (a, b) = self.0.interval(w.mouse_position().y);
-        div()
-            .bg(c(pal::ACCENT))
-            .rounded(px(7.))
-            .px(px(10.))
-            .py(px(6.))
-            .child(text(&format!("{}–{}", clock(a), clock(b)), 13., pal::CARD))
+        let mouse = w.mouse_position().y;
+        let (a, b) = self.0.interval(mouse);
+        let width = self.0.width.get().max(px(12.));
+        let height = card_height(a, b);
+        let label = format!("{}–{}", clock(a), clock(b));
+        // GPUI anchors the drag to the grip. Offset to the same snapped top as the drop.
+        let top = self.0.track.get() + px(a as f32 * HOUR / 60. + 1.) - mouse + self.1;
+        div().relative().w(width).h(px(height)).child(
+            v_flex()
+                .absolute()
+                .top(top)
+                .left_0()
+                .w(width)
+                .h(px(height))
+                .bg(appearance::solid(pal::ACCENT))
+                .rounded(px(6.))
+                .shadow_md()
+                .overflow_hidden()
+                .px(px(5.))
+                .pt(px(if height >= 34. { 3. } else { 0. }))
+                .when(height >= 34., |d| {
+                    d.child(
+                        text(&self.0.title, 12., pal::CARD)
+                            .font_weight(FontWeight::BOLD)
+                            .line_height(px(15.))
+                            .truncate(),
+                    )
+                })
+                .child(
+                    text(&label, if width < px(90.) { 10. } else { 12. }, pal::CARD)
+                        .line_height(px(height.min(15.)))
+                        .truncate(),
+                ),
+        )
     }
 }
 pub(super) fn draggable(
@@ -287,7 +319,7 @@ pub(super) fn draggable(
     height: f32,
     key: &str,
 ) -> Stateful<Div> {
-    let grip = if height < 25. { 3. } else { 5. };
+    let grip = (height / 4.).clamp(1., 5.);
     for edge in [Edge::Start, Edge::End] {
         let mut d = data.clone();
         d.edge = edge;
@@ -306,22 +338,34 @@ pub(super) fn draggable(
                 .h(px(grip))
                 .cursor(CursorStyle::ResizeUpDown)
                 .hover(|d| d.bg(c(pal::ACCENT).opacity(0.35)))
-                .on_drag(d, move |d, off, w, cx| ghost(d, off.y + px(top), w, cx)),
+                .on_drag(d, move |d, off, w, cx| ghost(d, off.y, px(top), w, cx)),
         );
     }
-    card.on_drag(data, |d, off, w, cx| ghost(d, off.y, w, cx))
+    card.on_drag(data, |d, off, w, cx| ghost(d, off.y, px(0.), w, cx))
 }
-fn ghost(d: &MeetingDrag, off: Pixels, w: &mut Window, cx: &mut App) -> Entity<Preview> {
-    d.offset.set(off + px(1.));
+fn ghost(
+    d: &MeetingDrag,
+    off: Pixels,
+    grip: Pixels,
+    w: &mut Window,
+    cx: &mut App,
+) -> Entity<Preview> {
+    d.offset.set(off + grip + px(1.));
     d.track
         .set(w.mouse_position().y - d.offset.get() - px(d.start as f32 * HOUR / 60.));
-    cx.new(|_| Preview(d.clone()))
+    cx.new(|_| Preview(d.clone(), off))
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     #[::core::prelude::v1::test]
     fn move_resize_and_cancel() {
+        for minutes in [15, 30, 45, 60, 90, 120] {
+            assert_eq!(
+                card_height(600, 600 + minutes) + 2.,
+                HOUR * minutes as f32 / 60.
+            );
+        }
         let mut row = dsl::Component {
             id: "v".into(),
             level: "series".into(),

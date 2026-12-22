@@ -158,89 +158,70 @@ impl Desk {
                 });
             actions = actions.child(gear);
         }
-        let desk = cx.weak_entity();
         let list = self.full_agenda && planner;
-        let mut views = doc
-            .tabs
-            .iter()
-            .map(|tab| {
-                (
-                    tab.id.clone(),
-                    tab.title.clone(),
-                    !list && tab.id == doc.active_tab,
-                )
-            })
-            .collect::<Vec<_>>();
-        views.push((String::new(), "Список".to_owned(), list));
-        let active = views
-            .iter()
-            .find(|row| row.2)
-            .map(|row| s(&row.1))
-            .unwrap_or_else(|| s("Вид"));
         let week = doc
             .tabs
             .iter()
             .find(|t| t.id.starts_with("calendar:seven") || t.id.starts_with("calendar:week"))
             .map(|t| t.id.clone());
-        let tabs = Button::new("calendar-mode")
-            .label(active)
-            .outline()
-            .w(px(160.))
-            .small()
-            .icon(Icon::default().path("icons/chevron-down.svg").size(px(14.)))
-            .accessibility_label("Вид календаря")
-            .disabled(self.busy)
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
-                for (id, title, selected) in &views {
-                    let symbol = match id.split('~').next().unwrap_or_default() {
-                        "calendar:day" => "icons/calendar-1.svg",
-                        "calendar:three" => "icons/columns-3.svg",
-                        "calendar:work" => "icons/calendar-range.svg",
-                        "calendar:month" => "icons/calendar-days.svg",
-                        "calendar:year" => "icons/grid-3x3.svg",
-                        "" => "icons/list.svg",
-                        _ => "icons/calendar.svg",
-                    };
-                    if id.is_empty() {
-                        menu = menu.item(PopupMenuItem::separator());
-                    }
-                    let (id, title, selected, desk, week) = (
-                        id.clone(),
-                        title.clone(),
-                        *selected,
-                        desk.clone(),
-                        week.clone(),
-                    );
-                    menu = menu.item(
-                        PopupMenuItem::element(move |_, _| {
-                            h_flex()
-                                .gap(px(8.))
-                                .items_center()
-                                .child(div().w(px(14.)).when(selected, |d| {
-                                    d.child(Icon::default().path("icons/check.svg").size(px(14.)))
-                                }))
-                                .child(Icon::default().path(symbol).size(px(16.)))
-                                .child(text(&title, 13., pal::TEXT))
-                        })
-                        .on_click(move |_, _, cx| {
-                            let _ = desk.update(cx, |this, cx| {
-                                if selected {
-                                    return;
-                                }
-                                this.full_agenda = id.is_empty();
-                                if !id.is_empty() {
-                                    this.navigate(id.clone(), cx)
-                                } else if !planner && let Some(target) = week.clone() {
-                                    this.navigate(target, cx)
-                                } else {
-                                    cx.notify()
-                                }
-                            });
-                        }),
-                    );
-                }
-                menu
-            });
+        // Keep all modes in one control. Only the complete group can wrap.
+        let mut tabs = h_flex()
+            .flex_none()
+            .items_center()
+            .p(px(2.))
+            .border_1()
+            .border_color(c(pal::BORDER))
+            .rounded(px(7.))
+            .bg(c(pal::CARD));
+        let modes = doc
+            .tabs
+            .iter()
+            .filter(|t| !t.id.starts_with("calendar:three"))
+            .map(|t| {
+                (
+                    t.id.as_str(),
+                    t.title.as_str(),
+                    !list && t.id == doc.active_tab,
+                )
+            })
+            .chain(std::iter::once(("", "Список", list)));
+        for (index, (id, title, selected)) in modes.enumerate() {
+            let id = id.to_owned();
+            let week = week.clone();
+            tabs = tabs.child(
+                div()
+                    .id(("period-tab", index))
+                    .flex_none()
+                    .px(px(8.))
+                    .h(px(27.))
+                    .flex()
+                    .items_center()
+                    .rounded(px(5.))
+                    .when(selected, |d| d.bg(c(pal::ACCENT_BG)))
+                    .when(!selected && !self.busy, |d| {
+                        d.cursor_pointer().hover(|d| d.bg(c(pal::SURFACE)))
+                    })
+                    .child(
+                        text(title, 13., if selected { pal::ACCENT } else { pal::TEXT })
+                            .whitespace_nowrap()
+                            .font_weight(FontWeight::MEDIUM),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.busy || selected {
+                            return;
+                        }
+                        this.schedule_state.clear_choice();
+                        this.full_agenda = id.is_empty();
+                        if !id.is_empty() {
+                            this.navigate(id.clone(), cx)
+                        } else if !planner && let Some(target) = week.clone() {
+                            this.navigate(target, cx)
+                        } else {
+                            cx.notify()
+                        }
+                    })),
+            );
+        }
         h_flex()
             .w_full()
             .items_center()
@@ -248,7 +229,7 @@ impl Desk {
             .gap(px(8.))
             .child(dates)
             .when(!doc.tabs.is_empty(), |r| r.child(tabs))
-            .child(div().flex_1())
+            .child(self.calendar_status(nav))
             .child(actions)
             .into_any_element()
     }
@@ -345,7 +326,7 @@ impl Desk {
                         .flex()
                         .justify_center()
                         .items_center()
-                        .when(today, |el| el.bg(c(pal::ACCENT)))
+                        .when(today, |el| el.bg(appearance::solid(pal::ACCENT)))
                         .when(!today && day.level == "selected", |el| {
                             el.bg(c(pal::ACCENT_BG))
                         })
@@ -573,7 +554,7 @@ impl Desk {
                                 .items_center()
                                 .justify_center()
                                 .rounded_full()
-                                .when(today, |d| d.bg(c(pal::ACCENT)))
+                                .when(today, |d| d.bg(appearance::solid(pal::ACCENT)))
                                 .child(
                                     text(
                                         &day.text,
@@ -611,7 +592,7 @@ impl Desk {
                                 .mx_auto()
                                 .w(px(10.))
                                 .h(px(2.))
-                                .bg(c(pal::ACCENT))
+                                .bg(appearance::solid(pal::ACCENT))
                                 .rounded_full(),
                         );
                     }
@@ -634,12 +615,18 @@ impl Desk {
                             .child(text(&event.title, 12., pal::TEXT).truncate());
                         if let Some(action) = event.actions.first().cloned() {
                             let name = format!("{} · {}", event.text, event.title);
+                            let item = event.clone();
+                            let date = day.id.clone();
                             block = block
                                 .cursor_pointer()
                                 .hover(|d| d.bg(c(pal::SURFACE)))
                                 .tooltip(move |win, cx| Tooltip::new(name.clone()).build(win, cx))
                                 .on_click(cx.listener(move |this, _, win, cx| {
-                                    this.run(action.clone(), HashMap::new(), false, win, cx)
+                                    if action.target.starts_with("calendar:event~") && !mini {
+                                        this.select_meeting(item.clone(), date.clone(), cx)
+                                    } else {
+                                        this.run(action.clone(), HashMap::new(), false, win, cx)
+                                    }
                                 }));
                         }
                         cell = cell.child(block);

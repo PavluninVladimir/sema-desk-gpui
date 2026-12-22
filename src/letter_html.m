@@ -1,5 +1,40 @@
 #import <AppKit/AppKit.h>
 #import <WebKit/WebKit.h>
+#import <QuartzCore/QuartzCore.h>
+
+// WebKit is an AppKit subview above the GPUI surface. Exclude only the
+// floating panel, leaving the rest of the document interactive.
+@interface DeskLetterClip : NSView
+@property(nonatomic) NSRect panel;
+@property(nonatomic) NSSize maskedSize;
+@end
+@implementation DeskLetterClip
+- (NSView *)hitTest:(NSPoint)p {
+    if (NSPointInRect([self convertPoint:p fromView:self.superview],self.panel)) return nil;
+    return [super hitTest:p];
+}
+- (void)excludePanel:(NSRect)rect {
+    if (NSEqualRects(self.panel,rect) && NSEqualSizes(self.maskedSize,self.bounds.size)) return;
+    self.panel=rect;
+    self.maskedSize=self.bounds.size;
+    [CATransaction begin];
+    [CATransaction setDisableActions:YES];
+    if (!NSIntersectsRect(self.bounds,rect)) {
+        self.layer.mask=nil;
+    } else {
+        CAShapeLayer *mask=[CAShapeLayer layer];
+        mask.frame=self.bounds;
+        mask.fillRule=kCAFillRuleEvenOdd;
+        CGMutablePathRef path=CGPathCreateMutable();
+        CGPathAddRect(path,NULL,self.bounds);
+        CGPathAddRoundedRect(path,NULL,rect,15,15);
+        mask.path=path;
+        CGPathRelease(path);
+        self.layer.mask=mask;
+    }
+    [CATransaction commit];
+}
+@end
 
 // Only the initial, locally constructed document may navigate. The server
 // turns links into inert fragments so WebKit never sees a remote resource.
@@ -98,6 +133,10 @@ void desk_letter_load(void *ptr, const uint8_t *bytes, size_t count) {
         // Center the whole newsletter panel, not just the text in it.
         // Explicit margins in the message still win over these defaults.
         @":where(center,[align=center],[style*='text-align:center;'])>:where(table,div,section,article){margin-inline:auto}"
+        // Fallback for centered, fixed-size newsletter cards whose author
+        // supplied gutters only through Outlook-specific layout. The
+        // zero-specificity rule yields to the original padding and classes.
+        @":where(:is(center,[align=center],[style*='text-align:center;'])>table[style*='width:min('][style*='background-color:']:is([cellpadding='0'],:not([cellpadding]))>tbody>tr>td:only-child:not(:has(table)):has(p,h1,h2,h3,strong,img,[aria-hidden=true])){padding:clamp(10px,4%,20px)}"
         // Desktop newsletter columns often retain the original width on a
         // nested table even when its neighbouring image was suppressed.
         @"tr[data-desk-columns]>td:only-child,tr[data-desk-columns]>td:only-child :is(table,div){width:100%!important;max-width:100%!important}"
@@ -130,10 +169,12 @@ void desk_letter_update(void *ptr, const uint8_t *bytes, size_t count) {
     NSString *fragment = [[NSString alloc] initWithBytes:bytes length:count encoding:NSUTF8StringEncoding];
     if (!fragment) return;
     NSUInteger revision = ++web.revision;
-    [web callAsyncJavaScript:@"const y=window.scrollY,x=window.scrollX;"
+    [web callAsyncJavaScript:@"const token=Symbol();window.deskPendingSwap=token;"
         @"const range=document.createRange();range.selectNodeContents(document.body);"
         @"const next=range.createContextualFragment(fragment);"
-        @"document.body.replaceChildren(next);window.scrollTo(x,y);"
+        @"await Promise.all(Array.from(next.querySelectorAll('img'),i=>i.decode().catch(()=>{})));"
+        @"if(window.deskPendingSwap!==token)return;"
+        @"const y=window.scrollY,x=window.scrollX;document.body.replaceChildren(next);window.scrollTo(x,y);"
         arguments:@{@"fragment":fragment} inFrame:nil inContentWorld:WKContentWorld.defaultClientWorld
         completionHandler:^(id result, NSError *error) {
             if (error && web.revision == revision && web.navigationDelegate)
@@ -144,14 +185,14 @@ void desk_letter_update(void *ptr, const uint8_t *bytes, size_t count) {
 int desk_letter_state(void *ptr) {
     return (int)((__bridge DeskLetterView *)ptr).loadState;
 }
-void desk_letter_frame(void *ptr,void *native,double x,double y,double width,double height,double dx,double dy,double fullWidth,double fullHeight) {
+void desk_letter_frame(void *ptr,void *native,double x,double y,double width,double height,double dx,double dy,double fullWidth,double fullHeight,const double *panel) {
     DeskLetterView *web = (__bridge DeskLetterView *)ptr;
     NSView *parent = (__bridge NSView *)native;
     if (!parent || width <= 0 || height <= 0 || web.loadState < 0) {web.superview.hidden = YES; web.hidden = YES; return;}
     // Clip the viewport without resizing the HTML document while its parent scrolls.
-    NSView *clip = web.superview;
+    DeskLetterClip *clip = (DeskLetterClip *)web.superview;
     if (!clip) {
-        clip = [[NSView alloc] initWithFrame:NSZeroRect];
+        clip = [[DeskLetterClip alloc] initWithFrame:NSZeroRect];
         clip.wantsLayer = YES;
         clip.layer.masksToBounds = YES;
         [clip addSubview:web];
@@ -159,6 +200,11 @@ void desk_letter_frame(void *ptr,void *native,double x,double y,double width,dou
     if (clip.superview != parent) { [clip removeFromSuperview]; [parent addSubview:clip]; }
     NSRect frame = NSMakeRect(x,parent.isFlipped ? y : NSHeight(parent.bounds)-y-height,width,height);
     if (!NSEqualRects(frame,clip.frame)) clip.frame = frame;
+    NSRect hole=NSZeroRect;
+    if (panel && panel[2]>0 && panel[3]>0) {
+        hole=NSMakeRect(panel[0]-x,height-(panel[1]-y)-panel[3],panel[2],panel[3]);
+    }
+    [clip excludePanel:hole];
     NSRect page = NSMakeRect(-dx,height-fullHeight+dy,fullWidth,fullHeight);
     if (!NSEqualRects(page,web.frame)) web.frame = page;
     clip.hidden = web.hidden = web.loadState != 1;

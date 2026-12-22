@@ -127,7 +127,7 @@ fn isolated_restart() -> Result<()> {
         }
         if screen == "calendar" {
             ensure!(d.tabs.iter().map(|t| t.id.as_str()).eq([
-                "calendar:day", "calendar:three", "calendar:work", "calendar:seven",
+                "calendar:day", "calendar:work", "calendar:seven",
                 "calendar:month", "calendar:year",
             ]), "неполное меню календаря");
             ensure!(d.components.iter().any(|c| c.style=="calendar-hours" && c.children.len()==7),
