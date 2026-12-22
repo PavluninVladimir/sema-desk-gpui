@@ -198,6 +198,13 @@ fn list_edits(value: &str, sel: Range<usize>, numbers: bool) -> Vec<(Range<usize
     edits
 }
 impl Letter {
+    pub(super) fn prepend(&self, text: &str, win: &mut Window, cx: &mut Context<Desk>) {
+        self.input.update(cx, |state, cx| {
+            state.set_selected_range(0..0, cx);
+            state.replace(format!("{text}\n\n"), win, cx);
+            state.focus(win, cx);
+        });
+    }
     pub(super) fn values(&self, cx: &App) -> (String, String) {
         (
             self.input.read(cx).value().to_string(),

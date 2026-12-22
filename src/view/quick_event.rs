@@ -142,7 +142,7 @@ impl Desk {
                     .on_click(cx.listener(|this, _, _, cx| {
                         let Some(day) = this
                             .doc
-                            .as_ref()
+                            .as_deref()
                             .and_then(calendar::navigation)
                             .map(|nav| nav.id.clone())
                         else {

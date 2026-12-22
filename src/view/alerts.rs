@@ -83,7 +83,7 @@ impl Desk {
             return;
         }
         self.alerts.asking = true;
-        if let Some(doc) = self.doc.as_mut() {
+        if let Some(doc) = self.doc.as_mut().map(Arc::make_mut) {
             self.alerts.label(&mut doc.components);
         }
         cx.notify();
@@ -95,7 +95,7 @@ impl Desk {
                     this.save_alerts(true, cx);
                     return;
                 }
-                if let Some(doc) = this.doc.as_mut() {
+                if let Some(doc) = this.doc.as_mut().map(Arc::make_mut) {
                     this.alerts.label(&mut doc.components);
                 }
                 this.info=Some(match answer{
@@ -120,7 +120,7 @@ impl Desk {
         {
             Ok(()) => {
                 self.alerts.enabled = enabled;
-                if let Some(doc) = self.doc.as_mut() {
+                if let Some(doc) = self.doc.as_mut().map(Arc::make_mut) {
                     self.alerts.label(&mut doc.components);
                 }
                 self.info = Some(

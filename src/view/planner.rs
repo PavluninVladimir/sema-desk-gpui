@@ -1,6 +1,9 @@
 //! Desktop calendar. All navigation and events come from a single server document.
 use super::*;
 use gpui_kit::component::tooltip::Tooltip;
+#[path = "meeting_drag.rs"]
+mod meeting_drag;
+use meeting_drag::{MeetingDrag, swatch, theme_menu};
 const HOUR: f32 = 48.;
 const AXIS: f32 = 52.;
 
@@ -324,17 +327,30 @@ impl Desk {
         &self,
         e: &dsl::Component,
         key: String,
+        day: &str,
         height: f32,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (bg, ink, rule) = colors(&e.role);
         let mut block = v_flex()
-            .id(eid(key))
+            .id(eid(key.clone()))
+            .relative()
             .size_full()
+            .px(px(5.))
+            .when_some(swatch(&e.badge), |d, color| {
+                d.pr(px(15.)).child(
+                    div()
+                        .absolute()
+                        .top(px(6.))
+                        .right(px(5.))
+                        .size(px(8.))
+                        .rounded_full()
+                        .bg(c(color)),
+                )
+            })
             .min_w(px(0.))
             .overflow_hidden()
             .justify_center()
-            .px(px(5.))
             .rounded(px(6.))
             .bg(c(bg))
             .border_l_2()
@@ -352,7 +368,16 @@ impl Desk {
                 d.child(text(&e.text, 11., ink).line_height(px(14.)).truncate())
             });
         if let Some(a) = e.actions.first().cloned() {
-            let hint = format!("{} · {}", e.text, e.title);
+            let hint = format!(
+                "{} · {}\n{}Правая кнопка — цвет темы",
+                e.text,
+                e.title,
+                if e.level.is_empty() {
+                    ""
+                } else {
+                    "Перетащите встречу или потяните за край.\n"
+                }
+            );
             block = block
                 .cursor_pointer()
                 .hover(|d| d.border_1().border_color(c(rule)))
@@ -362,7 +387,10 @@ impl Desk {
                     this.run(a.clone(), HashMap::new(), false, w, cx)
                 }));
         }
-        block.into_any_element()
+        if let Some(data) = MeetingDrag::new(e, day) {
+            block = meeting_drag::draggable(block, data, height, &key);
+        }
+        theme_menu(block, e, cx)
     }
     fn schedule(&self, agenda: &dsl::Component, full: bool, cx: &mut Context<Self>) -> AnyElement {
         let mut list = v_flex().w_full().gap(px(18.)).p(px(16.));
@@ -415,6 +443,16 @@ impl Desk {
                 let (_, _, tint) = colors(&e.role);
                 let mut row = h_flex()
                     .id(eid(format!("appt-{i}-{j}")))
+                    .when_some(swatch(&e.badge), |d, color| {
+                        d.child(
+                            div()
+                                .flex_none()
+                                .size(px(8.))
+                                .mt(px(4.))
+                                .rounded_full()
+                                .bg(c(color)),
+                        )
+                    })
                     .gap(px(9.))
                     .items_start()
                     .py(px(7.))
@@ -444,7 +482,7 @@ impl Desk {
                             this.run(a.clone(), HashMap::new(), false, w, cx)
                         }))
                 }
-                group = group.child(row);
+                group = group.child(theme_menu(row, e, cx));
             }
             if d.children.is_empty() {
                 group = group.child(text("Нет событий", 13., pal::MUTED));
@@ -453,7 +491,7 @@ impl Desk {
                 if d.style == "today"
                     && let Some(now) = self
                         .doc
-                        .as_ref()
+                        .as_deref()
                         .and_then(calendar::navigation)
                         .and_then(|nav| calendar::minutes(&nav.meta))
                 {
@@ -592,12 +630,28 @@ impl Desk {
                 fixed = fixed.child(div().h(px(21.)).child(self.event_card(
                     e,
                     format!("allday-{i}-{j}"),
+                    &d.id,
                     21.,
                     cx,
                 )));
             }
             all = all.child(fixed);
-            let mut track = div().flex_1().min_w(px(0.)).relative();
+            let date = d.id.clone();
+            let mut track = div()
+                .id(eid(format!("track-{i}")))
+                .flex_1()
+                .min_w(px(0.))
+                .relative()
+                .on_drag_move::<MeetingDrag>(|ev, _, cx| {
+                    if ev.bounds.contains(&ev.event.position) {
+                        ev.drag(cx).track.set(ev.bounds.origin.y);
+                    }
+                })
+                .on_drop(cx.listener(move |this, drag: &MeetingDrag, w, cx| {
+                    if !this.busy {
+                        drag.confirm(&date, w, cx)
+                    }
+                }));
             for slot in layout(events) {
                 let height = ((slot.stop - slot.start) as f32 * HOUR / 60. - 2.).max(16.);
                 let top = (slot.start as f32 * HOUR / 60. + 1.).min(24. * HOUR - height);
@@ -612,6 +666,7 @@ impl Desk {
                         .child(self.event_card(
                             &events[slot.index],
                             format!("timed-{i}-{}", slot.index),
+                            &d.id,
                             height,
                             cx,
                         )),
@@ -764,8 +819,17 @@ impl Desk {
                     .border_b_1()
                     .border_color(c(pal::BORDER))
                     .child(self.calendar_bar(doc, nav, cx))
-                    .child(self.quick_bar(nav, cx)),
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().flex_1().min_w(px(0.)).child(self.quick_bar(nav, cx)))
+                            .child(self.assist_button("calendar", cx)),
+                    ),
             )
+            .when(self.assist.open, |d| {
+                d.child(self.assist_panel("calendar", cx))
+            })
             .children(self.bars(cx));
         if self.full_agenda {
             main = main.child(self.schedule(agenda, true, cx))
