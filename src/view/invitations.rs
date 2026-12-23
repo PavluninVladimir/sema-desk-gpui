@@ -1,4 +1,6 @@
 use super::*;
+pub(super) mod delivery;
+pub(super) mod timeline;
 
 fn visible(agenda: &dsl::Component, answered: bool) -> Vec<(&dsl::Component, &dsl::Component)> {
     let mut ids = HashSet::new();
@@ -60,7 +62,8 @@ impl Desk {
             self.inputs.insert(key.into(), field);
         }
         self.values
-            .insert("proposal/answer".into(), "Tentative".into());
+            .entry("proposal/answer".into())
+            .or_insert_with(|| "Tentative".into());
         cx.notify();
     }
     fn proposal_form(
@@ -133,12 +136,38 @@ impl Desk {
             );
         }
         form = form.child(text(&note, 11., pal::MUTED));
+        form.child(self.proposal_actions(
+            e,
+            target,
+            date,
+            start,
+            end,
+            valid && !old && !past,
+            true,
+            cx,
+        ))
+        .into_any_element()
+    }
+    fn proposal_actions(
+        &self,
+        e: &dsl::Component,
+        target: &str,
+        date: String,
+        start: String,
+        end: String,
+        valid: bool,
+        manual: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let span = format!("{start}–{end}");
+        let form = v_flex().w_full().gap(px(5.));
         let decline = self
             .values
             .get("proposal/answer")
             .is_some_and(|s| s == "Decline");
         let mut options = h_flex().gap(px(3.)).w_full();
-        for (op, label) in [("Tentative", "Возможно"), ("Decline", "Отклонить")] {
+        for (op, label) in [("Tentative", "Возможно приду"), ("Decline", "Не приду")]
+        {
             options = options.child(
                 Button::new(op)
                     .small()
@@ -184,28 +213,30 @@ impl Desk {
             confirm_ok: "Отправить предложение".into(),
             ..Default::default()
         };
-        form.child(text("Ответ на исходное время", 11., pal::MUTED))
+        form.child(text("Если встречу не перенесут", 12., pal::MUTED))
             .child(options)
             .child(
                 Button::new("submit-time")
                     .primary()
                     .small()
-                    .label("Предложить")
-                    .disabled(self.busy || !valid || old || past)
+                    .label(format!("Предложить {start}"))
+                    .disabled(self.busy || !valid)
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.run(action.clone(), params.clone(), false, w, cx)
                     })),
             )
-            .child(
-                Button::new("cancel-time")
-                    .small()
-                    .ghost()
-                    .label("Отмена")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.proposed_invitation = None;
-                        cx.notify()
-                    })),
-            )
+            .when(manual, |d| {
+                d.child(
+                    Button::new("cancel-time")
+                        .small()
+                        .ghost()
+                        .label("Отмена")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.proposed_invitation = None;
+                            cx.notify()
+                        })),
+                )
+            })
             .into_any_element()
     }
     pub(super) fn invitation_switch(
@@ -214,7 +245,11 @@ impl Desk {
         notices: usize,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let pending = visible(agenda, false).len() + notices;
+        let pending = visible(agenda, false)
+            .iter()
+            .filter(|(_, e)| !self.replies.contains(e))
+            .count()
+            + notices;
         let mut group = h_flex()
             .gap(px(2.))
             .p(px(3.))
@@ -251,6 +286,11 @@ impl Desk {
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if this.invitation_tab.is_some() != inbox {
                         this.invitation_tab = inbox.then_some(false);
+                        if inbox {
+                            this.focus_invitation(false, cx);
+                        } else {
+                            this.schedule_state.clear_choice();
+                        }
                     }
                     if inbox && let Some(old) = &this.calendar_menu {
                         this.navigate(old.screen.clone(), cx)
@@ -293,12 +333,48 @@ impl Desk {
                     .when(tab == answered, |b| b.bg(c(pal::SURFACE)))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.invitation_tab = Some(tab);
+                        this.focus_invitation(tab, cx);
                         cx.notify()
                     })),
             );
         }
-        let rows = visible(agenda, answered);
-        let mut panel = v_flex().w_full().gap(px(12.)).child(tabs);
+        let receipts = if answered {
+            self.replies.confirmations(agenda, &self.hidden_calendars)
+        } else {
+            Vec::new()
+        };
+        let mut rows = visible(agenda, answered);
+        rows.retain(|(_, e)| !self.replies.contains(e));
+        let active = rows
+            .iter()
+            .position(|(_, e)| self.schedule_state.selected(e))
+            .unwrap_or(0);
+        if active > 0 {
+            let selected = rows.remove(active);
+            rows.insert(0, selected);
+        }
+        let mut panel = v_flex()
+            .w_full()
+            .gap(px(10.))
+            .child(
+                h_flex()
+                    .justify_between()
+                    .child(text("Приглашения", 17., pal::TEXT).font_weight(FontWeight::SEMIBOLD))
+                    .child(text(
+                        &format!(
+                            "{}",
+                            rows.len()
+                                + if answered {
+                                    receipts.len()
+                                } else {
+                                    notices.len()
+                                }
+                        ),
+                        13.,
+                        pal::MUTED,
+                    )),
+            )
+            .child(tabs);
         if !answered {
             for event in notices {
                 let Some(action) = event.actions.first().cloned() else {
@@ -341,7 +417,7 @@ impl Desk {
                 );
             }
         }
-        if rows.is_empty() && (answered || notices.is_empty()) {
+        if rows.is_empty() && receipts.is_empty() && (answered || notices.is_empty()) {
             panel = panel.child(text(
                 if answered {
                     "За этот период ответов нет"
@@ -352,7 +428,8 @@ impl Desk {
                 pal::MUTED,
             ));
         }
-        for (day, e) in rows {
+        for (index, (day, e)) in rows.into_iter().enumerate() {
+            let expanded = index == 0;
             let Some(id) = e
                 .actions
                 .first()
@@ -370,31 +447,51 @@ impl Desk {
             };
             let mut card = v_flex()
                 .w_full()
-                .pl(px(8.))
-                .gap(px(5.))
-                .pb(px(10.))
-                .border_l_2()
-                .border_color(c(if answered { pal::BORDER } else { pal::ACCENT }))
+                .p(px(12.))
+                .gap(px(7.))
+                .rounded(px(13.))
+                .border_1()
+                .border_color(c(pal::BORDER))
+                .when(expanded, |d| d.bg(c(pal::CARD)))
                 .child(
                     v_flex()
                         .id(eid(format!("invite-{}", e.id)))
                         .cursor_pointer()
                         .child(
-                            text(&e.title, 13., pal::TEXT)
+                            text(&e.title, if expanded { 16. } else { 13. }, pal::TEXT)
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .line_clamp(3),
                         )
-                        .child(text(sender, 12., pal::MUTED).line_clamp(2))
-                        .child(text(
-                            &format!("{} · {}", calendar_sync::when(&date), e.text),
-                            11.,
-                            pal::TEXT,
-                        ))
+                        .when(expanded, |d| {
+                            d.child(text(sender, 12., pal::MUTED).line_clamp(2))
+                        })
+                        .when(
+                            !expanded
+                                || local
+                                || !e.text.contains('–')
+                                || e.text.ends_with("24:00"),
+                            |d| {
+                                d.child(text(
+                                    &format!("{} · {}", calendar_sync::when(&date), e.text),
+                                    11.,
+                                    pal::TEXT,
+                                ))
+                            },
+                        )
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.select_meeting(item.clone(), date.clone(), cx)
                         })),
                 );
-            if let Some(other) = conflict(day, e) {
+            let editable = !local && e.text.contains('–') && !e.text.ends_with("24:00");
+            let mut moved = false;
+            if expanded
+                && editable
+                && self.proposed_invitation.as_ref() != Some(&e.id)
+                && let Some((bar, changed)) = self.timeline(agenda, day, e, id, cx)
+            {
+                card = card.child(bar);
+                moved = changed;
+            } else if let Some(other) = conflict(day, e) {
                 card = card.child(
                     text(&format!("Пересекается с «{other}»"), 11., pal::ALERT).line_clamp(3),
                 );
@@ -420,7 +517,10 @@ impl Desk {
                     pal::ACCENT,
                 ));
             }
-            let editable = !local && e.text.contains('–') && !e.text.ends_with("24:00");
+            if !expanded {
+                panel = panel.child(card);
+                continue;
+            }
             if editable
                 && self.proposed_invitation.as_ref() == Some(&e.id)
                 && self.dates.contains_key("proposal/date")
@@ -428,97 +528,119 @@ impl Desk {
                 panel = panel.child(card.child(self.proposal_form(agenda, e, id, cx)));
                 continue;
             }
-            for series in [false, true] {
-                if series && (local || e.layout != "occurrence") {
-                    continue;
-                }
-                if e.subtitle == "series" {
-                    card = card.child(text(
-                        if series {
-                            "Вся серия"
-                        } else {
-                            "Эта встреча"
-                        },
-                        11.,
-                        pal::MUTED,
-                    ));
-                }
-                let mut actions = h_flex().w_full().gap(px(3.));
-                for (answer, title, personal) in [
-                    ("Decline", "Отклонить", "Не пойду"),
-                    ("Tentative", "Возможно", "Возможно"),
-                    ("Accept", "Принять", "Пойду"),
-                ] {
-                    if answer == e.tint {
+            if !moved {
+                for series in [false, true] {
+                    if series && (local || e.layout != "occurrence") {
                         continue;
                     }
-                    let label = if local { personal } else { title };
-                    let mut a = dsl::Action {
-                        action: "desk_invitation_reply".into(),
-                        target: id.into(),
-                        label: label.into(),
-                        ..Default::default()
-                    };
-                    if !local && (series || answer == "Decline") {
-                        a.confirm = format!(
-                            "{} «{}»{}? Организатор получит ответ.",
-                            title,
-                            e.title,
+                    if e.subtitle == "series" {
+                        card = card.child(text(
                             if series {
-                                " для всей серии".to_owned()
+                                "Вся серия"
                             } else {
-                                format!(" · {} {}", calendar_sync::when(&day.id), e.text)
-                            }
-                        );
-                        a.confirm_ok = "Отправить ответ".into();
+                                "Эта встреча"
+                            },
+                            11.,
+                            pal::MUTED,
+                        ));
                     }
-                    let params = HashMap::from([
-                        ("version".to_owned(), e.id.clone()),
-                        ("answer".into(), answer.into()),
-                        (
-                            "delivery".into(),
-                            if local { "local" } else { "send" }.into(),
-                        ),
-                        (
-                            "scope".into(),
-                            if series { "series" } else { "single" }.into(),
-                        ),
-                        ("confirmed".into(), "true".into()),
-                    ]);
-                    actions = actions.child(
-                        h_flex()
-                            .id(eid(format!("inv-{}-{answer}-{series}", e.id)))
-                            .flex_1()
-                            .min_w(px(0.))
-                            .justify_center()
-                            .items_center()
-                            .h(px(26.))
-                            .border_1()
-                            .border_color(c(pal::BORDER))
-                            .rounded(px(6.))
-                            .bg(c(pal::CARD))
-                            .child(text(label, 10.5, pal::TEXT).whitespace_nowrap())
-                            .when(self.busy, |d| d.opacity(0.55))
-                            .when(!self.busy, |d| {
-                                d.cursor_pointer().hover(|d| d.bg(c(pal::SURFACE)))
-                            })
-                            .on_click(cx.listener(move |this, _, w, cx| {
-                                if !this.busy {
-                                    this.run(a.clone(), params.clone(), false, w, cx)
+                    let mut actions = h_flex().w_full().gap(px(3.));
+                    for (answer, title, personal) in [
+                        ("Accept", "Принять", "Пойду"),
+                        ("Tentative", "Возможно", "Возможно"),
+                        ("Decline", "Отклонить", "Не пойду"),
+                    ] {
+                        if answer == e.tint {
+                            continue;
+                        }
+                        let label = if local { personal } else { title };
+                        let primary = answer == "Accept" && !local;
+                        let mut a = dsl::Action {
+                            action: "desk_invitation_reply".into(),
+                            target: id.into(),
+                            label: label.into(),
+                            ..Default::default()
+                        };
+                        if !local && (series || answer == "Decline") {
+                            a.confirm = format!(
+                                "{} «{}»{}? Организатор получит ответ.",
+                                title,
+                                e.title,
+                                if series {
+                                    " для всей серии".to_owned()
+                                } else {
+                                    format!(" · {} {}", calendar_sync::when(&day.id), e.text)
                                 }
-                            })),
-                    );
+                            );
+                            a.confirm_ok = "Отправить ответ".into();
+                        }
+                        let params = HashMap::from([
+                            ("version".to_owned(), e.id.clone()),
+                            ("answer".into(), answer.into()),
+                            (
+                                "delivery".into(),
+                                if local { "local" } else { "send" }.into(),
+                            ),
+                            (
+                                "scope".into(),
+                                if series { "series" } else { "single" }.into(),
+                            ),
+                            ("confirmed".into(), "true".into()),
+                        ]);
+                        actions = actions.child(
+                            h_flex()
+                                .id(eid(format!("inv-{}-{answer}-{series}", e.id)))
+                                .flex_1()
+                                .min_w(px(0.))
+                                .justify_center()
+                                .items_center()
+                                .h(px(31.))
+                                .border_1()
+                                .border_color(c(pal::BORDER))
+                                .rounded(px(6.))
+                                .bg(if primary {
+                                    appearance::solid(pal::ACCENT)
+                                } else {
+                                    c(pal::CARD)
+                                })
+                                .child(
+                                    text(label, 11.5, pal::TEXT)
+                                        .when(primary, |d| d.text_color(rgb(0xffffff)))
+                                        .whitespace_nowrap(),
+                                )
+                                .when(self.busy, |d| d.opacity(0.55))
+                                .when(!self.busy, |d| {
+                                    d.cursor_pointer().hover(|d| d.opacity(0.82))
+                                })
+                                .on_click(cx.listener(move |this, _, w, cx| {
+                                    if !this.busy {
+                                        this.run(a.clone(), params.clone(), false, w, cx)
+                                    }
+                                })),
+                        );
+                    }
+                    card = card.child(actions);
                 }
-                card = card.child(actions);
             }
             if editable {
-                let (event, date) = (e.clone(), day.id.clone());
+                let (mut event, mut date) = (e.clone(), day.id.clone());
+                if moved && let Some(shift) = &self.schedule_state.shift {
+                    (date, event.text) = shift.fields();
+                }
                 card = card.child(
                     Button::new(eid(format!("suggest-{}", e.id)))
                         .small()
                         .ghost()
                         .w_full()
-                        .child(text("Предложить другое время", 11., pal::ACCENT))
+                        .child(text(
+                            if moved {
+                                "Указать время вручную"
+                            } else {
+                                "Предложить другое время"
+                            },
+                            12.,
+                            pal::ACCENT,
+                        ))
                         .disabled(self.busy)
                         .on_click(cx.listener(move |this, _, w, cx| {
                             this.start_proposal(&event, &date, w, cx)
@@ -527,7 +649,7 @@ impl Desk {
             }
             panel = panel.child(card);
         }
-        panel.into_any_element()
+        panel.children(receipts).into_any_element()
     }
 }
 #[cfg(test)]
