@@ -1467,6 +1467,7 @@ impl Desk {
                                 if form=="mail-editor" && matches!(f.name.as_str(),"to"|"cc"|"bcc"){
                                     cx.observe(&e,|_,_,cx|cx.notify()).detach();
                                 }
+                                desk.watch_people(&key, &e, cx);
                                 desk.inputs.insert(key, e);
                             }
                         } else if f.kind == "checks" {
@@ -2827,12 +2828,13 @@ impl Desk {
         let event=form=="calendar-event";
         let rows = event || form_in_rows(&comp.style, self.centre_open, self.centre_search.is_some());
         let show_more = self.more.contains(&form);
-        let hidden = comp.fields.iter().filter(|f| f.more).count();
+        let hidden_field = |f:&dsl::Field| f.more && !(event && matches!(f.name.as_str(),"attendees"|"notify"));
+        let hidden = comp.fields.iter().filter(|f| hidden_field(f)).count();
         let mut col = v_flex().gap(px(12.));
         if !comp.title.is_empty() {
             col = col.child(text(&comp.title, 13., pal::TEXT).font_weight(FontWeight::SEMIBOLD));
         }
-        for f in comp.fields.iter().filter(|f| !f.more || show_more) {
+        for f in comp.fields.iter().filter(|f| !hidden_field(f) || show_more) {
             if form == "connect"
                 && matches!(f.name.as_str(), "provider_label" | "base_url" | "custom_model")
                 && self.values.get("connect/provider").map(String::as_str) != Some("Свой адрес")
@@ -2847,6 +2849,14 @@ impl Desk {
                 }
             }
             let control = self.control(&form, f, cx);
+            if event && f.kind=="toggle" {
+                col=col.child(h_flex().gap(px(12.)).items_center().border_b_1().border_color(c(pal::SUBTLE)).pb(px(10.))
+                    .child(control).child(text(&f.label,13.,pal::TEXT).min_w(px(0.)).flex_1()));
+                continue;
+            }
+            let control = if event && f.name=="attendees" {
+                v_flex().gap(px(4.)).max_w(px(420.)).child(control).children(self.people_menu("calendar-event/attendees",cx)).into_any_element()
+            } else {control};
             let label = v_flex()
                 .gap(px(2.))
                 .child(h_flex().items_center().gap(px(7.))
