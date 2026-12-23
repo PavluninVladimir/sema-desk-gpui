@@ -8,11 +8,13 @@
 mod appearance;
 mod mcp_control;
 mod roles;
+mod model_picker;
 mod attachments;
 mod assistance;
 mod calendar;
 mod planner;
 mod calendar_sync;
+mod invitations;
 mod annual;
 mod quick_event;
 mod event_fields;
@@ -33,6 +35,7 @@ mod signatures;
 mod mail_parts;
 mod reader;
 mod selection;
+mod mark_read;
 mod dock;
 use crate::api::{ActionRequest, Client, Fetched};
 use crate::dsl;
@@ -199,6 +202,11 @@ pub struct Desk {
     sender: sender::State,
     mail_return: mail_return::MailReturn,
     mail_expanded: bool,
+    invitation_tab: Option<bool>,
+    proposed_invitation: Option<String>,
+    calendar_menu: Option<Arc<dsl::Document>>,
+    read_request: Option<String>,
+    marking_read: HashSet<String>,
     sidebar_visible: bool,
     alerts: alerts::Alerts,
     agenda: agenda::Agenda,
@@ -538,6 +546,11 @@ impl Desk {
             history: Default::default(),
             sender: Default::default(),
             mail_return: Default::default(),
+            invitation_tab: None,
+            proposed_invitation: None,
+            calendar_menu: None,
+            read_request: None,
+            marking_read: Default::default(),
             sidebar_visible: rail::initial(),
             alerts: alerts::Alerts::load(),
             agenda: Default::default(),
@@ -704,6 +717,7 @@ impl Desk {
     // ── переходы и действия ────────────────────────────────────────────
 
     fn forget_screen_state(&mut self) {
+        self.proposed_invitation=None;
         self.assist.clear();
         self.inputs.clear();
         self.areas.clear();
@@ -784,7 +798,7 @@ impl Desk {
                     target.update(cx, |desk, cx| desk.navigate("settings".into(), cx));
                 })));
         }
-        top = top.child(self.theme_picker(cx)).child(Button::new("centre-close").label("Закрыть")
+        top = top.child(Button::new("centre-close").label("Закрыть")
             .on_click(cx.listener(|this, _, win, cx| this.hide_centre(win, cx))));
         v_flex().h_full().min_w(px(0.)).border_l_1().border_color(c(pal::BORDER))
             .bg(c(pal::BG)).child(top).child(div().flex_1().min_h(px(0.)).child(panel.clone()))
@@ -845,6 +859,7 @@ impl Desk {
         self.dock.active=None;
         self.agenda.origin=None;
         let screen = self.mail_return.navigate(&self.screen, screen);
+        self.read_request = (screen.starts_with("mail-client:letter~") && self.screen != screen).then(||screen.clone());
         let memory = screen.split([':', '~', '@']).next() == Some("memory");
         if memory && self.screen.starts_with("tasks:personal") {
             self.wiki_return = Some(self.screen.clone());
@@ -919,6 +934,11 @@ impl Desk {
         if !self.dock.embedded {
             self.alerts.update(&mut doc);
         }
+        if built.starts_with("calendar:colors~") || built.starts_with("calendar:hours~") {
+            if let Some(old)=self.doc.as_ref().filter(|d|calendar::navigation(d).is_some()){
+                self.calendar_menu=Some(old.clone());
+            }
+        } else {self.calendar_menu=None;}
         if !self.dock.embedded {dock::panel(&mut doc,&built,self.doc.as_deref());}
         self.history.applied(&mut doc, self.doc.as_deref(), &built);
         self.fill_quick_entry(&built,&mut doc);
@@ -1188,6 +1208,7 @@ impl Desk {
         // При ручном возврате исходной цифры нужна новая сверка и без записи сервера.
         self.etag = if self.draft_notice.is_some() { None } else { tag };
         self.apply(doc, asked);
+        self.acknowledge_letter(cx);
         self.refresh_sender(cx);
     }
 
@@ -1286,6 +1307,11 @@ impl Desk {
         self.error = None;
         cx.notify();
         let current = self.screen.clone();
+        let invitation_notice = (req.action=="desk_invitation_reply").then(||{
+            if req.params.contains_key("start") {"Ответ с предложением другого времени отправлен организатору."}
+            else if req.params.get("delivery").is_some_and(|s|s=="local") {"Отметка сохранена только в вашем календаре."}
+            else {"Ответ отправлен организатору."}
+        });
         let draft = req.params.keys().any(|k| k.starts_with("_rev.")).then(|| req.params.clone());
         let files = if matches!(req.action.as_str(), "mail_draft_save" | "mail_draft_send") {
             self.attachments.clone()
@@ -1326,7 +1352,9 @@ impl Desk {
                         }
                         this.etag = None;
                         if this.dock.embedded && a.action=="mail_draft_delete" {this.dock.closed=true;}
+                        this.proposed_invitation=None;
                         this.apply(doc, current);
+                        if let Some(msg) = invitation_notice {this.info=Some(msg.into());}
                         this.refresh_sender(cx);
                         this.await_images(generation, cx);
                     }
@@ -1800,15 +1828,22 @@ impl Desk {
         let before=state.item_count();
         if before==0 && count>0 {state.reset_with_uniform_height(count,px(86.));}
         else if count!=before {state.splice(before.min(count)..before,count.saturating_sub(before));}
-        let owner=cx.weak_entity();
-        state.set_scroll_handler(move|event,_,cx|{
-            if count>0 && event.visible_range.end.saturating_add(5)>=count {
-                let _=owner.update(cx,|this,cx|this.older_mail(false,cx));
-            }
-        });
+        let mut prefetch=doc.mail_page.as_ref().is_some_and(|p|!p.next.is_empty());
         let owner=cx.weak_entity();
         let snapshot=self.doc.clone().expect("displayed mail document");
         let body=gpui_kit::list(state,move|i,_,cx|{
+            if prefetch && history::near_end(i,count) {
+                prefetch=false;
+                let owner=owner.clone();
+                let expected=snapshot.clone();
+                cx.defer(move|cx|{
+                    let _=owner.update(cx,|this,cx|{
+                        if this.doc.as_ref().is_some_and(|d|Arc::ptr_eq(d,&expected)){
+                            this.older_mail(cx);
+                        }
+                    });
+                });
+            }
             let Some(&history::Row{index,count,nested,more,day,unread,selected})=rows.get(i) else{return div().into_any_element()};
             let item=&snapshot.panel[index];
             owner.update(cx,|this,cx|{
@@ -1859,7 +1894,7 @@ impl Desk {
         }).flex_1().min_h(px(0.)).w_full();
         column=column.child(body);
         if let Some(page)=&doc.mail_page {
-            column=column.child(self.history_bar(page,doc.panel.len(),cx));
+            column=column.child(self.history_bar(page,doc.panel.len()));
         }
         column.into_any_element()
     }
@@ -2145,7 +2180,8 @@ impl Desk {
         let compact=mail && agenda::compact(width);
         let section = rail::context(doc, &self.screen);
         let panel = !mail && !doc.panel.is_empty();
-        let available = section.is_some() || panel;
+        let previous = self.calendar_menu.as_deref().and_then(|d| Some((d,calendar::navigation(d)?)));
+        let available = section.is_some() || panel || previous.is_some();
         let show_menu = available && self.sidebar_visible && !(compact && self.agenda.open);
         let nav_width = rail::RAIL + if !show_menu {0.} else if panel {248.} else {rail::MENU};
         let pane_width = width - px(nav_width);
@@ -2195,9 +2231,7 @@ impl Desk {
                     toolbar = toolbar.child(self.button(a, format!("toolmenu-{i}"), false, cx));
                 }
             }
-            if doc.active == "settings" && self.centre_search.is_none() && !self.dock.embedded {
-                toolbar = toolbar.child(self.theme_picker(cx));
-            }
+
             if self.screen=="settings:system" && !self.dock.embedded {
                 toolbar = toolbar.child(self.mcp_picker(cx));
             }
@@ -2245,7 +2279,12 @@ impl Desk {
                 continue;
             }
             if calendar_nav.is_some() && comp.style == "calendar-nav" || reader::commands(comp) { continue; }
-            if comp.style == "calendar-year" {
+            if comp.kind == "cards" && !comp.children.is_empty() && comp.children.iter().all(|c|c.kind=="metric") {
+                let cols = metric_columns(pane_width - px(56.), comp.children.len());
+                comps.push(div().grid().w_full().min_w(px(0.)).grid_cols(cols)
+                    .grid_rows((comp.children.len() as u16).div_ceil(cols)).gap(px(12.))
+                    .children(comp.children.iter().map(|ch|self.metric(ch))).into_any_element());
+            } else if comp.style == "calendar-year" {
                 comps.push(self.year_grid(comp, format!("c.{i}"), pane_width - px(56.), cx));
             } else {
                 comps.push(self.comp(comp, format!("c.{i}"), cx));
@@ -2355,7 +2394,9 @@ impl Desk {
             return main.into_any_element();
         }
         let mut row = h_flex().size_full().child(self.rail(doc, available.then_some(show_menu),compact,cx));
-        if show_menu && let Some(section) = section {row=row.child(self.sidebar(doc,section,cx));}
+        if show_menu && let Some((old,nav))=previous && let [mini,sources,snapshot]=nav.children.as_slice() {
+            row=row.child(self.planner_menu(old,mini,sources,snapshot,cx));
+        } else if show_menu && let Some(section) = section {row=row.child(self.sidebar(doc,section,cx));}
         if doc.panel_kind == "mail" {
             use gpui_kit::component::resizable::{h_resizable,resizable_panel};
             let available=width-px(nav_width+if self.agenda.open{agenda::WIDTH}else{0.});
@@ -2739,6 +2780,9 @@ impl Desk {
         if !sel.label.is_empty() {
             row = row.child(text(&sel.label, 12., pal::FAINT).flex_none());
         }
+        if matches!(sel.action.action.as_str(),"set_role_model"|"set_role_spare"|"save_embed_model"|"set_image_model") || sel.options_ref=="модели" {
+            return self.model_picker(sel,options,path,cx)
+        }
         let value=sel.value.clone();
         let description=roles::select_label(&value,&sel.action.action);
         let label=description.split_once(" · ").map_or(description.as_str(),|v|v.0);
@@ -2860,6 +2904,20 @@ impl Desk {
     fn control(&self, form: &str, f: &dsl::Field, cx: &mut Context<Self>) -> AnyElement {
         let key = Self::field_key(form, &f.name);
         match f.kind.as_str() {
+            "picker" if form=="calendar-colors" && f.name=="new_color" => {
+                let mut row=h_flex().flex_wrap().gap(px(5.)).max_w(px(430.));
+                for code in &f.options{
+                    let Some(rgb)=planner::color_sample(code) else {continue};
+                    let selected=self.values.get(&key)==Some(code);
+                    let (key,value)=(key.clone(),code.clone());
+                    row=row.child(Button::new(eid(format!("palette-{code}"))).ghost().size(px(30.)).p(px(3.)).rounded_full()
+                        .when(selected,|b|b.border_2().border_color(c(pal::TEXT)))
+                        .child(div().size(px(21.)).rounded_full().bg(gpui_kit::rgb(rgb)))
+                        .tooltip(s(code)).accessibility_label(s(code))
+                        .on_click(cx.listener(move|this,_,_,cx|{this.values.insert(key.clone(),if selected{String::new()}else{value.clone()});cx.notify()})));
+                }
+                row.into_any_element()
+            }
             "date" if self.dates.contains_key(&key) => self.date_control(&key),
             "time" => self.time_control(&key, &f.label, cx),
             "file" if f.name == "desk_files" => self.attachment_field(cx),
@@ -2981,15 +3039,15 @@ impl Desk {
         let stripe = level_color(&comp.level).unwrap_or(pal::BORDER);
         let value = if comp.text.is_empty() { &comp.badge } else { &comp.text };
         h_flex()
-            .min_w(px(180.))
+            .min_w(px(0.)).w_full().items_stretch()
             .rounded(px(10.))
             .bg(c(pal::CARD))
             .border_1()
             .border_color(c(pal::BORDER))
             .overflow_hidden()
-            .child(div().w(px(3.)).h_full().bg(c(stripe)))
+            .child(div().w(px(3.)).flex_none().bg(c(stripe)))
             .child(
-                v_flex()
+                v_flex().flex_1().min_w(px(0.))
                     .p(px(12.))
                     .gap(px(2.))
                     .child(text(comp.name(), 12., pal::MUTED))
@@ -3029,6 +3087,15 @@ impl Desk {
     }
 
     fn table(&self, comp: &dsl::Component, path: String, cx: &mut Context<Self>) -> AnyElement {
+        let column=|i:usize|{
+            let d=div().min_w(px(0.));
+            match (comp.id.as_str(),i) {
+                ("roles-table",3)=>d.w(px(92.)).flex_none(),
+                ("roles-table",4)=>d.w(relative(0.15)).flex_none(),
+                ("desk-api",0)=>d.w(relative(0.36)).flex_none(),
+                _=>d.flex_1(),
+            }
+        };
         let mut t = v_flex().rounded(px(10.)).bg(c(pal::CARD)).border_1().border_color(c(pal::BORDER)).overflow_hidden();
         if !comp.title.is_empty() {
             t = t.child(div().px(px(14.)).py(px(10.)).child(text(&comp.title, 13., pal::TEXT).font_weight(FontWeight::SEMIBOLD)));
@@ -3040,7 +3107,7 @@ impl Desk {
                     .py(px(6.))
                     .gap(px(12.))
                     .bg(c(pal::BG))
-                    .children(comp.columns.iter().map(|col| div().flex_1().min_w(px(0.)).child(text(col, 11., pal::FAINT)))),
+                    .children(comp.columns.iter().enumerate().map(|(i,col)| column(i).child(text(col, 11., pal::FAINT)))),
             );
         }
         for (i, ch) in comp.children.iter().enumerate() {
@@ -3051,7 +3118,7 @@ impl Desk {
             let mut r = h_flex().px(px(14.)).py(px(8.)).gap(px(12.)).border_t_1().border_color(c(pal::SUBTLE));
             let title=if comp.id=="roles-table" { self.role_title(ch,&format!("{path}.{i}"),cx) }
                 else {text(ch.name(),13.,pal::TEXT).into_any_element()};
-            r = r.child(div().flex_1().min_w(px(0.)).child(title));
+            r = r.child(column(0).child(title));
             for (j, cell) in ch.cells.iter().enumerate() {
                 let v = if let Some(sel) = &cell.select {
                     self.inline_select(sel, format!("{path}.{i}.{j}"), cx)
@@ -3061,7 +3128,7 @@ impl Desk {
                     text(if cell.text.is_empty() { &cell.state } else { &cell.text }, 13., level_color(&cell.level).unwrap_or(pal::TEXT))
                         .into_any_element()
                 };
-                r = r.child(div().flex_1().min_w(px(0.)).overflow_hidden().child(v));
+                r = r.child(column(j+1).overflow_hidden().child(v));
             }
             t = t.child(r);
         }
@@ -3084,6 +3151,23 @@ impl Desk {
         let row = h_flex().w_full();
         if mine { row.justify_end().child(bubble) } else { row.child(bubble) }.into_any_element()
     }
+}
+
+fn metric_columns(width: Pixels, count: usize) -> u16 {
+    // At least 200 px per card. Avoid a 4+1 layout for the five health cards.
+    let fit = ((f32::from(width) + 12.) / 212.).floor() as usize;
+    let cols = fit.max(1).min(count.max(1));
+    if cols > 3 && count % cols == 1 { (cols - 1) as u16 } else { cols as u16 }
+}
+
+#[cfg(test)]
+mod metric_tests {
+#[test]
+fn health_cards_share_the_available_width() {
+    for (width, expected) in [(380.,1),(530.,2),(890.,3),(1160.,5)] {
+        assert_eq!(super::metric_columns(super::px(width),5),expected);
+    }
+}
 }
 
 fn nav_icon(id: &str) -> Option<&'static str> {

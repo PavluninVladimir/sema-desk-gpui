@@ -352,6 +352,40 @@ impl Desk {
             .child(
                 text(&e.text, 14., planner::colors(&e.role).2).font_weight(FontWeight::SEMIBOLD),
             );
+        if let Some(day) = self
+            .doc
+            .as_deref()
+            .and_then(snapshot)
+            .and_then(|a| a.children.iter().find(|d| d.id == choice.day))
+            && let Some(other) = invitations::conflict(day, e)
+        {
+            col = col.child(text(&format!("Пересекается с «{other}»"), 12., pal::ALERT));
+        }
+        if e.style == "invitation" {
+            if !e.detail.is_empty() {
+                col = col.child(text(&e.detail, 13., pal::MUTED));
+            }
+            col = col.child(
+                Button::new("side-show-reply")
+                    .small()
+                    .outline()
+                    .label(if e.tint == "NoResponseReceived" {
+                        "Ответить на приглашение"
+                    } else {
+                        "Изменить ответ"
+                    })
+                    .on_click(cx.listener(|d, _, _, cx| {
+                        d.sidebar_visible = true;
+                        d.invitation_tab = Some(
+                            d.schedule_state
+                                .choice
+                                .as_ref()
+                                .is_some_and(|r| r.item.tint != "NoResponseReceived"),
+                        );
+                        cx.notify()
+                    })),
+            );
+        }
         if !e.caption.is_empty() {
             col = col.child(text(&e.caption, 13., pal::MUTED));
         }
@@ -377,7 +411,7 @@ impl Desk {
                         && (a.target.starts_with("https://") || a.target.starts_with("http://"))
                 }) {
                     col = col
-                        .child(text(&cpt.subtitle, 12., pal::MUTED).truncate())
+                        .child(text(&cpt.subtitle, 12., pal::MUTED).line_clamp(2))
                         .child(self.button(a, format!("join-{i}"), false, cx));
                     continue;
                 }
