@@ -202,6 +202,7 @@ pub struct Desk {
     sender: sender::State,
     mail_return: mail_return::MailReturn,
     mail_expanded: bool,
+    replies: invitations::delivery::Outbox,
     invitation_tab: Option<bool>,
     proposed_invitation: Option<String>,
     calendar_menu: Option<Arc<dsl::Document>>,
@@ -546,6 +547,7 @@ impl Desk {
             history: Default::default(),
             sender: Default::default(),
             mail_return: Default::default(),
+            replies: Default::default(),
             invitation_tab: None,
             proposed_invitation: None,
             calendar_menu: None,
@@ -674,6 +676,7 @@ impl Desk {
         self.centre_requested = false;
         self.centre_open = false;
         let old = self.server.take();
+        self.replies.clear();
         self.client = None;
         self.phase = Phase::Starting(
             match link {
@@ -1272,6 +1275,7 @@ impl Desk {
             return;
         }
         match a.action.as_str() {
+            "desk_invitation_reply" if params.get("delivery").is_some_and(|s|s=="send") => self.queue_reply(a, params, cx),
             "$mcp_open" if confirmed => self.accept_mcp(a.target, cx),
             "$desk_alerts" | "$push" => self.change_alerts(cx),
             "$close-letter" if self.dock.embedded => {self.dock.closed=true;cx.notify();},
@@ -2025,7 +2029,7 @@ impl Desk {
     }
 
     fn bars(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
-        let mut out = Vec::new();
+        let mut out = self.reply_bars(cx);
         if let Some(phrase) = &self.phrase {
             let shown = self.phrase_shown;
             let body = if shown {

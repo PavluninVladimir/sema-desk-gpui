@@ -326,7 +326,11 @@ impl Desk {
             }
         }
         v_flex()
-            .w(px(224.))
+            .w(px(if self.invitation_tab.is_some() {
+                320.
+            } else {
+                224.
+            }))
             .h_full()
             .flex_none()
             .bg(c(pal::MENU))
@@ -395,6 +399,28 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let (bg, ink, rule) = colors(&e.role);
+        if e.style == "invitation-preview" {
+            return v_flex()
+                .size_full()
+                .min_w(px(0.))
+                .px(px(4.))
+                .overflow_hidden()
+                .justify_center()
+                .bg(c(pal::ACCENT_BG))
+                .rounded(px(6.))
+                .border_1()
+                .border_dashed()
+                .border_color(c(pal::ACCENT))
+                .child(
+                    text(&e.text, 11., pal::ACCENT)
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD),
+                )
+                .when(height >= 34., |d| {
+                    d.child(text("Предложение", 11., pal::ACCENT).truncate())
+                })
+                .into_any_element();
+        }
         let drag = (!self.schedule_state.moving())
             .then(|| MeetingDrag::new(e, day))
             .flatten();
@@ -753,6 +779,23 @@ impl Desk {
                         drag.confirm(&date, w, cx)
                     }
                 }));
+            // Предложенное время влияет только на раскладку. В расчёт занятости оно не попадает.
+            let mut projected;
+            let events = if self.invitation_tab.is_some()
+                && self.sidebar_visible
+                && self.proposed_invitation.is_none()
+                && let Some(preview) = self
+                    .schedule_state
+                    .shift
+                    .as_ref()
+                    .and_then(|s| s.preview(agenda, &d.id))
+            {
+                projected = events.to_vec();
+                projected.push(preview);
+                projected.as_slice()
+            } else {
+                events
+            };
             for slot in layout(events) {
                 let height = meeting_drag::card_height(slot.start, slot.stop);
                 let top = (slot.start as f32 * HOUR / 60. + 1.).min(24. * HOUR - height);
