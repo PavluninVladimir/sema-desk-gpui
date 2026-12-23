@@ -13,6 +13,12 @@ const PALETTE: [(&str, &str, u32); 7] = [
     ("", "Без цвета", 0xa09f9b),
 ];
 pub(super) fn swatch(key: &str) -> Option<u32> {
+    if let Some(hex) = key
+        .strip_prefix('#')
+        .filter(|v| v.len() == 6 && v.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return u32::from_str_radix(hex, 16).ok();
+    }
     PALETTE
         .iter()
         .find(|p| !key.is_empty() && p.0 == key)
@@ -61,7 +67,22 @@ pub(super) fn theme_menu(
             } else {
                 "Цвет темы встречи"
             });
-            for (key, title, color) in PALETTE {
+            let mut palette = PALETTE[..6]
+                .iter()
+                .map(|(key, title, rgb)| ((*key).to_owned(), *title, *rgb))
+                .collect::<Vec<_>>();
+            if let Some(nav) = nav {
+                for p in &nav.props {
+                    if p.label.starts_with('#')
+                        && let Some(color) = swatch(&p.label)
+                    {
+                        palette.push((p.label.clone(), "Тема", color));
+                    }
+                }
+            }
+            palette.push((String::new(), PALETTE[6].1, PALETTE[6].2));
+            menu = menu.max_h(px(420.)).scrollable(true);
+            for (key, title, color) in palette {
                 let (desk, id, stamp) = (desk.clone(), id.clone(), stamp.clone());
                 let selected = key == current;
                 let title = nav
@@ -93,7 +114,7 @@ pub(super) fn theme_menu(
                                     },
                                     HashMap::from([
                                         ("version".into(), stamp.clone()),
-                                        ("color".into(), key.into()),
+                                        ("color".into(), key.clone()),
                                     ]),
                                     cx,
                                 )

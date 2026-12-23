@@ -7,6 +7,7 @@ pub(super) struct History {
     instance: std::rc::Rc<()>,
     loading: Option<String>,
     failed: bool,
+    failures: u8,
     head: usize,
 }
 
@@ -17,6 +18,7 @@ impl Default for History {
             scroll: ListState::new(0, ListAlignment::Top, px(240.)),
             loading: None,
             failed: false,
+            failures: 0,
             head: 0,
         }
     }
@@ -63,6 +65,7 @@ impl History {
             } else if old.mail_page.as_ref().is_some_and(|p| p.next != page.next) {
                 self.loading = None;
                 self.failed = false;
+                self.failures = 0;
             }
         }
         self.head = first;
@@ -197,9 +200,15 @@ fn append(doc: &mut dsl::Document, target: &str, mut page: dsl::Document) -> boo
     true
 }
 
+/// Trigger from rows actually laid out by GPUI, including its small overdraw.
+/// A collapsed thread can leave the viewport short even without a wheel event.
+pub(super) fn near_end(index: usize, count: usize) -> bool {
+    index < count && count - index <= 10
+}
+
 impl Desk {
-    pub(super) fn older_mail(&mut self, retry: bool, cx: &mut Context<Self>) {
-        if self.history.loading.is_some() || self.history.failed && !retry {
+    pub(super) fn older_mail(&mut self, cx: &mut Context<Self>) {
+        if self.history.loading.is_some() || self.history.failed {
             return;
         }
         let Some(doc) = self.doc.as_ref() else { return };
@@ -235,64 +244,79 @@ impl Desk {
                     Ok(Fetched::Changed(d, _)) => !append(Arc::make_mut(doc), &target, d),
                     _ => true,
                 };
+                if this.history.failed {
+                    // Wake only the current folder. A retry is issued only when
+                    // the end of that list is still on screen after the delay.
+                    let h = &mut this.history;
+                    h.failures = h.failures.saturating_add(1);
+                    let delay = Duration::from_secs(2 << h.failures.min(5));
+                    let generation = h.instance.clone();
+                    cx.spawn(async move |owner, cx| {
+                        cx.background_executor().timer(delay).await;
+                        let _ = owner.update(cx, |this, cx| {
+                            if this.history.failed
+                                && std::rc::Rc::ptr_eq(&generation, &this.history.instance)
+                                && this
+                                    .doc
+                                    .as_ref()
+                                    .and_then(|d| d.mail_page.as_ref())
+                                    .is_some_and(|p| p.next == target)
+                            {
+                                this.history.failed = false;
+                                cx.notify();
+                            }
+                        });
+                    })
+                    .detach();
+                } else {
+                    this.history.failures = 0;
+                }
                 cx.notify();
             });
         })
         .detach();
     }
 
-    pub(super) fn history_bar(
-        &self,
-        page: &dsl::MailPage,
-        loaded: usize,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let busy = self.history.loading.is_some();
-        let failed = self.history.failed;
-        let label = if busy {
-            "Загрузка…"
-        } else if failed {
-            "Повторить"
-        } else {
-            "Загрузить ещё"
-        };
-        let count = if failed {
-            "Ошибка загрузки".into()
+    pub(super) fn history_bar(&self, page: &dsl::MailPage, loaded: usize) -> AnyElement {
+        let status = if self.history.failed {
+            "Не удалось загрузить письма. Повторим автоматически".to_owned()
+        } else if self.history.loading.is_some() {
+            format!("Загружено {loaded} из {} · Загружаем…", page.total)
         } else {
             format!("Загружено {loaded} из {}", page.total)
         };
-        h_flex()
-            .flex_none()
-            .w_full()
-            .h(px(38.))
-            .px(px(10.))
-            .gap(px(5.))
-            .items_center()
-            .border_t_1()
-            .border_color(c(pal::BORDER))
-            .child(
-                text(&count, 12., if failed { pal::ALERT } else { pal::MUTED })
-                    .truncate()
-                    .min_w(px(0.))
-                    .flex_1(),
-            )
-            .when(!page.next.is_empty(), |r| {
-                r.child(
-                    Button::new("mail-next-page")
-                        .ghost()
-                        .small()
-                        .label(label)
-                        .disabled(busy)
-                        .on_click(cx.listener(|this, _, _, cx| this.older_mail(true, cx))),
-                )
-            })
-            .into_any_element()
+        text(
+            &status,
+            12.,
+            if self.history.failed {
+                pal::ALERT
+            } else {
+                pal::MUTED
+            },
+        )
+        .flex_none()
+        .w_full()
+        .px(px(12.))
+        .py(px(6.))
+        .border_t_1()
+        .border_color(c(pal::BORDER))
+        .into_any_element()
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{HashSet, History, append, dsl, reader, visible};
+    #[test]
+    fn prefetch_depends_on_rendered_rows_and_stops_after_append() {
+        assert!(!super::near_end(39, 50));
+        assert!(super::near_end(40, 50));
+        assert!(super::near_end(49, 50));
+        assert!(!super::near_end(49, 100));
+        assert!(super::near_end(0, 3));
+        assert!(!super::near_end(0, 0));
+    }
+
     fn batch(start: usize) -> dsl::Document {
         let panel = (start..start + 50)
             .map(|id| dsl::PanelItem {

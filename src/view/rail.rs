@@ -104,7 +104,7 @@ impl Desk {
         let (bell, ordered) = sidebar_order(&doc.screens);
         let selected = section(doc, &self.screen);
         let mut list = v_flex().items_center().gap(px(6.));
-        let mut foot = v_flex().items_center().gap(px(6.));
+        let mut foot = v_flex().items_center().gap(px(6.)).child(self.theme_picker(cx));
         for scr in ordered.into_iter().chain(bell) {
             let target = scr.id.clone();
             let active = selected.is_some_and(|s| s.id == target);

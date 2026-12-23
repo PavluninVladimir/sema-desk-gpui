@@ -137,190 +137,214 @@ fn day_events<'a>(agenda: &'a dsl::Component, id: &str) -> &'a [dsl::Component] 
 }
 
 impl Desk {
-    fn planner_menu(
+    pub(super) fn planner_menu(
         &self,
         doc: &dsl::Document,
         mini: &dsl::Component,
         sources: &dsl::Component,
+        agenda: &dsl::Component,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut panel = v_flex().w_full().gap(px(16.)).p(px(14.)).pt(px(16.));
-        if let Some(new) = doc
-            .toolbar_actions
+        let notices: Vec<_> = sources
+            .children
             .iter()
-            .find(|a| a.target.starts_with("calendar:new"))
-        {
-            panel = panel.child(self.primary_action(new, "Новое событие", "planner-add", cx));
-        }
-        let mut header = h_flex().items_center().child(
-            text(&mini.title, 13., pal::TEXT)
-                .flex_1()
-                .font_weight(FontWeight::SEMIBOLD)
-                .truncate(),
-        );
-        for (i, a) in mini.actions.iter().take(2).enumerate() {
-            let a = a.clone();
-            header = header.child(
-                Button::new(eid(format!("mini-month-{i}")))
-                    .ghost()
-                    .small()
-                    .icon(
-                        Icon::default()
-                            .path(if i == 0 {
-                                "icons/chevron-left.svg"
-                            } else {
-                                "icons/chevron-right.svg"
-                            })
-                            .size(px(14.)),
-                    )
-                    .tooltip(s(&a.label))
-                    .accessibility_label(s(&a.label))
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        this.run(a.clone(), HashMap::new(), false, w, cx)
-                    })),
-            );
-        }
-        let mut month = v_flex().gap(px(2.)).child(header).child(
-            h_flex().children(
-                mini.columns
-                    .iter()
-                    .map(|d| text(d, 11., pal::MUTED).flex_1().text_center().py(px(4.))),
-            ),
-        );
-        for (week, days) in mini.children.chunks(7).enumerate() {
-            let mut line = h_flex().items_center();
-            for i in 0..7 {
-                let Some(day) = days.get(i).filter(|d| !d.id.is_empty()) else {
-                    line = line.child(div().flex_1());
-                    continue;
-                };
-                let active = day.level == "selected";
-                let today = day.style == "today";
-                let mut d = h_flex()
-                    .id(eid(format!("pick-{week}-{i}")))
+            .filter(|s| !self.hidden_calendars.contains(&s.id))
+            .flat_map(|s| s.children.iter())
+            .filter(|c| c.style == "cancelled")
+            .collect();
+        let switcher = self.invitation_switch(agenda, notices.len(), cx);
+        if let Some(answered) = self.invitation_tab {
+            panel = panel.child(self.invitation_inbox(agenda, answered, &notices, cx));
+        } else {
+            if let Some(new) = doc
+                .toolbar_actions
+                .iter()
+                .find(|a| a.target.starts_with("calendar:new"))
+            {
+                panel = panel.child(self.primary_action(new, "Новое событие", "planner-add", cx));
+            }
+            let mut header = h_flex().items_center().child(
+                text(&mini.title, 13., pal::TEXT)
                     .flex_1()
-                    .h(px(26.))
-                    .items_center()
-                    .justify_center()
-                    .when(day.level == "period" || active, |d| d.bg(c(pal::ACCENT_BG)))
-                    .hover(|d| d.bg(c(pal::BORDER)))
-                    .child(
-                        h_flex()
-                            .items_center()
-                            .justify_center()
-                            .size(px(25.))
-                            .rounded_full()
-                            .when(today, |d| d.bg(appearance::solid(pal::ACCENT)))
-                            .when(active && !today, |d| {
-                                d.border_1().border_color(c(pal::ACCENT))
-                            })
-                            .child(text(
-                                &day.text,
-                                12.,
-                                if today {
-                                    pal::CARD
-                                } else if active {
-                                    pal::ACCENT
-                                } else if i > 4 {
-                                    pal::MUTED
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .truncate(),
+            );
+            for (i, a) in mini.actions.iter().take(2).enumerate() {
+                let a = a.clone();
+                header = header.child(
+                    Button::new(eid(format!("mini-month-{i}")))
+                        .ghost()
+                        .small()
+                        .icon(
+                            Icon::default()
+                                .path(if i == 0 {
+                                    "icons/chevron-left.svg"
                                 } else {
-                                    pal::TEXT
-                                },
-                            )),
-                    );
-                if let Some(a) = day.actions.first().cloned() {
-                    d = d
-                        .cursor_pointer()
+                                    "icons/chevron-right.svg"
+                                })
+                                .size(px(14.)),
+                        )
+                        .tooltip(s(&a.label))
+                        .accessibility_label(s(&a.label))
                         .on_click(cx.listener(move |this, _, w, cx| {
                             this.run(a.clone(), HashMap::new(), false, w, cx)
-                        }))
-                }
-                line = line.child(d);
+                        })),
+                );
             }
-            month = month.child(line)
-        }
-        let mut choices = v_flex()
-            .gap(px(3.))
-            .child(text(&sources.title.to_uppercase(), 11., pal::MUTED).pb(px(4.)));
-        for (i, source) in sources.children.iter().enumerate() {
-            let id = source.id.clone();
-            let on = !self.hidden_calendars.contains(&id);
-            let (_, _, tint) = colors(&id);
-            let label = if source.caption.is_empty() {
-                source.title.clone()
-            } else {
-                format!("{} · {}", source.title, source.caption)
-            };
-            choices = choices.child(
-                h_flex()
-                    .id(eid(format!("source-{i}")))
-                    .gap(px(9.))
-                    .items_center()
-                    .py(px(5.))
-                    .rounded(px(5.))
-                    .cursor_pointer()
-                    .hover(|d| d.bg(c(pal::SURFACE)))
-                    .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
-                    .child(
-                        h_flex()
-                            .size(px(15.))
-                            .flex_none()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(4.))
-                            .border_1()
-                            .border_color(c(tint))
-                            .when(on, |d| {
-                                d.bg(c(tint))
-                                    .child(text("✓", 12., pal::CARD).font_weight(FontWeight::BOLD))
-                            }),
-                    )
-                    .child(
-                        text(&source.title, 13., if on { pal::TEXT } else { pal::MUTED })
-                            .truncate()
-                            .min_w(px(0.))
-                            .flex_1(),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.schedule_state.clear_choice();
-                        if !this.hidden_calendars.remove(&id) {
-                            this.hidden_calendars.insert(id.clone());
-                        }
-                        cx.notify()
-                    })),
+            let mut month = v_flex().gap(px(2.)).child(header).child(
+                h_flex().children(
+                    mini.columns
+                        .iter()
+                        .map(|d| text(d, 11., pal::MUTED).flex_1().text_center().py(px(4.))),
+                ),
             );
+            for (week, days) in mini.children.chunks(7).enumerate() {
+                let mut line = h_flex().items_center();
+                for i in 0..7 {
+                    let Some(day) = days.get(i).filter(|d| !d.id.is_empty()) else {
+                        line = line.child(div().flex_1());
+                        continue;
+                    };
+                    let active = day.level == "selected";
+                    let today = day.style == "today";
+                    let mut d = h_flex()
+                        .id(eid(format!("pick-{week}-{i}")))
+                        .flex_1()
+                        .h(px(26.))
+                        .items_center()
+                        .justify_center()
+                        .when(day.level == "period" || active, |d| d.bg(c(pal::ACCENT_BG)))
+                        .hover(|d| d.bg(c(pal::BORDER)))
+                        .child(
+                            h_flex()
+                                .items_center()
+                                .justify_center()
+                                .size(px(25.))
+                                .rounded_full()
+                                .when(today, |d| d.bg(appearance::solid(pal::ACCENT)))
+                                .when(active && !today, |d| {
+                                    d.border_1().border_color(c(pal::ACCENT))
+                                })
+                                .child(text(
+                                    &day.text,
+                                    12.,
+                                    if today {
+                                        pal::CARD
+                                    } else if active {
+                                        pal::ACCENT
+                                    } else if i > 4 {
+                                        pal::MUTED
+                                    } else {
+                                        pal::TEXT
+                                    },
+                                )),
+                        );
+                    if let Some(a) = day.actions.first().cloned() {
+                        d = d
+                            .cursor_pointer()
+                            .on_click(cx.listener(move |this, _, w, cx| {
+                                this.run(a.clone(), HashMap::new(), false, w, cx)
+                            }))
+                    }
+                    line = line.child(d);
+                }
+                month = month.child(line)
+            }
+            let mut choices = v_flex()
+                .gap(px(3.))
+                .child(text(&sources.title.to_uppercase(), 11., pal::MUTED).pb(px(4.)));
+            for (i, source) in sources.children.iter().enumerate() {
+                let id = source.id.clone();
+                let on = !self.hidden_calendars.contains(&id);
+                let (_, _, tint) = colors(&id);
+                let label = if source.caption.is_empty() {
+                    source.title.clone()
+                } else {
+                    format!("{} · {}", source.title, source.caption)
+                };
+                choices = choices.child(
+                    h_flex()
+                        .id(eid(format!("source-{i}")))
+                        .gap(px(9.))
+                        .items_center()
+                        .py(px(5.))
+                        .rounded(px(5.))
+                        .cursor_pointer()
+                        .hover(|d| d.bg(c(pal::SURFACE)))
+                        .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
+                        .child(
+                            h_flex()
+                                .size(px(15.))
+                                .flex_none()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.))
+                                .border_1()
+                                .border_color(c(tint))
+                                .when(on, |d| {
+                                    d.bg(c(tint)).child(
+                                        text("✓", 12., pal::CARD).font_weight(FontWeight::BOLD),
+                                    )
+                                }),
+                        )
+                        .child(
+                            text(&source.title, 13., if on { pal::TEXT } else { pal::MUTED })
+                                .truncate()
+                                .min_w(px(0.))
+                                .flex_1(),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.schedule_state.clear_choice();
+                            if !this.hidden_calendars.remove(&id) {
+                                this.hidden_calendars.insert(id.clone());
+                            }
+                            cx.notify()
+                        })),
+                );
+            }
+            panel = panel.child(month).child(choices);
+            if let Some(a) = doc
+                .toolbar_menu
+                .iter()
+                .find(|a| a.target == "calendar:google")
+                .cloned()
+            {
+                panel = panel.child(
+                    Button::new("manage-calendars")
+                        .ghost()
+                        .small()
+                        .label("Управление календарями")
+                        .tooltip("Подключённые календари")
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            this.run(a.clone(), HashMap::new(), false, w, cx)
+                        })),
+                );
+            }
+            if let Some((_, status)) = doc.subheading.split_once(" · ") {
+                panel = panel.child(text(status, 12., pal::MUTED));
+            }
         }
-        panel = panel.child(month).child(choices);
-        if let Some(a) = doc
-            .toolbar_menu
-            .iter()
-            .find(|a| a.target == "calendar:google")
-            .cloned()
-        {
-            panel = panel.child(
-                Button::new("manage-calendars")
-                    .ghost()
-                    .small()
-                    .label("Управление календарями")
-                    .tooltip("Подключённые календари")
-                    .on_click(cx.listener(move |this, _, w, cx| {
-                        this.run(a.clone(), HashMap::new(), false, w, cx)
-                    })),
-            );
-        }
-        if let Some((_, status)) = doc.subheading.split_once(" · ") {
-            panel = panel.child(text(status, 12., pal::MUTED));
-        }
-        div()
-            .id("planner-menu")
+        v_flex()
             .w(px(224.))
             .h_full()
             .flex_none()
-            .overflow_y_scroll()
             .bg(c(pal::MENU))
             .border_r_1()
             .border_color(c(pal::BORDER))
-            .child(panel)
+            .child(switcher)
+            .child(
+                div()
+                    .id(if self.invitation_tab.is_some() {
+                        "planner-invites"
+                    } else {
+                        "planner-menu"
+                    })
+                    .min_h(px(0.))
+                    .flex_1()
+                    .overflow_y_scroll()
+                    .child(panel),
+            )
             .into_any_element()
     }
     pub(super) fn primary_action(
@@ -406,6 +430,11 @@ impl Desk {
             .bg(c(bg))
             .border_l_2()
             .border_color(c(rule))
+            .when(e.tint == "NoResponseReceived", |d| {
+                d.bg(c(pal::CARD)).border_1().border_dashed()
+            })
+            .when(e.tint == "Tentative", |d| d.border_1().border_dashed())
+            .when(e.tint == "Decline", |d| d.opacity(0.55))
             .child(
                 text(&e.title, 12., ink)
                     .line_height(px(15.))
@@ -416,7 +445,13 @@ impl Desk {
                     }),
             )
             .when(height >= 34., |d| {
-                d.child(text(&e.text, 11., ink).line_height(px(14.)).truncate())
+                let note = match e.tint.as_str() {
+                    "NoResponseReceived" => "Нет ответа",
+                    "Tentative" => "Возможно",
+                    "Decline" => "Не пойду",
+                    _ => &e.text,
+                };
+                d.child(text(note, 11., ink).line_height(px(14.)).truncate())
             });
         if !e.actions.is_empty() {
             let (item, date) = (e.clone(), day.to_owned());
@@ -514,16 +549,26 @@ impl Desk {
                     .border_b_1()
                     .border_color(c(pal::SUBTLE))
                     .child(
-                        text(e.text.split('–').next().unwrap_or(&e.text), 12., tint)
-                            .w(px(66.))
-                            .flex_none(),
+                        text(
+                            if full {
+                                &e.text
+                            } else {
+                                e.text.split('–').next().unwrap_or(&e.text)
+                            },
+                            12.,
+                            tint,
+                        )
+                        .w(px(if full { 94. } else { 66. }))
+                        .flex_none(),
                     )
                     .child(
                         v_flex()
                             .min_w(px(0.))
                             .flex_1()
                             .gap(px(3.))
-                            .when(full, |d| d.child(text(&e.text, 12., pal::MUTED)))
+                            .when(e.tint == "NoResponseReceived", |d| {
+                                d.child(text("Нет ответа", 11., pal::WARN))
+                            })
                             .child(text(&e.title, 13., pal::TEXT).font_weight(FontWeight::MEDIUM))
                             .when(!e.caption.is_empty(), |r| {
                                 r.child(text(&e.caption, 12., pal::MUTED))
@@ -954,7 +999,7 @@ impl Desk {
             .size_full()
             .child(self.rail(doc, Some(show_menu), false, cx));
         if show_menu {
-            row = row.child(self.planner_menu(doc, mini, sources, cx))
+            row = row.child(self.planner_menu(doc, mini, sources, agenda, cx))
         }
         let body = h_flex()
             .w_full()

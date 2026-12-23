@@ -77,12 +77,11 @@ impl Desk {
         let handle = cx.weak_entity();
         let choice = CHOICE.get();
         Button::new("desk-theme")
-            .outline()
-            .small()
-            .label("Тема")
-            .icon(Icon::default().path("icons/chevron-down.svg").size(px(13.)))
+            .ghost()
+            .tooltip("Тема оформления")
+            .icon(Icon::default().path("icons/sun-moon.svg").size(px(18.)))
             .accessibility_label("Тема оформления")
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |mut menu, _, _| {
                 for (value, id, label) in OPTIONS {
                     let handle = handle.clone();
                     menu = menu.item(PopupMenuItem::new(label).checked(choice == value).on_click(
