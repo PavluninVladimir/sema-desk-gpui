@@ -137,6 +137,14 @@ fn day_events<'a>(agenda: &'a dsl::Component, id: &str) -> &'a [dsl::Component] 
 }
 
 impl Desk {
+    fn planner_menu_width(&self) -> Pixels {
+        px(if self.invitation_tab.is_some() {
+            320.
+        } else {
+            224.
+        })
+    }
+
     pub(super) fn planner_menu(
         &self,
         doc: &dsl::Document,
@@ -326,11 +334,7 @@ impl Desk {
             }
         }
         v_flex()
-            .w(px(if self.invitation_tab.is_some() {
-                320.
-            } else {
-                224.
-            }))
+            .w(self.planner_menu_width())
             .h_full()
             .flex_none()
             .bg(c(pal::MENU))
@@ -965,6 +969,13 @@ impl Desk {
             &filtered
         };
         let show_menu = self.sidebar_visible;
+        let available = width
+            - px(rail::RAIL + 28.)
+            - if show_menu {
+                self.planner_menu_width()
+            } else {
+                px(0.)
+            };
         let detail = self.schedule_state.has_details();
         let side =
             detail || (width >= px(if show_menu { 1190. } else { 966. }) && !self.full_agenda);
@@ -989,9 +1000,10 @@ impl Desk {
                     .py(px(12.))
                     .border_b_1()
                     .border_color(c(pal::BORDER))
-                    .child(self.calendar_bar(doc, nav, cx))
+                    .child(self.calendar_bar(doc, nav, available, cx))
                     .child(
                         h_flex()
+                            .pt(px(8.))
                             .items_center()
                             .gap(px(6.))
                             .child(div().flex_1().min_w(px(0.)).child(self.quick_bar(nav, cx)))
@@ -1009,10 +1021,7 @@ impl Desk {
         } else if grid.style == "calendar-hours" && calendar::hour_columns(grid) {
             main = main.child(self.time_grid(grid, agenda, &nav.meta, cx))
         } else if grid.style == "calendar-year" {
-            let available = width
-                - px(if show_menu { 276. } else { 52. })
-                - px(if side { 280. } else { 0. })
-                - px(28.);
+            let available = available - px(if side { 280. } else { 0. });
             main = main.child(self.year_content(grid, agenda, nav, available, side && !detail, cx));
         } else if grid.style == "calendar-month" {
             let mut month = grid.clone();

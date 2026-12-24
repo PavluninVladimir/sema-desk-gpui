@@ -64,15 +64,18 @@ impl Desk {
         &self,
         doc: &dsl::Document,
         nav: &dsl::Component,
+        available: Pixels,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
         let planner = !nav.children.is_empty() && !nav.title.is_empty();
+        // Keep the arrows stationary even when the month title changes.
         let dates = h_flex()
+            .flex_none()
             .when(planner, |d| {
                 d.child(
                     text(&nav.title, 19., pal::TEXT)
-                        .w(px(160.))
+                        .w(px(148.))
                         .flex_none()
                         .truncate()
                         .font_weight(FontWeight::SEMIBOLD),
@@ -93,7 +96,7 @@ impl Desk {
                 &nav.actions[2],
                 cx,
             ));
-        let mut actions = h_flex().gap(px(4.)).items_center();
+        let mut actions = h_flex().flex_none().gap(px(4.)).items_center();
         let mut menu_items: Vec<dsl::Action> = nav.actions[3..].to_vec();
         let has_exchange = doc
             .toolbar_menu
@@ -164,7 +167,12 @@ impl Desk {
             .iter()
             .find(|t| t.id.starts_with("calendar:seven") || t.id.starts_with("calendar:week"))
             .map(|t| t.id.clone());
-        // Keep all modes in one control. Only the complete group can wrap.
+        let dates_width = if planner { 298. } else { 150. };
+        // Keep all six modes on one line. The extra 36 px is the New button.
+        let tools_width = if self.sidebar_visible { 202. } else { 238. };
+        let compact = available < px(dates_width * 2. + 396. + 16.);
+        let stacked = !doc.tabs.is_empty() && available < px(dates_width + 372. + 8. + tools_width);
+        // 26 px plus padding and border matches the 32 px Today button.
         let mut tabs = h_flex()
             .flex_none()
             .items_center()
@@ -192,8 +200,8 @@ impl Desk {
                 div()
                     .id(("period-tab", index))
                     .flex_none()
-                    .px(px(8.))
-                    .h(px(27.))
+                    .px(px(if compact && !stacked { 6. } else { 8. }))
+                    .h(px(26.))
                     .flex()
                     .items_center()
                     .rounded(px(5.))
@@ -222,15 +230,30 @@ impl Desk {
                     })),
             );
         }
-        h_flex()
+        let tools = h_flex()
+            .flex_1()
+            .min_w(px(0.))
+            .items_center()
+            .gap(px(8.))
+            .child(self.calendar_status(nav))
+            .child(actions);
+        let row = h_flex()
             .w_full()
             .items_center()
-            .flex_wrap()
-            .gap(px(8.))
-            .child(dates)
-            .when(!doc.tabs.is_empty(), |r| r.child(tabs))
-            .child(self.calendar_status(nav))
-            .child(actions)
+            .gap(px(if compact { 4. } else { 8. }));
+        if stacked {
+            return v_flex()
+                .w_full()
+                .items_center()
+                .gap(px(8.))
+                .child(row.child(dates).child(tools))
+                .child(tabs)
+                .into_any_element();
+        }
+        // Equal wings centre the switcher. Only the status may shrink.
+        row.child(h_flex().flex_1().min_w(px(dates_width)).child(dates))
+            .when(!doc.tabs.is_empty(), |row| row.child(tabs))
+            .child(tools)
             .into_any_element()
     }
 }

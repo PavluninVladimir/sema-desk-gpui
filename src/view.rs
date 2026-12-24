@@ -2333,7 +2333,7 @@ impl Desk {
             .when(mail && writing.is_none(), |d| d.bg(c(pal::READER))).child(header);
         if let Some(mode)=assist_mode && self.assist.open {main=main.child(self.assist_panel(mode,cx));}
         if let Some(nav) = calendar_nav {
-            main = main.child(div().px(px(28.)).pb(px(6.)).child(self.calendar_bar(doc, nav, cx)));
+            main = main.child(div().px(px(28.)).pb(px(6.)).child(self.calendar_bar(doc, nav, pane_width - px(56.), cx)));
         } else if !doc.tabs.is_empty() && doc.panel_kind != "mail" && !doc.active_tab.starts_with("mail-client:") {
             main = main.child(h_flex().px(px(24.)).pb(px(6.)).child(self.tabs(&doc.tabs, &doc.active_tab, "tab", false, cx)));
         }

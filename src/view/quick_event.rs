@@ -114,7 +114,6 @@ impl Desk {
             .w_full()
             .gap(px(7.))
             .items_center()
-            .pt(px(8.))
             .child(
                 div()
                     .min_w(px(0.))
