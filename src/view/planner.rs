@@ -3,7 +3,8 @@ use super::*;
 use gpui_kit::component::tooltip::Tooltip;
 #[path = "meeting_drag.rs"]
 mod meeting_drag;
-use meeting_drag::{MeetingDrag, swatch, theme_menu};
+pub(super) use meeting_drag::event_menu;
+use meeting_drag::{MeetingDrag, swatch};
 // A native Div tooltip otherwise floats above the colour menu even after a right click.
 struct MeetingHint(String);
 impl Render for MeetingHint {
@@ -510,7 +511,7 @@ impl Desk {
         if let Some(data) = drag {
             block = meeting_drag::draggable(block, data, height, &key);
         }
-        theme_menu(block, e, cx)
+        event_menu(block, e, cx)
     }
     fn schedule(&self, agenda: &dsl::Component, full: bool, cx: &mut Context<Self>) -> AnyElement {
         let mut list = v_flex().w_full().gap(px(18.)).p(px(16.));
@@ -613,7 +614,7 @@ impl Desk {
                             this.select_meeting(item.clone(), date.clone(), cx)
                         }))
                 }
-                group = group.child(theme_menu(row, e, cx));
+                group = group.child(event_menu(row, e, cx));
             }
             if d.children.is_empty() {
                 group = group.child(text("Нет событий", 13., pal::MUTED));

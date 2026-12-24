@@ -652,7 +652,7 @@ impl Desk {
                                     }
                                 }));
                         }
-                        cell = cell.child(block);
+                        cell = cell.child(super::planner::event_menu(block, event, cx));
                     }
                     if !day.badge.is_empty()
                         && let Some(a) = day.actions.first().cloned()
