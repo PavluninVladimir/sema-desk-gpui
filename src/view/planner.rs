@@ -159,7 +159,7 @@ impl Desk {
             .iter()
             .filter(|s| !self.hidden_calendars.contains(&s.id))
             .flat_map(|s| s.children.iter())
-            .filter(|c| c.style == "cancelled")
+            .filter(|c| c.style == "cancelled" && !c.actions.is_empty())
             .collect();
         let switcher = self.invitation_switch(agenda, notices.len(), cx);
         if let Some(answered) = self.invitation_tab {
@@ -955,8 +955,15 @@ impl Desk {
                 v_flex()
                     .size_full()
                     .bg(c(pal::CARD))
-                    .children(self.bars(cx))
-                    .child(self.meeting_panel(true, cx))
+                    .child(v_flex().flex_none().w_full().children(self.bars(cx)))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_h(px(0.))
+                            .w_full()
+                            .overflow_hidden()
+                            .child(self.meeting_panel(true, cx)),
+                    )
                     .into_any_element(),
             );
         }

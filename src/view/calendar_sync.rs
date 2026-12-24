@@ -77,6 +77,19 @@ impl CalendarState {
             .as_ref()
             .is_some_and(|v| target(&v.item) == target(item))
     }
+    pub(super) fn proposal_issue(&self, item: &dsl::Component) -> Option<&str> {
+        let choice = self.choice.as_ref()?;
+        if choice.item.id != item.id || !self.selected(item) {
+            return None;
+        }
+        choice
+            .details
+            .as_ref()?
+            .components
+            .iter()
+            .find(|r| r.style == "meeting-proposal-unavailable")
+            .map(|r| r.caption.as_str())
+    }
     pub(super) fn moving(&self) -> bool {
         self.pending.is_some()
     }

@@ -11,7 +11,8 @@ fn visible(agenda: &dsl::Component, answered: bool) -> Vec<(&dsl::Component, &ds
         .filter(|(_, e)| {
             e.style == "invitation"
                 && (e.tint != "NoResponseReceived") == answered
-                && ids.insert(&e.id)
+                && delivery::target(e)
+                    .is_some_and(|id| !id.is_empty() && ids.insert((e.role.as_str(), id)))
         })
         .collect()
 }
@@ -97,45 +98,48 @@ impl Desk {
         });
         let now = jiff::ZonedDateTime::now();
         let past = valid && format!("{date}T{start}") <= now.strftime("%Y-%m-%dT%H:%M").to_string();
-        let note = if !valid {
-            "Проверьте дату и время".into()
-        } else if old {
-            "Выберите другое время".into()
-        } else if past {
-            "Выберите время в будущем".into()
-        } else if date < agenda.id || date >= agenda.meta {
-            "Занятость за эту дату не загружена".into()
-        } else if let Some(other) = agenda.children.iter().find(|d| d.id == date).and_then(|d| {
-            conflict(
-                d,
-                &dsl::Component {
-                    id: e.id.clone(),
-                    text: span.clone(),
-                    ..Default::default()
-                },
-            )
-        }) {
-            format!("Пересекается с «{other}»")
-        } else {
-            "В календаре свободно".into()
-        };
         let mut form = v_flex()
             .w_full()
-            .gap(px(6.))
+            .gap(px(8.))
             .child(
-                text("Предложить другое время", 12., pal::TEXT).font_weight(FontWeight::SEMIBOLD),
+                text("Предложить другое время", 13., pal::TEXT).font_weight(FontWeight::SEMIBOLD),
             )
-            .child(self.date_control("proposal/date"));
-        for (label, k) in [("С", "proposal/from"), ("До", "proposal/end")] {
-            form = form.child(
-                h_flex()
-                    .items_center()
-                    .justify_between()
-                    .child(text(label, 12., pal::MUTED))
+            .child(
+                gpui_kit::component::date_picker::DatePicker::new(&self.dates["proposal/date"])
+                    .cleanable(false),
+            );
+        let mut times = h_flex().w_full().gap(px(8.));
+        for (label, k) in [("Начало", "proposal/from"), ("Конец", "proposal/end")] {
+            times = times.child(
+                v_flex()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .gap(px(3.))
+                    .child(text(label, 11., pal::MUTED))
                     .child(self.time_control(k, label, cx)),
             );
         }
-        form = form.child(text(&note, 11., pal::MUTED));
+        form = form.child(times);
+        if valid
+            && let Some(day) = agenda
+                .children
+                .iter()
+                .find(|d| d.children.iter().any(|r| r.id == e.id))
+            && let Some((track, _)) =
+                self.timeline(agenda, day, e, target, true, Some((&date, &span)), cx)
+        {
+            form = form.child(track);
+        }
+        if !valid || old || past {
+            let note = if !valid {
+                "Проверьте дату и время"
+            } else if old {
+                "Выберите другое время"
+            } else {
+                "Выберите время в будущем"
+            };
+            form = form.child(text(note, 12., pal::MUTED));
+        }
         form.child(self.proposal_actions(
             e,
             target,
@@ -219,7 +223,7 @@ impl Desk {
                 Button::new("submit-time")
                     .primary()
                     .small()
-                    .label(format!("Предложить {start}"))
+                    .label(format!("Предложить {span}"))
                     .disabled(self.busy || !valid)
                     .on_click(cx.listener(move |this, _, w, cx| {
                         this.run(action.clone(), params.clone(), false, w, cx)
@@ -233,6 +237,8 @@ impl Desk {
                         .label("Отмена")
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.proposed_invitation = None;
+                            this.schedule_state.shift = None;
+                            this.values.remove("proposal/answer");
                             cx.notify()
                         })),
                 )
@@ -259,7 +265,11 @@ impl Desk {
             .border_color(c(pal::BORDER));
         for (inbox, label, icon) in [
             (false, "Календарь", "icons/calendar-days.svg"),
-            (true, "Приглашения за выбранный период", "icons/inbox.svg"),
+            (
+                true,
+                "Новые приглашения за выбранный период",
+                "icons/inbox.svg",
+            ),
         ] {
             let on = self.invitation_tab.is_some() == inbox;
             group = group.child(
@@ -277,14 +287,16 @@ impl Desk {
                 .accessibility_label(label)
                 .when(on, |b| b.bg(c(pal::SURFACE)))
                 .child(Icon::default().path(icon).size(px(17.)))
-                .when(inbox && pending > 0, |b| {
+                .when(inbox && !on && pending > 0, |b| {
                     b.child(
                         text(&pending.to_string(), 13., pal::TEXT)
                             .font_weight(FontWeight::SEMIBOLD),
                     )
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    if this.invitation_tab.is_some() != inbox {
+                    if this.invitation_tab.is_some() != inbox
+                        || (inbox && this.invitation_tab == Some(true))
+                    {
                         this.invitation_tab = inbox.then_some(false);
                         if inbox {
                             this.focus_invitation(false, cx);
@@ -443,7 +455,7 @@ impl Desk {
         {
             return Some((self.proposal_form(agenda, e, id, cx), true));
         }
-        let (bar, moved) = self.timeline(agenda, day, e, id, true, cx)?;
+        let (bar, moved) = self.timeline(agenda, day, e, id, true, None, cx)?;
         let (mut event, mut date) = (e.clone(), day.id.clone());
         if moved && let Some(shift) = &self.schedule_state.shift {
             (date, event.text) = shift.fields();
@@ -474,6 +486,17 @@ impl Desk {
         notices: &[&dsl::Component],
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let receipts = self.replies.confirmations(agenda, &self.hidden_calendars);
+        let rows_for = |tab| {
+            let mut rows = visible(agenda, tab);
+            rows.retain(|(_, e)| !self.replies.contains(e));
+            rows
+        };
+        let new = rows_for(false);
+        let done = rows_for(true);
+        let counts = [new.len() + notices.len(), done.len() + receipts.len()];
+        let mut rows = if answered { done } else { new };
+        let receipts = if answered { receipts } else { Vec::new() };
         let mut tabs = h_flex()
             .w_full()
             .p(px(2.))
@@ -488,51 +511,29 @@ impl Desk {
                     .ghost()
                     .flex_1()
                     .rounded_full()
-                    .label(label)
+                    .label(format!("{label}  {}", counts[tab as usize]))
                     .when(tab == answered, |b| b.bg(c(pal::SURFACE)))
                     .on_click(cx.listener(move |this, _, _, cx| {
+                        if this.invitation_tab == Some(tab) {
+                            return;
+                        }
                         this.invitation_tab = Some(tab);
                         this.focus_invitation(tab, cx);
                         cx.notify()
                     })),
             );
         }
-        let receipts = if answered {
-            self.replies.confirmations(agenda, &self.hidden_calendars)
-        } else {
-            Vec::new()
-        };
-        let mut rows = visible(agenda, answered);
-        rows.retain(|(_, e)| !self.replies.contains(e));
         let active = rows
             .iter()
-            .position(|(_, e)| self.schedule_state.selected(e))
-            .unwrap_or(0);
-        if active > 0 {
-            let selected = rows.remove(active);
+            .position(|(_, e)| self.schedule_state.selected(e));
+        if let Some(i) = active.filter(|i| *i > 0) {
+            let selected = rows.remove(i);
             rows.insert(0, selected);
         }
         let mut panel = v_flex()
             .w_full()
             .gap(px(10.))
-            .child(
-                h_flex()
-                    .justify_between()
-                    .child(text("Приглашения", 17., pal::TEXT).font_weight(FontWeight::SEMIBOLD))
-                    .child(text(
-                        &format!(
-                            "{}",
-                            rows.len()
-                                + if answered {
-                                    receipts.len()
-                                } else {
-                                    notices.len()
-                                }
-                        ),
-                        13.,
-                        pal::MUTED,
-                    )),
-            )
+            .child(text("Приглашения", 17., pal::TEXT).font_weight(FontWeight::SEMIBOLD))
             .child(tabs);
         if !answered {
             for event in notices {
@@ -588,7 +589,7 @@ impl Desk {
             ));
         }
         for (index, (day, e)) in rows.into_iter().enumerate() {
-            let expanded = index == 0;
+            let expanded = index == 0 && (!answered || active.is_some());
             let Some(id) = e
                 .actions
                 .first()
@@ -627,6 +628,7 @@ impl Desk {
                         .when(
                             !expanded
                                 || local
+                                || self.schedule_state.proposal_issue(e).is_some()
                                 || !e.text.contains('–')
                                 || e.text.ends_with("24:00"),
                             |d| {
@@ -641,12 +643,14 @@ impl Desk {
                             this.select_meeting(item.clone(), date.clone(), cx)
                         })),
                 );
-            let editable = !local && e.text.contains('–') && !e.text.ends_with("24:00");
+            let issue = self.schedule_state.proposal_issue(e);
+            let editable =
+                !local && issue.is_none() && e.text.contains('–') && !e.text.ends_with("24:00");
             let mut moved = false;
             if expanded
                 && editable
                 && self.proposed_invitation.as_ref() != Some(&e.id)
-                && let Some((bar, changed)) = self.timeline(agenda, day, e, id, false, cx)
+                && let Some((bar, changed)) = self.timeline(agenda, day, e, id, false, None, cx)
             {
                 card = card.child(bar);
                 moved = changed;
@@ -675,6 +679,28 @@ impl Desk {
                     12.,
                     pal::ACCENT,
                 ));
+            }
+            if expanded && answered {
+                card = card.child(
+                    Button::new("invite-done")
+                        .small()
+                        .outline()
+                        .w_full()
+                        .label("Готово")
+                        .tooltip("Закрыть без изменения ответа")
+                        .on_click(cx.listener(|d, _, _, cx| {
+                            d.schedule_state.clear_choice();
+                            d.proposed_invitation = None;
+                            d.values.remove("proposal/answer");
+                            cx.notify()
+                        })),
+                );
+            }
+            if expanded
+                && !local
+                && let Some(message) = issue
+            {
+                card = card.child(text(message, 12., pal::MUTED));
             }
             if !expanded {
                 panel = panel.child(card);
@@ -725,9 +751,15 @@ mod tests {
     use super::{conflict, dsl, visible};
     #[test]
     fn inbox_splits_answers_deduplicates_days_and_checks_boundaries() {
-        let mut a:dsl::Component=serde_json::from_str(r#"{"children":[{"children":[{"style":"invitation","tint":"NoResponseReceived","id":"a","text":"10:00–11:00"},{"style":"invitation","tint":"Accept","id":"b","text":"11:00–12:00","title":"Другой созвон"}]},{"children":[{"style":"invitation","tint":"NoResponseReceived","id":"a"}]}]}"#).unwrap();
+        let mut a:dsl::Component=serde_json::from_str(r#"{"children":[{"children":[{"style":"invitation","tint":"NoResponseReceived","id":"a","actions":[{"target":"calendar:event~a"}],"text":"10:00–11:00"},{"style":"invitation","tint":"Accept","id":"b","actions":[{"target":"calendar:event~b"}],"text":"11:00–12:00","title":"Другой созвон"}]},{"children":[{"style":"invitation","tint":"NoResponseReceived","id":"a","actions":[{"target":"calendar:event~a"}]}]}]}"#).unwrap();
         assert_eq!(visible(&a, false).len(), 1);
         assert_eq!(visible(&a, true).len(), 1);
+        let mut invalid = a.children[0].children[0].clone();
+        invalid.actions.clear();
+        invalid.id = "unavailable".into();
+        a.children[1].children.push(invalid);
+        a.children[1].children[0].id = "same-meeting".into();
+        assert_eq!(visible(&a, false).len(), 1);
         let d = &mut a.children[0];
         assert_eq!(conflict(d, &d.children[0]), None);
         d.children[1].text = "10:30–11:00".into();

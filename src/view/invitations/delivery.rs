@@ -17,6 +17,7 @@ struct Receipt {
     role: String,
     title: String,
     status: String,
+    answer: String,
 }
 impl Receipt {
     fn matches(&self, e: &dsl::Component) -> bool {
@@ -47,7 +48,7 @@ impl Reply {
         self.request.take()
     }
 }
-fn target(e: &dsl::Component) -> Option<&str> {
+pub(super) fn target(e: &dsl::Component) -> Option<&str> {
     e.actions.first()?.target.strip_prefix("calendar:event~")
 }
 fn current<'a>(
@@ -62,13 +63,29 @@ fn current<'a>(
     })
 }
 impl Outbox {
-    pub(super) fn contains(&self, e: &dsl::Component) -> bool {
-        self.items
+    pub(in crate::view) fn delivery_status(&self, e: &dsl::Component) -> Option<&str> {
+        if self
+            .items
             .iter()
             .any(|r| Some(r.target.as_str()) == target(e))
-            || self.sent.iter().any(|r| r.matches(e))
+        {
+            return Some("Ответ в очереди на отправку");
+        }
+        self.sent
+            .iter()
+            .find(|r| r.matches(e))
+            .map(|r| r.status.as_str())
     }
-    fn confirm(&mut self, r: Reply, status: String) {
+    pub(super) fn contains(&self, e: &dsl::Component) -> bool {
+        self.delivery_status(e).is_some()
+    }
+    pub(in crate::view) fn confirmed_answer(&self, e: &dsl::Component) -> Option<&str> {
+        self.sent
+            .iter()
+            .find(|r| r.matches(e))
+            .map(|r| r.answer.as_str())
+    }
+    fn confirm(&mut self, r: Reply, status: String, answer: String) {
         self.sent.retain(|v| v.target != r.target);
         self.sent.push_front(Receipt {
             target: r.target,
@@ -77,6 +94,7 @@ impl Outbox {
             date: r.date,
             title: r.title,
             status,
+            answer,
         });
         self.sent.truncate(100);
     }
@@ -124,6 +142,9 @@ impl Desk {
     pub(super) fn focus_invitation(&mut self, answered: bool, cx: &mut Context<Self>) {
         self.schedule_state.clear_choice();
         self.proposed_invitation = None;
+        if answered {
+            return;
+        }
         if let Some((day, e)) = self
             .doc
             .as_deref()
@@ -259,7 +280,12 @@ impl Desk {
             request: Some(request),
         });
         self.pending = None;
-        self.focus_invitation(self.invitation_tab.unwrap_or(false), cx);
+        if let Some(answered) = self
+            .invitation_tab
+            .filter(|_| !self.schedule_state.full_meeting())
+        {
+            self.focus_invitation(answered, cx);
+        }
         cx.notify();
         cx.spawn(async move |weak, cx| {
             loop {
@@ -304,9 +330,10 @@ impl Desk {
         };
         let screen = req.screen.clone();
         let proposed = req.params.contains_key("start");
-        let mut status = match req.params.get("answer").map(String::as_str) {
-            Some("Accept") => "Принято",
-            Some("Decline") => "Отклонено",
+        let answer = req.params.get("answer").cloned().unwrap_or_default();
+        let mut status = match answer.as_str() {
+            "Accept" => "Принято",
+            "Decline" => "Отклонено",
             _ => "Возможно",
         }
         .to_owned();
@@ -333,7 +360,7 @@ impl Desk {
                 desk.etag = None;
                 match result {
                     Ok(doc) => {
-                        desk.replies.confirm(item, status);
+                        desk.replies.confirm(item, status, answer);
                         if desk.screen == screen
                             && generation == desk.request_generation
                             && !desk.busy
@@ -401,10 +428,13 @@ mod tests {
             }],
             ..Default::default()
         };
-        out.confirm(queued(), "Принято".into());
+        assert_eq!(out.confirmed_answer(&item), None);
+        out.confirm(queued(), "Отклонено".into(), "Decline".into());
+        assert_eq!(out.confirmed_answer(&item), Some("Decline"));
         assert!(out.contains(&item));
         item.id = "v2".into();
         assert!(!out.contains(&item));
+        assert_eq!(out.confirmed_answer(&item), None);
         out.clear();
         assert!(out.sent.is_empty());
     }
