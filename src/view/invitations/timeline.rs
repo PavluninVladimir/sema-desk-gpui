@@ -288,6 +288,7 @@ impl Desk {
         e: &dsl::Component,
         id: &str,
         in_card: bool,
+        manual: Option<(&str, &str)>,
         cx: &mut Context<Self>,
     ) -> Option<(AnyElement, bool)> {
         let initial = Span::parse(&e.text)?;
@@ -307,6 +308,10 @@ impl Desk {
         {
             draft = t.clone();
         }
+        if let Some((date, label)) = manual {
+            draft.date = date.to_owned();
+            draft.span = Span::parse(label)?;
+        }
         let date = draft.date.parse::<Date>().ok()?;
         let span = draft.span;
         let moved = draft.date != day.id || span != initial;
@@ -320,7 +325,11 @@ impl Desk {
             std::cmp::Ordering::Equal => now.hour() as i32 * 60 + now.minute() as i32 + 1,
             _ => 0,
         };
-        let axis = initial.axis();
+        let axis = Span {
+            start: initial.start.min(span.start),
+            end: initial.end.max(span.end),
+        }
+        .axis();
         let mut nav = h_flex().items_center().gap(px(4.));
         for (next, label) in [(false, "‹"), (true, "›")] {
             let change = draft.clone();
@@ -355,7 +364,7 @@ impl Desk {
         let original_day = day.id.clone();
         let reset_version = e.id.clone();
         let mut col = v_flex().w_full().gap(px(5.));
-        if !in_card || moved {
+        if manual.is_none() && (!in_card || moved) {
             col = col.child(nav).child(
                 text(
                     &span.label(),
@@ -375,7 +384,7 @@ impl Desk {
             cx,
         );
         let mut track = Some(track);
-        if (!in_card || moved)
+        if (!in_card || moved || manual.is_some())
             && let Some(view) = track.take()
         {
             col = col.child(view);
@@ -402,6 +411,7 @@ impl Desk {
                             .on_click(cx.listener(move |d, _, _, cx| {
                                 d.compare_day(&reset_version, &original_day, cx);
                                 d.schedule_state.shift = None;
+                                d.proposed_invitation = None;
                                 d.values.remove("proposal/answer");
                                 cx.notify()
                             })),
@@ -467,7 +477,7 @@ impl Desk {
             col = col.child(view);
         }
         col = col.child(self.colleagues(e, id, &draft, axis, cx));
-        if moved {
+        if moved && manual.is_none() {
             if span.start < earliest {
                 col = col.child(text("Выберите время в будущем", 12., pal::ALERT));
             }

@@ -142,7 +142,14 @@ impl Desk {
                 if r.title == "Описание" {
                     col = col.child(heading("О чём встреча", 14.));
                 }
-                col = col.child(text(description(&r.text, rows), 13., pal::TEXT));
+                let body = description(&r.text, rows);
+                let body = body
+                    .lines()
+                    .map(str::trim_end)
+                    .filter(|line| !line.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                col = col.child(text(&body, 13., pal::TEXT));
             }
         }
         for r in rows {
@@ -155,6 +162,7 @@ impl Desk {
                 && r.style != "meeting-time"
                 && r.style != "meeting-loading"
                 && r.style != "meeting-error"
+                && r.style != "meeting-proposal-unavailable"
                 && link(r).is_none()
                 && r.caption != choice.item.text
             {
@@ -307,6 +315,9 @@ impl Desk {
             }
             return out;
         }
+        if let Some(sent) = self.replies.delivery_status(e) {
+            return out.child(heading(sent, 14.));
+        }
         if !day
             .children
             .iter()
@@ -352,13 +363,23 @@ impl Desk {
                 pal::MUTED,
             ));
         }
-        let time = if full {
+        let issue = self
+            .schedule_state
+            .proposal_issue(e)
+            .filter(|_| e.dot != "local");
+        let time = if full && issue.is_none() {
             self.card_proposal(agenda, day, e, id, cx)
         } else {
             None
         };
         if !time.as_ref().is_some_and(|(_, changed)| *changed) {
             out = out.child(self.reply_controls(day, e, id, true, cx));
+        }
+        if let Some(message) = issue {
+            if full && let Some(other) = hit {
+                out = out.child(text(&format!("Пересекается с «{other}»"), 12., pal::ALERT));
+            }
+            return out.child(text(message, 12., pal::MUTED));
         }
         if let Some((bar, _)) = time {
             out = out.child(
@@ -419,9 +440,7 @@ impl Desk {
                     cx.notify()
                 })),
         );
-        if full {
-            top = top.child(self.theme_picker(cx));
-        } else {
+        if !full {
             top = top.child(
                 Button::new("meeting-more")
                     .ghost()
@@ -513,6 +532,13 @@ impl Desk {
             .iter()
             .find(|r| r.style == "meeting-guests")
             .map_or(&[][..], |r| r.children.as_slice());
+        let mut guests = std::borrow::Cow::Borrowed(guests);
+        if full
+            && let Some(answer) = self.replies.confirmed_answer(e)
+            && let Some(me) = guests.to_mut().iter_mut().find(|g| g.role == "self")
+        {
+            me.tint = answer.to_owned();
+        }
         if full && !guests.is_empty() {
             let confirmed = guests
                 .iter()
@@ -576,7 +602,10 @@ impl Desk {
                         .take(2)
                         .collect::<Vec<_>>()
                         .join(" · ");
-                    let action = if e.text.contains('–') && !e.text.ends_with("24:00") {
+                    let action = if self.schedule_state.proposal_issue(e).is_none()
+                        && e.text.contains('–')
+                        && !e.text.ends_with("24:00")
+                    {
                         "Вы можете ответить и предложить время."
                     } else {
                         "Вы можете ответить на приглашение."
