@@ -138,20 +138,13 @@ fn day_events<'a>(agenda: &'a dsl::Component, id: &str) -> &'a [dsl::Component] 
 }
 
 impl Desk {
-    fn planner_menu_width(&self) -> Pixels {
-        px(if self.invitation_tab.is_some() {
-            320.
-        } else {
-            224.
-        })
-    }
-
     pub(super) fn planner_menu(
         &self,
         doc: &dsl::Document,
         mini: &dsl::Component,
         sources: &dsl::Component,
         agenda: &dsl::Component,
+        window: Pixels,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let mut panel = v_flex().w_full().gap(px(16.)).p(px(14.)).pt(px(16.));
@@ -334,8 +327,10 @@ impl Desk {
                 panel = panel.child(text(status, 12., pal::MUTED));
             }
         }
+        let shown = self.calendar_sidebar.width(window);
         v_flex()
-            .w(self.planner_menu_width())
+            .relative()
+            .w(shown)
             .h_full()
             .flex_none()
             .bg(c(pal::MENU))
@@ -354,6 +349,7 @@ impl Desk {
                     .overflow_y_scroll()
                     .child(panel),
             )
+            .child(calendar_sidebar::Sidebar::handle(shown, window, cx))
             .into_any_element()
     }
     pub(super) fn primary_action(
@@ -990,13 +986,12 @@ impl Desk {
         let available = width
             - px(rail::RAIL + 28.)
             - if show_menu {
-                self.planner_menu_width()
+                self.calendar_sidebar.width(width)
             } else {
                 px(0.)
             };
         let detail = self.schedule_state.has_details();
-        let side =
-            detail || (width >= px(if show_menu { 1190. } else { 966. }) && !self.full_agenda);
+        let side = detail || (available >= px(850.) && !self.full_agenda);
         let mut main = v_flex().flex_1().min_w(px(0.)).h_full().bg(c(pal::CARD));
         if let Some(origin) = self.agenda.origin.clone() {
             main = main.child(
@@ -1090,7 +1085,7 @@ impl Desk {
             .size_full()
             .child(self.rail(doc, Some(show_menu), false, cx));
         if show_menu {
-            row = row.child(self.planner_menu(doc, mini, sources, agenda, cx))
+            row = row.child(self.planner_menu(doc, mini, sources, agenda, width, cx))
         }
         let body = h_flex()
             .w_full()

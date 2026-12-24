@@ -13,6 +13,7 @@ mod attachments;
 mod assistance;
 mod calendar;
 mod planner;
+mod calendar_sidebar;
 mod calendar_sync;
 mod invitations;
 mod annual;
@@ -209,6 +210,7 @@ pub struct Desk {
     read_request: Option<String>,
     marking_read: HashSet<String>,
     sidebar_visible: bool,
+    calendar_sidebar: calendar_sidebar::Sidebar,
     alerts: alerts::Alerts,
     agenda: agenda::Agenda,
     quick_input: Option<Entity<InputState>>,
@@ -554,6 +556,7 @@ impl Desk {
             read_request: None,
             marking_read: Default::default(),
             sidebar_visible: rail::initial(),
+            calendar_sidebar: calendar_sidebar::Sidebar::load(crate::server::data_dir().ok().as_deref()),
             alerts: alerts::Alerts::load(),
             agenda: Default::default(),
             quick_input: None,
@@ -2215,7 +2218,9 @@ impl Desk {
         let previous = self.calendar_menu.as_deref().and_then(|d| Some((d,calendar::navigation(d)?)));
         let available = section.is_some() || panel || previous.is_some();
         let show_menu = available && self.sidebar_visible && !(compact && self.agenda.open);
-        let nav_width = rail::RAIL + if !show_menu {0.} else if panel {248.} else {rail::MENU};
+        let nav_width = rail::RAIL + if !show_menu {0.} else if previous.is_some() {
+            f32::from(self.calendar_sidebar.width(width))
+        } else if panel {248.} else {rail::MENU};
         let pane_width = width - px(nav_width);
         let writing=doc.components.iter().find(|c|c.id=="mail-editor");
         let reading=doc.components.iter().find(|c|reader::commands(c));
@@ -2427,7 +2432,7 @@ impl Desk {
         }
         let mut row = h_flex().size_full().child(self.rail(doc, available.then_some(show_menu),compact,cx));
         if show_menu && let Some((old,nav))=previous && let [mini,sources,snapshot]=nav.children.as_slice() {
-            row=row.child(self.planner_menu(old,mini,sources,snapshot,cx));
+            row=row.child(self.planner_menu(old,mini,sources,snapshot,width,cx));
         } else if show_menu && let Some(section) = section {row=row.child(self.sidebar(doc,section,cx));}
         if doc.panel_kind == "mail" {
             use gpui_kit::component::resizable::{h_resizable,resizable_panel};

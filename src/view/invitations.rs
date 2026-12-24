@@ -287,7 +287,7 @@ impl Desk {
                 .accessibility_label(label)
                 .when(on, |b| b.bg(c(pal::SURFACE)))
                 .child(Icon::default().path(icon).size(px(17.)))
-                .when(inbox && !on && pending > 0, |b| {
+                .when(inbox && pending > 0, |b| {
                     b.child(
                         text(&pending.to_string(), 13., pal::TEXT)
                             .font_weight(FontWeight::SEMIBOLD),
