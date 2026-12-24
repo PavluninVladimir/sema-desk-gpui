@@ -572,6 +572,7 @@ impl Desk {
                                                 }
                                             }
                                         }
+                                        this.cancel_people();
                                         this.values.insert(k.clone(), v.clone());
                                         this.more.remove(&k);
                                         cx.notify()
@@ -637,6 +638,9 @@ impl Desk {
                 );
             }
             col = col.child(line);
+            if let Some(menu) = self.people_menu(&key,cx) {
+                col = col.child(div().pl(px(76.)).pr(px(12.)).pb(px(4.)).child(menu));
+            }
         }
         let mut tools = h_flex()
             .w_full()

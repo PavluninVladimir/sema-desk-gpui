@@ -1,10 +1,14 @@
 //! Read-only suggestions. Results belong to one window and one request.
 use super::*;
+mod people;
+pub(super) use people::{Comparison, Guest};
 use serde::{Deserialize, Serialize};
 
 #[derive(Default, Serialize, Deserialize, Clone)]
 #[serde(default)]
 struct Item {
+    #[serde(skip_serializing)]
+    slots: String,
     title: String,
     detail: String,
     target: String,
@@ -32,6 +36,8 @@ struct Question {
 }
 #[derive(Default)]
 pub(super) struct Assistance {
+    directory: people::Directory,
+    pub(super) comparison: Option<Comparison>,
     pub(super) open: bool,
     serial: u64,
     busy: bool,

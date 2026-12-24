@@ -1,3 +1,4 @@
+mod others;
 use super::*;
 use jiff::civil::Date;
 use std::cell::Cell;
@@ -117,6 +118,7 @@ impl Draft {
     }
     fn change(&self, desk: &mut Desk, span: Span, date: String, cx: &mut Context<Desk>) {
         desk.proposed_invitation = None;
+        desk.compare_day(&self.version, &date, cx);
         desk.schedule_state.shift = Some(Self {
             version: self.version.clone(),
             date,
@@ -349,6 +351,8 @@ impl Desk {
                 );
             }
         }
+        let original_day = day.id.clone();
+        let reset_version = e.id.clone();
         let mut col = v_flex().w_full().gap(px(5.)).child(nav).child(
             text(
                 &span.label(),
@@ -384,7 +388,8 @@ impl Desk {
                             .small()
                             .ghost()
                             .label("Вернуть")
-                            .on_click(cx.listener(|d, _, _, cx| {
+                            .on_click(cx.listener(move |d, _, _, cx| {
+                                d.compare_day(&reset_version, &original_day, cx);
                                 d.schedule_state.shift = None;
                                 d.values.remove("proposal/answer");
                                 cx.notify()
@@ -403,23 +408,49 @@ impl Desk {
                 )
                 .line_clamp(3),
             );
-            if let Some(slot) = span.nearest(axis, &busy, earliest) {
+        } else {
+            col = col.child(text("У вас свободно", 12., pal::OK));
+        }
+        col = col.child(self.colleagues(e, id, &draft, axis, cx));
+        let group = self
+            .assist
+            .comparison
+            .as_ref()
+            .filter(|p| p.version == e.id && p.day == draft.date);
+        let mut blocked = busy;
+        let ready = group.is_none_or(|p| !p.loading && !p.guests.is_empty() && p.status.is_empty());
+        if let Some(p) = group {
+            others::include_busy(&p.guests, axis, &mut blocked)
+        }
+        if known && ready && blocked.iter().any(|s| s.overlaps(span)) {
+            if let Some(slot) = span.nearest(axis, &blocked, earliest) {
                 let jump = draft.clone();
+                let label = if group.is_some() {
+                    "Общее окно в"
+                } else {
+                    "Сдвинуть на"
+                };
                 col = col.child(
                     Button::new("free-time")
                         .outline()
                         .small()
                         .w_full()
-                        .label(format!("Сдвинуть на {}", clock(slot.start)))
+                        .label(format!("{label} {}", clock(slot.start)))
                         .on_click(cx.listener(move |desk, _, _, cx| {
                             jump.change(desk, slot, jump.date.clone(), cx)
                         })),
                 );
             } else {
-                col = col.child(text("На ленте нет подходящего окна", 11., pal::MUTED));
+                col = col.child(text(
+                    if group.is_some() {
+                        "Общее окно не подтверждено"
+                    } else {
+                        "На ленте нет подходящего окна"
+                    },
+                    11.,
+                    pal::MUTED,
+                ));
             }
-        } else {
-            col = col.child(text("Время свободно", 12., pal::OK));
         }
         if moved {
             if span.start < earliest {
