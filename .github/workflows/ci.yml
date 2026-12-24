@@ -74,6 +74,13 @@ jobs:
           SEMA_RELEASE: "1"
         run: |
           v=$(./version.sh)
+          notes="releases/$v.md"
+          versions="Desk $v · Server $(cat build/server/VERSION)"
+          if [[ -s "$notes" ]]; then
+            { cat "$notes"; printf '\n%s\n' "$versions"; } > build/release-notes.md
+            args=(--notes-file build/release-notes.md)
+          else
+            args=(--generate-notes --notes "$versions")
+          fi
           gh release create "v$v" build/dist/SemaDesk-macos.zip build/dist/SHA256SUMS \
-            --title "Sema Desk $v" \
-            --notes "Desk $v · Server $(cat build/server/VERSION)"
+            --target "$GITHUB_SHA" --title "Sema Desk $v" "${args[@]}"
