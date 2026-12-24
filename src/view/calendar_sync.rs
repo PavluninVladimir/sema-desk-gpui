@@ -1,6 +1,10 @@
 //! A move is projected only while the matching write is pending.
 //! Never send a second write on transport errors.
 use super::*;
+#[path = "meeting_card.rs"]
+mod meeting_card;
+pub(super) use meeting_card::PANEL_WIDTH;
+
 use gpui_kit::component::spinner::Spinner;
 use jiff::civil::Date;
 
@@ -13,6 +17,9 @@ pub(super) struct CalendarState {
     pub(super) year_day: Option<String>,
 }
 struct Choice {
+    full: bool,
+    grid_scroll: ScrollHandle,
+    viewport: std::cell::Cell<Option<Pixels>>,
     item: dsl::Component,
     day: String,
     details: Option<dsl::Document>,
@@ -72,6 +79,27 @@ impl CalendarState {
     }
     pub(super) fn moving(&self) -> bool {
         self.pending.is_some()
+    }
+    pub(super) fn full_meeting(&self) -> bool {
+        self.choice.as_ref().is_some_and(|choice| choice.full)
+    }
+    pub(super) fn grid_scroll(
+        &self,
+        days: &[dsl::Component],
+        width: Pixels,
+        axis: f32,
+        column: f32,
+    ) -> Option<&ScrollHandle> {
+        let choice = self.choice.as_ref()?;
+        // Re-centre only when the viewport changes, never during a manual scroll.
+        if choice.viewport.replace(Some(width)) != Some(width) {
+            let focus = days.iter().position(|d| d.id == choice.day).unwrap_or(0);
+            let centre = px(axis + (focus as f32 + 0.5) * column);
+            choice
+                .grid_scroll
+                .set_offset(point((width * 0.5 - centre).min(px(0.)), px(0.)));
+        }
+        Some(&choice.grid_scroll)
     }
     pub(super) fn has_details(&self) -> bool {
         self.choice.is_some()
@@ -269,6 +297,9 @@ impl Desk {
         self.schedule_state.clear_choice();
         let serial = self.schedule_state.generation;
         self.schedule_state.choice = Some(Choice {
+            full: false,
+            grid_scroll: ScrollHandle::new(),
+            viewport: Default::default(),
             item: row,
             day,
             details: None,
@@ -329,232 +360,6 @@ impl Desk {
             }
         })
         .detach();
-    }
-    pub(super) fn meeting_panel(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(choice) = self.schedule_state.choice.as_ref() else {
-            return div().into_any_element();
-        };
-        let e = &choice.item;
-        let mut col = v_flex()
-            .w_full()
-            .min_w(px(0.))
-            .p(px(15.))
-            .gap(px(10.))
-            .child(
-                h_flex().child(
-                    Button::new("return-schedule")
-                        .ghost()
-                        .small()
-                        .label("‹ К расписанию")
-                        .on_click(cx.listener(|d, _, _, cx| {
-                            d.schedule_state.clear_choice();
-                            cx.notify()
-                        })),
-                ),
-            )
-            .child(text(&when(&choice.day), 13., pal::MUTED))
-            .child(text(&e.title, 17., pal::TEXT).font_weight(FontWeight::SEMIBOLD))
-            .child(
-                text(&e.text, 14., planner::colors(&e.role).2).font_weight(FontWeight::SEMIBOLD),
-            );
-        if let Some(day) = self
-            .doc
-            .as_deref()
-            .and_then(snapshot)
-            .and_then(|a| a.children.iter().find(|d| d.id == choice.day))
-            && let Some(other) = invitations::conflict(day, e)
-        {
-            col = col.child(text(&format!("Пересекается с «{other}»"), 12., pal::ALERT));
-        }
-        if e.style == "invitation" {
-            if !e.detail.is_empty() {
-                col = col.child(text(&e.detail, 13., pal::MUTED));
-            }
-            if !self.sidebar_visible || self.invitation_tab != Some(e.tint != "NoResponseReceived")
-            {
-                col = col.child(
-                    Button::new("side-show-reply")
-                        .small()
-                        .outline()
-                        .label(if e.tint == "NoResponseReceived" {
-                            "Ответить на приглашение"
-                        } else {
-                            "Изменить ответ"
-                        })
-                        .on_click(cx.listener(|d, _, _, cx| {
-                            d.sidebar_visible = true;
-                            d.invitation_tab = Some(
-                                d.schedule_state
-                                    .choice
-                                    .as_ref()
-                                    .is_some_and(|r| r.item.tint != "NoResponseReceived"),
-                            );
-                            cx.notify()
-                        })),
-                );
-            }
-        }
-        if !e.caption.is_empty()
-            && !e.caption.starts_with("https://")
-            && !e.caption.starts_with("http://")
-        {
-            col = col.child(text(&e.caption, 13., pal::MUTED));
-        }
-        if choice.loading {
-            col = col.child(
-                h_flex()
-                    .gap(px(6.))
-                    .child(Spinner::new().small())
-                    .child(text("Загружаем детали…", 12., pal::MUTED)),
-            )
-        }
-        if let Some(doc) = choice.details.as_ref() {
-            let mut materials = false;
-            let mut extras = 0;
-            let expanded = self.more.contains("meeting-extras");
-            for (i, cpt) in doc.components.iter().enumerate() {
-                if cpt.style == "mail-parts" {
-                    col = col.child(self.mail_parts(cpt, cx));
-                    continue;
-                }
-                if cpt.kind != "row" || cpt.style == "meeting-loading" {
-                    continue;
-                }
-                if let Some(a) = cpt.actions.first().filter(|a| {
-                    a.action == "$open"
-                        && (a.target.starts_with("https://") || a.target.starts_with("http://"))
-                }) {
-                    let join = cpt.style == "meeting-join" || a.label == "Подключиться";
-                    if cpt.style == "meeting-extra" {
-                        if extras == 0 {
-                            col = col.child(
-                                Button::new("extras-links")
-                                    .ghost()
-                                    .small()
-                                    .label(if expanded {
-                                        "Скрыть дополнительные ссылки"
-                                    } else {
-                                        "Дополнительные ссылки"
-                                    })
-                                    .on_click(cx.listener(|d, _, _, cx| {
-                                        if !d.more.remove("meeting-extras") {
-                                            d.more.insert("meeting-extras".into());
-                                        }
-                                        cx.notify()
-                                    })),
-                            );
-                        }
-                        extras += 1;
-                        if !expanded {
-                            continue;
-                        }
-                    } else if !join && !materials {
-                        materials = true;
-                        col = col.child(
-                            text("Материалы", 13., pal::TEXT).font_weight(FontWeight::SEMIBOLD),
-                        );
-                    }
-                    let link = a.target.clone();
-                    let copy = link.clone();
-                    let heading = if cpt.title.is_empty() {
-                        "Открыть ссылку"
-                    } else {
-                        &cpt.title
-                    };
-                    let mut group = v_flex().gap(px(4.)).min_w(px(0.)).w_full();
-                    if join {
-                        group = group.child(
-                            Button::new(eid(format!("join-{i}")))
-                                .primary()
-                                .w_full()
-                                .label("Подключиться")
-                                .on_click(cx.listener(move |_, _, _, _| open_path(&link))),
-                        );
-                    } else {
-                        group = group.child(
-                            text(heading, 13., pal::ACCENT)
-                                .id(eid(format!("material-{i}")))
-                                .cursor_pointer()
-                                .line_clamp(3)
-                                .on_click(cx.listener(move |_, _, _, _| open_path(&link))),
-                        );
-                    }
-                    let host = cpt.subtitle.split('/').next().unwrap_or("");
-                    group = group.child(
-                        h_flex()
-                            .w_full()
-                            .items_center()
-                            .gap(px(6.))
-                            .child(
-                                text(host, 12., pal::MUTED)
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .line_clamp(2),
-                            )
-                            .child(
-                                Button::new(eid(format!("copy-url-{i}")))
-                                    .small()
-                                    .ghost()
-                                    .label("Копировать")
-                                    .tooltip("Скопировать адрес ссылки")
-                                    .on_click(cx.listener(move |d, _, _, cx| {
-                                        cx.write_to_clipboard(ClipboardItem::new_string(
-                                            copy.clone(),
-                                        ));
-                                        d.info = Some("Ссылка скопирована".into());
-                                        cx.notify()
-                                    })),
-                            ),
-                    );
-                    if !join && cpt.title.is_empty() && cpt.subtitle != host {
-                        group = group.child(text(&cpt.subtitle, 11., pal::MUTED).line_clamp(2));
-                    }
-                    col = col.child(group);
-                    continue;
-                }
-                if !cpt.text.is_empty() {
-                    if cpt.title == "Описание" {
-                        col = col.child(
-                            text("Описание", 13., pal::TEXT).font_weight(FontWeight::SEMIBOLD),
-                        );
-                    }
-                    col = col.child(text(&cpt.text, 13., pal::TEXT));
-                }
-                if !cpt.caption.is_empty()
-                    && cpt.title.is_empty()
-                    && !(i == 1 && !cpt.subtitle.is_empty())
-                {
-                    if !cpt.subtitle.is_empty() {
-                        col = col.child(text(&cpt.subtitle, 12., pal::TEXT));
-                    }
-                    col = col.child(text(&cpt.caption, 12., pal::MUTED));
-                }
-            }
-        }
-        if choice.failed {
-            col = col.child(text("Не удалось получить все сведения.", 12., pal::ALERT));
-        }
-        let screen = target(e).to_owned();
-        col = col.child(
-            Button::new("meeting-more")
-                .label("Открыть полностью")
-                .on_click(cx.listener(move |d, _, _, cx| d.navigate(screen.clone(), cx))),
-        );
-        div()
-            .id(eid(format!(
-                "side-event-{}",
-                self.schedule_state.generation
-            )))
-            .flex_none()
-            .w(px(280.))
-            .h_full()
-            .min_h(px(0.))
-            .overflow_y_scroll()
-            .border_l_1()
-            .border_color(c(pal::BORDER))
-            .bg(c(pal::BG))
-            .child(col)
-            .into_any_element()
     }
 }
 #[cfg(test)]

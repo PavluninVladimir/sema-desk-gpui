@@ -308,6 +308,165 @@ impl Desk {
             .child(group)
             .into_any_element()
     }
+    pub(super) fn reply_controls(
+        &self,
+        day: &dsl::Component,
+        e: &dsl::Component,
+        id: &str,
+        in_card: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let local = e.dot == "local";
+        let mut card = v_flex().w_full().gap(px(6.));
+        for series in [false, true] {
+            if series && (local || e.layout != "occurrence") {
+                continue;
+            }
+            if e.subtitle == "series" {
+                card = card.child(text(
+                    if series {
+                        "Вся серия"
+                    } else {
+                        "Эта встреча"
+                    },
+                    11.,
+                    pal::MUTED,
+                ));
+            }
+            let mut actions = h_flex().w_full().gap(px(3.));
+            for (answer, title, personal) in [
+                ("Accept", "Принять", "Пойду"),
+                ("Tentative", "Возможно", "Возможно"),
+                ("Decline", "Отклонить", "Не пойду"),
+            ] {
+                if !in_card && answer == e.tint {
+                    continue;
+                }
+                let label = if in_card {
+                    match answer {
+                        "Accept" => "Приду",
+                        "Decline" => "Не приду",
+                        _ => "Возможно",
+                    }
+                } else if local {
+                    personal
+                } else {
+                    title
+                };
+                let selected = in_card && e.tint == answer;
+                let primary = answer == "Accept" && !local && !in_card;
+                let mut a = dsl::Action {
+                    action: "desk_invitation_reply".into(),
+                    target: id.into(),
+                    label: label.into(),
+                    ..Default::default()
+                };
+                if !local && (series || answer == "Decline") {
+                    a.confirm = format!(
+                        "{} «{}»{}? Организатор получит ответ.",
+                        title,
+                        e.title,
+                        if series {
+                            " для всей серии".to_owned()
+                        } else {
+                            format!(" · {} {}", calendar_sync::when(&day.id), e.text)
+                        }
+                    );
+                    a.confirm_ok = "Отправить ответ".into();
+                }
+                let params = HashMap::from([
+                    ("version".to_owned(), e.id.clone()),
+                    ("answer".into(), answer.into()),
+                    (
+                        "delivery".into(),
+                        if local { "local" } else { "send" }.into(),
+                    ),
+                    (
+                        "scope".into(),
+                        if series { "series" } else { "single" }.into(),
+                    ),
+                    ("confirmed".into(), "true".into()),
+                ]);
+                actions = actions.child(
+                    h_flex()
+                        .id(eid(format!("inv-{in_card}-{}-{answer}-{series}", e.id)))
+                        .flex_1()
+                        .min_w(px(0.))
+                        .justify_center()
+                        .items_center()
+                        .h(px(31.))
+                        .border_1()
+                        .border_color(c(pal::BORDER))
+                        .rounded(px(6.))
+                        .bg(if primary {
+                            appearance::solid(pal::ACCENT)
+                        } else {
+                            c(pal::CARD)
+                        })
+                        .child(
+                            text(label, 11.5, if selected { pal::ACCENT } else { pal::TEXT })
+                                .when(primary, |d| d.text_color(rgb(0xffffff)))
+                                .whitespace_nowrap(),
+                        )
+                        .when(selected, |d| {
+                            d.bg(c(pal::ACCENT_BG)).border_color(c(pal::ACCENT))
+                        })
+                        .when(self.busy, |d| d.opacity(0.55))
+                        .when(!self.busy && !selected, |d| {
+                            d.cursor_pointer().hover(|d| d.opacity(0.82))
+                        })
+                        .on_click(cx.listener(move |this, _, w, cx| {
+                            if !this.busy && !selected {
+                                this.run(a.clone(), params.clone(), false, w, cx)
+                            }
+                        })),
+                );
+            }
+            card = card.child(actions);
+        }
+        card.into_any_element()
+    }
+
+    pub(super) fn card_proposal(
+        &self,
+        agenda: &dsl::Component,
+        day: &dsl::Component,
+        e: &dsl::Component,
+        id: &str,
+        cx: &mut Context<Self>,
+    ) -> Option<(AnyElement, bool)> {
+        if e.dot == "local" {
+            return None;
+        }
+        if self.proposed_invitation.as_ref() == Some(&e.id)
+            && self.dates.contains_key("proposal/date")
+        {
+            return Some((self.proposal_form(agenda, e, id, cx), true));
+        }
+        let (bar, moved) = self.timeline(agenda, day, e, id, true, cx)?;
+        let (mut event, mut date) = (e.clone(), day.id.clone());
+        if moved && let Some(shift) = &self.schedule_state.shift {
+            (date, event.text) = shift.fields();
+        }
+        Some((
+            v_flex()
+                .gap(px(5.))
+                .child(bar)
+                .child(
+                    Button::new("card-manual")
+                        .small()
+                        .ghost()
+                        .label("Указать время вручную")
+                        .disabled(self.busy)
+                        .on_click(
+                            cx.listener(move |d, _, w, cx| d.start_proposal(&event, &date, w, cx)),
+                        ),
+                )
+                .into_any_element(),
+            moved,
+        ))
+    }
+
     pub(super) fn invitation_inbox(
         &self,
         agenda: &dsl::Component,
@@ -487,7 +646,7 @@ impl Desk {
             if expanded
                 && editable
                 && self.proposed_invitation.as_ref() != Some(&e.id)
-                && let Some((bar, changed)) = self.timeline(agenda, day, e, id, cx)
+                && let Some((bar, changed)) = self.timeline(agenda, day, e, id, false, cx)
             {
                 card = card.child(bar);
                 moved = changed;
@@ -529,98 +688,7 @@ impl Desk {
                 continue;
             }
             if !moved {
-                for series in [false, true] {
-                    if series && (local || e.layout != "occurrence") {
-                        continue;
-                    }
-                    if e.subtitle == "series" {
-                        card = card.child(text(
-                            if series {
-                                "Вся серия"
-                            } else {
-                                "Эта встреча"
-                            },
-                            11.,
-                            pal::MUTED,
-                        ));
-                    }
-                    let mut actions = h_flex().w_full().gap(px(3.));
-                    for (answer, title, personal) in [
-                        ("Accept", "Принять", "Пойду"),
-                        ("Tentative", "Возможно", "Возможно"),
-                        ("Decline", "Отклонить", "Не пойду"),
-                    ] {
-                        if answer == e.tint {
-                            continue;
-                        }
-                        let label = if local { personal } else { title };
-                        let primary = answer == "Accept" && !local;
-                        let mut a = dsl::Action {
-                            action: "desk_invitation_reply".into(),
-                            target: id.into(),
-                            label: label.into(),
-                            ..Default::default()
-                        };
-                        if !local && (series || answer == "Decline") {
-                            a.confirm = format!(
-                                "{} «{}»{}? Организатор получит ответ.",
-                                title,
-                                e.title,
-                                if series {
-                                    " для всей серии".to_owned()
-                                } else {
-                                    format!(" · {} {}", calendar_sync::when(&day.id), e.text)
-                                }
-                            );
-                            a.confirm_ok = "Отправить ответ".into();
-                        }
-                        let params = HashMap::from([
-                            ("version".to_owned(), e.id.clone()),
-                            ("answer".into(), answer.into()),
-                            (
-                                "delivery".into(),
-                                if local { "local" } else { "send" }.into(),
-                            ),
-                            (
-                                "scope".into(),
-                                if series { "series" } else { "single" }.into(),
-                            ),
-                            ("confirmed".into(), "true".into()),
-                        ]);
-                        actions = actions.child(
-                            h_flex()
-                                .id(eid(format!("inv-{}-{answer}-{series}", e.id)))
-                                .flex_1()
-                                .min_w(px(0.))
-                                .justify_center()
-                                .items_center()
-                                .h(px(31.))
-                                .border_1()
-                                .border_color(c(pal::BORDER))
-                                .rounded(px(6.))
-                                .bg(if primary {
-                                    appearance::solid(pal::ACCENT)
-                                } else {
-                                    c(pal::CARD)
-                                })
-                                .child(
-                                    text(label, 11.5, pal::TEXT)
-                                        .when(primary, |d| d.text_color(rgb(0xffffff)))
-                                        .whitespace_nowrap(),
-                                )
-                                .when(self.busy, |d| d.opacity(0.55))
-                                .when(!self.busy, |d| {
-                                    d.cursor_pointer().hover(|d| d.opacity(0.82))
-                                })
-                                .on_click(cx.listener(move |this, _, w, cx| {
-                                    if !this.busy {
-                                        this.run(a.clone(), params.clone(), false, w, cx)
-                                    }
-                                })),
-                        );
-                    }
-                    card = card.child(actions);
-                }
+                card = card.child(self.reply_controls(day, e, id, false, cx));
             }
             if editable {
                 let (mut event, mut date) = (e.clone(), day.id.clone());
