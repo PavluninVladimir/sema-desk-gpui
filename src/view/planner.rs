@@ -950,6 +950,16 @@ impl Desk {
         if sources.style != "calendar-sources" || snapshot.style != "calendar-agenda" {
             return None;
         }
+        if self.schedule_state.full_meeting() {
+            return Some(
+                v_flex()
+                    .size_full()
+                    .bg(c(pal::CARD))
+                    .children(self.bars(cx))
+                    .child(self.meeting_panel(true, cx))
+                    .into_any_element(),
+            );
+        }
         let grid = doc.components.iter().find(|c| {
             matches!(
                 c.style.as_str(),
@@ -1019,7 +1029,28 @@ impl Desk {
         if self.full_agenda {
             main = main.child(self.schedule(agenda, true, cx))
         } else if grid.style == "calendar-hours" && calendar::hour_columns(grid) {
-            main = main.child(self.time_grid(grid, agenda, &nav.meta, cx))
+            let hours = self.time_grid(grid, agenda, &nav.meta, cx);
+            let viewport = available + px(28. - calendar_sync::PANEL_WIDTH);
+            const DAY_MIN: f32 = 84.;
+            let minimum = px(AXIS + DAY_MIN * grid.children.len() as f32);
+            main = if detail
+                && let Some(scroll) =
+                    self.schedule_state
+                        .grid_scroll(&grid.children, viewport, AXIS, DAY_MIN)
+            {
+                main.child(
+                    div()
+                        .id("meeting-grid")
+                        .w_full()
+                        .flex_1()
+                        .min_h(px(0.))
+                        .overflow_x_scroll()
+                        .track_scroll(scroll)
+                        .child(v_flex().h_full().w_full().min_w(minimum).child(hours)),
+                )
+            } else {
+                main.child(hours)
+            }
         } else if grid.style == "calendar-year" {
             let available = available - px(if side { 280. } else { 0. });
             main = main.child(self.year_content(grid, agenda, nav, available, side && !detail, cx));
@@ -1059,7 +1090,7 @@ impl Desk {
             .flex_1()
             .items_stretch()
             .child(main)
-            .when(detail, |r| r.child(self.meeting_panel(cx)))
+            .when(detail, |r| r.child(self.meeting_panel(false, cx)))
             .when(side && !detail && grid.style != "calendar-year", |r| {
                 r.child(self.schedule(agenda, false, cx))
             });

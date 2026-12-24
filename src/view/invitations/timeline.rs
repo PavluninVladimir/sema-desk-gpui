@@ -287,6 +287,7 @@ impl Desk {
         day: &dsl::Component,
         e: &dsl::Component,
         id: &str,
+        in_card: bool,
         cx: &mut Context<Self>,
     ) -> Option<(AnyElement, bool)> {
         let initial = Span::parse(&e.text)?;
@@ -353,15 +354,18 @@ impl Desk {
         }
         let original_day = day.id.clone();
         let reset_version = e.id.clone();
-        let mut col = v_flex().w_full().gap(px(5.)).child(nav).child(
-            text(
-                &span.label(),
-                24.,
-                if moved { pal::ACCENT } else { pal::TEXT },
-            )
-            .font_weight(FontWeight::SEMIBOLD),
-        );
-        col = col.child(self.day_bar(
+        let mut col = v_flex().w_full().gap(px(5.));
+        if !in_card || moved {
+            col = col.child(nav).child(
+                text(
+                    &span.label(),
+                    24.,
+                    if moved { pal::ACCENT } else { pal::TEXT },
+                )
+                .font_weight(FontWeight::SEMIBOLD),
+            );
+        }
+        let track = self.day_bar(
             axis,
             &busy,
             (draft.date == day.id).then_some(initial),
@@ -369,7 +373,14 @@ impl Desk {
             hit.is_some(),
             moved,
             cx,
-        ));
+        );
+        let mut track = Some(track);
+        if (!in_card || moved)
+            && let Some(view) = track.take()
+        {
+            col = col.child(view);
+        }
+
         if moved {
             col = col.child(
                 h_flex()
@@ -411,7 +422,7 @@ impl Desk {
         } else {
             col = col.child(text("У вас свободно", 12., pal::OK));
         }
-        col = col.child(self.colleagues(e, id, &draft, axis, cx));
+
         let group = self
             .assist
             .comparison
@@ -452,6 +463,10 @@ impl Desk {
                 ));
             }
         }
+        if let Some(view) = track {
+            col = col.child(view);
+        }
+        col = col.child(self.colleagues(e, id, &draft, axis, cx));
         if moved {
             if span.start < earliest {
                 col = col.child(text("Выберите время в будущем", 12., pal::ALERT));
