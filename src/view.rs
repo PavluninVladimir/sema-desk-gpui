@@ -1275,6 +1275,13 @@ impl Desk {
             return;
         }
         match a.action.as_str() {
+            "desk_calendar_delete" => {
+                if confirmed && !a.confirm.is_empty() {
+                    let mut params = params;
+                    params.insert("confirmed".into(), "true".into());
+                    self.post(a, params, cx);
+                }
+            }
             "desk_invitation_reply" if params.get("delivery").is_some_and(|s|s=="send") => self.queue_reply(a, params, cx),
             "$mcp_open" if confirmed => self.accept_mcp(a.target, cx),
             "$desk_alerts" | "$push" => self.change_alerts(cx),
@@ -1311,6 +1318,7 @@ impl Desk {
         self.error = None;
         cx.notify();
         let current = self.screen.clone();
+        let deleting_event = req.action == "desk_calendar_delete";
         let invitation_notice = (req.action=="desk_invitation_reply").then(||{
             if req.params.contains_key("start") {"Ответ с предложением другого времени отправлен организатору."}
             else if req.params.get("delivery").is_some_and(|s|s=="local") {"Отметка сохранена только в вашем календаре."}
@@ -1356,6 +1364,10 @@ impl Desk {
                         }
                         this.etag = None;
                         if this.dock.embedded && a.action=="mail_draft_delete" {this.dock.closed=true;}
+                        if deleting_event {
+                            this.schedule_state.clear_choice();
+                            this.info = Some("Событие удалено из календаря.".into());
+                        }
                         this.proposed_invitation=None;
                         this.apply(doc, current);
                         if let Some(msg) = invitation_notice {this.info=Some(msg.into());}
@@ -1878,10 +1890,6 @@ impl Desk {
                     .when(!more,|line|line.h(px(28.)))))
                 .when(nested,|d|d.child(div().absolute().left(px(17.)).top(px(25.)).h(px(2.)).w(px(12.))
                     .bg(c(pal::ACCENT).opacity(0.42)).rounded_full()))
-                .when(count>1,|d|d.child(Button::new(eid(format!("thread-{i}"))).ghost().small()
-                    .label(s(&count.to_string())).icon(Icon::default().path(if open{"icons/chevron-down.svg"}else{"icons/chevron-right.svg"}).size(px(13.)))
-                    .tooltip(if open{"Свернуть переписку"}else{"Развернуть переписку"})
-                    .on_click(cx.listener(move|this,_,_,cx|{cx.stop_propagation();if !this.expanded_threads.remove(&group){this.expanded_threads.insert(group.clone());}cx.notify()}))))
                 .when(item.kind=="letter", |d| d.child(div().flex_none().size(px(32.)).rounded_full()
                     .flex().items_center().justify_center().bg(c(if selected {pal::CARD} else {bg}))
                     .overflow_hidden().child(this.sender.avatar(&item.sender_key,&initials,ink))))
@@ -1891,7 +1899,26 @@ impl Desk {
                     .child(text(&item.title, 13., pal::TEXT).font_weight(if !server_folder || unread {FontWeight::SEMIBOLD}else{FontWeight::MEDIUM}).min_w(px(0.)).flex_1().truncate())
                     .when(item.starred,|d|d.child(Icon::default().path("icons/flag.svg").size(px(13.)).text_color(c(pal::WARN))))
                     .child(text(&item.meta,11.,if unread{pal::ACCENT}else{pal::MUTED}).flex_none()))
-                .when(!item.subtitle.is_empty(),|d|d.child(text(&item.subtitle,13.,if server_folder && unread {pal::ACCENT}else{pal::TEXT}).truncate()))
+                .when(count > 1 || !item.subtitle.is_empty(), |d| {
+                    let hint = if open { "Свернуть переписку" } else { "Развернуть переписку" };
+                    d.child(h_flex().w_full().items_center().gap(px(6.))
+                        .child(text(&item.subtitle, 13., if server_folder && unread { pal::ACCENT } else { pal::TEXT })
+                            .min_w(px(0.)).flex_1().truncate())
+                        .when(count > 1, |row| row.child(
+                            Button::new(eid(format!("thread-{i}"))).ghost().small()
+                                .h(px(21.)).px(px(2.)).flex_none()
+                                .icon(Icon::default().path(if open { "icons/chevron-down.svg" } else { "icons/chevron-right.svg" }).size(px(13.)))
+                                .label(s(&count.to_string()))
+                                .tooltip(hint).accessibility_label(hint)
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if !this.expanded_threads.remove(&group) {
+                                        this.expanded_threads.insert(group.clone());
+                                    }
+                                    cx.notify()
+                                }))
+                        )))
+                })
                 .when(!item.preview.is_empty(),|d|d.child(text(&item.preview,12.,pal::MUTED).truncate())))
                 .on_click(cx.listener(move |this,_,_,cx| this.navigate(target.clone(),cx))));
             result.into_any_element()

@@ -24,7 +24,16 @@ pub(super) fn swatch(key: &str) -> Option<u32> {
         .find(|p| !key.is_empty() && p.0 == key)
         .map(|p| p.2)
 }
-pub(super) fn theme_menu(
+fn delete_menu_action<'a>(item: &'a dsl::Component, id: &str) -> Option<&'a dsl::Action> {
+    item.menu.iter().find(|action| {
+        action.action == "desk_calendar_delete"
+            && action.target == id
+            && !action.confirm.is_empty()
+            && matches!(action.value.as_str(), "guest" | "cancel" | "personal")
+    })
+}
+
+pub(in crate::view) fn event_menu(
     block: Stateful<Div>,
     item: &dsl::Component,
     cx: &mut Context<Desk>,
@@ -42,6 +51,7 @@ pub(super) fn theme_menu(
     let current = item.badge.clone();
     let desk = cx.weak_entity();
     let group = item.subtitle == "series";
+    let delete = delete_menu_action(item, &id).cloned();
     block
         .context_menu(move |mut menu, _, cx| {
             let Some(entity) = desk.upgrade() else {
@@ -62,6 +72,27 @@ pub(super) fn theme_menu(
                         .find(|a| a.target.starts_with("calendar:colors~"))
                 })
                 .cloned();
+            if let Some(action) = delete.clone() {
+                let owner = desk.clone();
+                let version = stamp.clone();
+                menu = menu
+                    .item(
+                        PopupMenuItem::new(action.label.clone()).on_click(move |_, win, cx| {
+                            let _ = owner.update(cx, |d, cx| {
+                                if d.busy || d.pending.is_some() {
+                                    return;
+                                }
+                                let params = HashMap::from([
+                                    ("version".into(), version.clone()),
+                                    ("mode".into(), action.value.clone()),
+                                    ("scope".into(), "single".into()),
+                                ]);
+                                d.run(action.clone(), params, false, win, cx)
+                            });
+                        }),
+                    )
+                    .item(PopupMenuItem::separator());
+            }
             menu = menu.label(if group {
                 "Цвет темы всей серии"
             } else {
@@ -379,6 +410,26 @@ fn ghost(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[::core::prelude::v1::test]
+    fn delete_requires_matching_menu_and_confirmation() {
+        let mut row: dsl::Component = serde_json::from_str(
+            r#"{
+            "id":"stamp", "actions":[{"action":"$goto","target":"calendar:event~A"}],
+            "menu":[{"action":"desk_calendar_delete","target":"A","value":"guest",
+                     "confirm":"Только у меня?", "confirmOk":"Удалить у меня"}]
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(
+            delete_menu_action(&row, "A").unwrap().confirm_ok,
+            "Удалить у меня"
+        );
+        assert!(delete_menu_action(&row, "B").is_none());
+        row.menu[0].confirm.clear();
+        assert!(delete_menu_action(&row, "A").is_none());
+        row.menu.clear();
+        assert!(delete_menu_action(&row, "A").is_none());
+    }
     #[::core::prelude::v1::test]
     fn move_resize_and_cancel() {
         for minutes in [15, 30, 45, 60, 90, 120] {
