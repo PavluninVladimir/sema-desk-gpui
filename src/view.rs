@@ -1833,7 +1833,9 @@ impl Desk {
                     }
                 })));
         }
-        if !self.dock.editors.is_empty() {column=column.child(self.parked(cx));}
+        if self.dock.editors.iter().any(|e| self.dock.active.as_ref() != Some(e)) {
+            column = column.child(div().flex_none().mb(px(10.)).child(self.parked(cx)));
+        }
         column=column.child(self.mail_filters(doc,cx));
         let needle=if dock::local_list(doc) {self.mail_query.trim().to_lowercase()}else{String::new()};
         let rows=history::visible(doc,&self.expanded_threads,&needle,self.mail_filter);
