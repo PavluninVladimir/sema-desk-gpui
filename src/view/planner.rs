@@ -527,6 +527,9 @@ impl Desk {
             .map(|grid| calendar::workday(&grid.meta));
         let mut shown = false;
         for (i, d) in agenda.children.iter().enumerate().skip(first) {
+            if d.style == "invitation-day" {
+                continue;
+            }
             let focus = !full && d.level == "selected";
             if d.children.is_empty() && !focus {
                 continue;

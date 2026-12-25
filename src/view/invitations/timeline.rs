@@ -315,8 +315,10 @@ impl Desk {
         let date = draft.date.parse::<Date>().ok()?;
         let span = draft.span;
         let moved = draft.date != day.id || span != initial;
-        let known = draft.date >= agenda.id && draft.date < agenda.meta;
-        let events = occupied(agenda.children.iter().find(|d| d.id == draft.date), &e.id);
+        let selected_day = agenda.children.iter().find(|d| d.id == draft.date);
+        let known = (draft.date >= agenda.id && draft.date < agenda.meta)
+            || selected_day.is_some_and(|d| d.style == "invitation-day");
+        let events = occupied(selected_day, &e.id);
         let busy: Vec<_> = events.iter().map(|(s, _)| *s).collect();
         let hit = events.iter().find(|(s, _)| s.overlaps(span));
         let now = jiff::ZonedDateTime::now();

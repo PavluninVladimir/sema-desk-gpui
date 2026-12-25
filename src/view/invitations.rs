@@ -7,6 +7,7 @@ fn visible(agenda: &dsl::Component, answered: bool) -> Vec<(&dsl::Component, &ds
     agenda
         .children
         .iter()
+        .filter(|d| !answered || d.style != "invitation-day")
         .flat_map(|d| d.children.iter().map(move |e| (d, e)))
         .filter(|(_, e)| {
             e.style == "invitation"
@@ -582,7 +583,7 @@ impl Desk {
                 if answered {
                     "За этот период ответов нет"
                 } else {
-                    "За этот период новых приглашений нет"
+                    "Новых приглашений нет"
                 },
                 12.,
                 pal::MUTED,
@@ -760,6 +761,13 @@ mod tests {
         a.children[1].children.push(invalid);
         a.children[1].children[0].id = "same-meeting".into();
         assert_eq!(visible(&a, false).len(), 1);
+        let mut future = a.children[0].clone();
+        future.style = "invitation-day".into();
+        future.children[0].actions[0].target = "calendar:event~january".into();
+        future.children[1].actions[0].target = "calendar:event~busy".into();
+        a.children.push(future);
+        assert_eq!(visible(&a, false).len(), 2);
+        assert_eq!(visible(&a, true).len(), 1);
         let d = &mut a.children[0];
         assert_eq!(conflict(d, &d.children[0]), None);
         d.children[1].text = "10:30–11:00".into();

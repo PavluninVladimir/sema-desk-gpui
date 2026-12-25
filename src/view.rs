@@ -1833,7 +1833,9 @@ impl Desk {
                     }
                 })));
         }
-        if !self.dock.editors.is_empty() {column=column.child(self.parked(cx));}
+        if self.dock.editors.iter().any(|e| self.dock.active.as_ref() != Some(e)) {
+            column = column.child(div().flex_none().mb(px(10.)).child(self.parked(cx)));
+        }
         column=column.child(self.mail_filters(doc,cx));
         let needle=if dock::local_list(doc) {self.mail_query.trim().to_lowercase()}else{String::new()};
         let rows=history::visible(doc,&self.expanded_threads,&needle,self.mail_filter);
@@ -2867,6 +2869,11 @@ impl Desk {
             col = col.child(text(&comp.title, 13., pal::TEXT).font_weight(FontWeight::SEMIBOLD));
         }
         for f in comp.fields.iter().filter(|f| !hidden_field(f) || show_more) {
+            if form.starts_with("mail-sync-") && f.name == "minutes"
+                && self.values.get(&Self::field_key(&form, "mode")).map(String::as_str) != Some("timer")
+            {
+                continue;
+            }
             if form == "connect"
                 && matches!(f.name.as_str(), "provider_label" | "base_url" | "custom_model")
                 && self.values.get("connect/provider").map(String::as_str) != Some("Свой адрес")
