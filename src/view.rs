@@ -2867,6 +2867,11 @@ impl Desk {
             col = col.child(text(&comp.title, 13., pal::TEXT).font_weight(FontWeight::SEMIBOLD));
         }
         for f in comp.fields.iter().filter(|f| !hidden_field(f) || show_more) {
+            if form.starts_with("mail-sync-") && f.name == "minutes"
+                && self.values.get(&Self::field_key(&form, "mode")).map(String::as_str) != Some("timer")
+            {
+                continue;
+            }
             if form == "connect"
                 && matches!(f.name.as_str(), "provider_label" | "base_url" | "custom_model")
                 && self.values.get("connect/provider").map(String::as_str) != Some("Свой адрес")
