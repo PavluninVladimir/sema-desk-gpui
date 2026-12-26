@@ -62,6 +62,7 @@ impl Sidebar {
                 if next == shown {
                     return;
                 }
+                let dir = desk.profile.data.clone();
                 let sidebar = &mut desk.calendar_sidebar;
                 sidebar.preferred = next;
                 // При следующем движении предыдущая задача отменяется.
@@ -69,9 +70,7 @@ impl Sidebar {
                     cx.background_executor()
                         .timer(Duration::from_millis(250))
                         .await;
-                    if let Err(err) = crate::server::data_dir().and_then(|dir| {
-                        crate::link::save_value(&dir, KEY, serde_json::json!(f32::from(next)))
-                    }) {
+                    if let Err(err) = crate::link::save_value(&dir, KEY, serde_json::json!(f32::from(next))) {
                         eprintln!("Не удалось сохранить ширину календаря: {err}");
                     }
                 }));

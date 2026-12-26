@@ -1,6 +1,6 @@
 //! Проверка со своей сборкой ядра. Не запускается обычным cargo test.
 //! Нужны новый SEMA_DESK_DATA, тестовый SEMA_DESK_KEY и SEMA_DESK_SERVER.
-use super::{PID_FILE, data_dir, start};
+use super::{PID_FILE, start};
 use crate::api::{ActionRequest, Client, Fetched};
 use anyhow::{Result, ensure};
 use std::env;
@@ -19,7 +19,8 @@ fn isolated_restart() -> Result<()> {
             "не задано {name}"
         );
     }
-    let dir = data_dir()?;
+    let profile = crate::spaces::Home::locate()?.profile(crate::spaces::LOCAL);
+    let dir = profile.data.clone();
     ensure!(
         !dir.exists() && dir.parent().is_some_and(|p| p.is_dir()),
         "нужен новый каталог данных"
@@ -45,7 +46,7 @@ fn isolated_restart() -> Result<()> {
         );
         drop(occupied);
     }
-    let mut first = start()?;
+    let mut first = start(&profile, None)?;
     ensure!(
         first.fresh_phrase.is_none() && first.note.is_none(),
         "неожиданное резервное подключение"
@@ -197,7 +198,7 @@ fn isolated_restart() -> Result<()> {
         "событие не сохранено"
     );
     let current_pid = std::fs::read_to_string(dir.join(PID_FILE))?;
-    let duplicate = start();
+    let duplicate = start(&profile, None);
     ensure!(
         duplicate.is_err(),
         "повторное открытие того же профиля запустило ещё одно ядро"
@@ -208,7 +209,7 @@ fn isolated_restart() -> Result<()> {
     );
     first.stop();
     ensure!(!dir.join(PID_FILE).exists(), "остался файл процесса");
-    let mut second = start()?;
+    let mut second = start(&profile, None)?;
     ensure!(
         second.note.is_none() && second.token != first.token,
         "пропуск не обновлён или изменился транспорт"

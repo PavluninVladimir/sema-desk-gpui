@@ -54,10 +54,8 @@ fn apply(choice: Appearance, appearance: WindowAppearance, cx: &mut App) {
     cx.refresh_windows();
 }
 
-pub(super) fn restore(cx: &mut App) {
-    let v = crate::server::data_dir()
-        .ok()
-        .and_then(|d| crate::link::read_value(&d, "appearance"));
+pub(super) fn restore(dir: &std::path::Path, cx: &mut App) {
+    let v = crate::link::read_value(dir, "appearance");
     apply(
         parse(v.as_ref().and_then(|v| v.as_str()).unwrap_or_default()),
         cx.window_appearance(),
@@ -87,11 +85,9 @@ impl Desk {
                     menu = menu.item(PopupMenuItem::new(label).checked(choice == value).on_click(
                         move |_, win, cx| {
                             let _ = handle.update(cx, |this, cx| {
-                                if let Err(e) = crate::server::data_dir().and_then(|dir| {
-                                    crate::link::save_value(&dir, "appearance", id.into())
-                                }) {
+                                if let Err(e) = crate::link::save_value(&this.profile.data, "appearance", id.into()) {
                                     this.error = Some(format!("Не удалось сохранить тему. {e}"));
-                                } else {
+                                } else if this.visible.get() {
                                     apply(value, win.appearance(), cx);
                                 }
                                 cx.notify();

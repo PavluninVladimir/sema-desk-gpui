@@ -115,8 +115,11 @@ fn dispatch(req: &Value, dir: &Path, initialized: &mut bool) -> Option<Value> {
     };
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
 }
-pub fn serve() -> anyhow::Result<()> {
-    let dir = crate::server::data_dir()?;
+pub fn serve(requested: Option<&str>) -> anyhow::Result<()> {
+    let home = crate::spaces::Home::locate()?;
+    let id = requested.unwrap_or(crate::spaces::LOCAL);
+    anyhow::ensure!(home.read()?.spaces.iter().any(|space| space.id == id), "Пространство MCP не найдено");
+    let dir = home.data(id);
     let mut input = std::io::stdin().lock();
     let mut out = std::io::stdout().lock();
     let mut initialized = false;

@@ -24,11 +24,9 @@ pub(super) struct Alerts {
     last: Option<i64>,
 }
 impl Alerts {
-    pub(super) fn load() -> Self {
+    pub(super) fn load(dir: &std::path::Path) -> Self {
         Self {
-            enabled: crate::server::data_dir()
-                .ok()
-                .and_then(|d| crate::link::read_flag(&d, KEY))
+            enabled: crate::link::read_flag(dir, KEY)
                 .unwrap_or(false),
             ..Self::default()
         }
@@ -61,9 +59,9 @@ impl Alerts {
             self.label(&mut row.children);
         }
     }
-    pub(super) fn update(&mut self, doc: &mut dsl::Document) {
+    pub(super) fn update(&mut self, doc: &mut dsl::Document, visible: bool) {
         self.label(&mut doc.components);
-        if self.changed(doc.desk_alert) {
+        if self.changed(doc.desk_alert) && visible {
             #[cfg(target_os = "macos")]
             // SAFETY: нет аргументов или передаваемых ссылок, Objective-C сам
             // удерживает запрос. Метод асинхронно ставит одно оповещение в очередь.
@@ -104,7 +102,7 @@ impl Desk {
      _=>"Не удалось получить разрешение на уведомления. Попробуйте ещё раз."
     }.into());
                 #[cfg(target_os = "macos")]
-                if answer == 0 {
+                if answer == 0 && this.visible.get() {
                     open_path(
                         "x-apple.systempreferences:com.apple.Notifications-Settings.extension",
                     );
@@ -115,8 +113,7 @@ impl Desk {
         .detach();
     }
     fn save_alerts(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        match crate::server::data_dir()
-            .and_then(|d| crate::link::save_value(&d, KEY, enabled.into()))
+        match crate::link::save_value(&self.profile.data, KEY, enabled.into())
         {
             Ok(()) => {
                 self.alerts.enabled = enabled;

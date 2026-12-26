@@ -33,6 +33,19 @@ struct Reader {
     started: Instant,
     screen: String,
 }
+thread_local! {
+    static PAINTED: std::cell::RefCell<Option<WeakEntity<Reader>>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(super) fn hide(cx: &App) {
+    PAINTED.with_borrow_mut(|painted| {
+        if let Some(view) = painted.take().and_then(|reader| reader.upgrade()).and_then(|reader| reader.read(cx).view) {
+            // SAFETY: передаём живой дескриптор; пустой родитель скрывает представление.
+            unsafe { desk_letter_frame(view.as_ptr(), std::ptr::null_mut(), 0., 0., 0., 0., 0., 0., 0., 0., std::ptr::null()); }
+        }
+    });
+}
+
 impl Drop for Reader {
     fn drop(&mut self) {
         if let Some(view) = self.view {
@@ -156,7 +169,7 @@ impl RenderOnce for Letter {
             |_, _, _| (),
             move |bounds, _, window, cx| {
                 let clip = bounds.intersect(&window.content_mask().bounds);
-                let hidden = window.has_active_dialog(cx)
+                let hidden = window.has_active_dialog(cx) || workspace::letter_hidden(cx)
                     || !bounds.intersects(&window.content_mask().bounds);
                 let parent = if hidden {
                     std::ptr::null_mut()
@@ -166,7 +179,7 @@ impl RenderOnce for Letter {
                 let p = |v: Pixels| f64::from(f32::from(v));
                 // SAFETY: the native parent belongs to the window painting this frame.
                 // The paint closure holds reader and cannot outlive this window.
-                let _keep_alive = reader;
+                PAINTED.with_borrow_mut(|painted| *painted = (!hidden).then(|| reader.downgrade()));
                 let panel = update_dialog::exclusion(window, cx);
                 unsafe {
                     desk_letter_frame(

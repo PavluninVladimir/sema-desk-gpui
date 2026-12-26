@@ -359,8 +359,7 @@ impl Desk {
                 .accessibility_label(toggle_hint)
                 .on_click(cx.listener(|this, _, _, cx| {
                     this.mail_expanded = !this.mail_expanded;
-                    if let Err(e) = crate::server::data_dir()
-                        .and_then(|dir| mail_menu::save(&dir, this.mail_expanded))
+                    if let Err(e) = mail_menu::save(&this.profile.data, this.mail_expanded)
                     {
                         this.error = Some(format!("Не удалось сохранить вид меню почты. {e:#}"));
                     }

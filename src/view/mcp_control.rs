@@ -1,36 +1,27 @@
 use super::*;
 use crate::mcp;
 use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
-use std::cell::Cell;
 
-thread_local! { static ENABLED:Cell<bool>=const {Cell::new(false)}; }
 impl Desk {
     pub(super) fn start_mcp_watch(cx: &mut Context<Self>) {
-        let Ok(dir) = crate::server::data_dir() else {
-            return;
-        };
-        ENABLED.set(mcp::enabled(&dir));
         cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor()
                     .timer(Duration::from_millis(750))
                     .await;
-                if !ENABLED.get() {
-                    continue;
-                }
-                let free = this.update(cx, |this, _| {
-                    !this.busy
+                let available = this.read_with(cx, |this, _| {
+                    let free = this.visible.get()
+                        && !this.busy
                         && this.pending.is_none()
                         && !this.centre_open
                         && this.doc.is_some()
                         && !this.screen.contains(":new")
-                        && !this.screen.contains("compose")
+                        && !this.screen.contains("compose");
+                    free.then(|| this.profile.data.clone())
                 });
-                let Ok(free) = free else { break };
-                if !free {
-                    continue;
-                }
-                if let Some((title, screen)) = mcp::take(&dir) {
+                let Ok(available) = available else { break };
+                let Some(dir) = available else { continue };
+                if mcp::enabled(&dir) && let Some((title, screen)) = mcp::take(&dir) {
                     let _ = this.update(cx, |this, cx| {
                         this.pending = Some(Pending::Confirm {
                             action: dsl::Action {
@@ -52,9 +43,7 @@ impl Desk {
     }
 
     pub(super) fn accept_mcp(&mut self, screen: String, cx: &mut Context<Self>) {
-        if ENABLED.get()
-            && mcp::valid_target(&screen)
-            && crate::server::data_dir().is_ok_and(|dir| mcp::enabled(&dir))
+        if self.visible.get() && mcp::valid_target(&screen) && mcp::enabled(&self.profile.data)
         {
             self.navigate(screen, cx);
         } else {
@@ -65,7 +54,7 @@ impl Desk {
 
     pub(super) fn mcp_picker(&self, cx: &mut Context<Self>) -> AnyElement {
         let handle = cx.weak_entity();
-        let enabled = ENABLED.get();
+        let enabled = mcp::enabled(&self.profile.data);
         Button::new("desk-mcp").outline().small()
             .label(if enabled {"MCP включён"}else{"MCP"})
             .tooltip("Локальное управление разделами. Каждый переход нужно подтвердить в Desk.")
@@ -75,13 +64,12 @@ impl Desk {
                 let copy=handle.clone();
                 menu.item(PopupMenuItem::new(if enabled {"Выключить управление по MCP"}else{"Включить переходы с подтверждением"}).on_click(move|_,_,cx|{
                     let _=target.update(cx,|this,cx|{
-                        let result=crate::server::data_dir().and_then(|dir|{
-                            crate::link::save_value(&dir,mcp::KEY,(!enabled).into())?;
-                            if enabled{mcp::clear(&dir);}
-                            Ok(())
+                        let dir = &this.profile.data;
+                        let result=crate::link::save_value(dir,mcp::KEY,(!enabled).into()).map(|()| {
+                            if enabled { mcp::clear(dir); }
                         });
                         match result{
-                            Ok(())=>{ENABLED.set(!enabled);this.info=Some(if enabled{"Управление по MCP выключено."}else{"MCP включён. Подтверждайте переходы в Desk. Содержимое разделов клиенту недоступно."}.into());}
+                            Ok(())=>{this.info=Some(if enabled{"Управление по MCP выключено."}else{"MCP включён. Подтверждайте переходы в Desk. Содержимое разделов клиенту недоступно."}.into());}
                             Err(e)=>this.error=Some(format!("Не удалось сохранить настройку MCP. {e}"))
                         }
                         cx.refresh_windows();
@@ -89,7 +77,7 @@ impl Desk {
                 })).item(PopupMenuItem::new("Скопировать конфигурацию MCP").on_click(move|_,_,cx|{
                     let _=copy.update(cx,|this,cx|{
                         if let Ok(exe)=std::env::current_exe(){
-                            let config=serde_json::json!({"mcpServers":{"sema-desk":{"command":exe,"args":["--mcp"]}}});
+                            let config=serde_json::json!({"mcpServers":{"sema-desk":{"command":exe,"args":["--mcp", this.profile.id]}}});
                             cx.write_to_clipboard(ClipboardItem::new_string(config.to_string()));
                             this.info=Some("Конфигурация MCP скопирована. Вставьте её в настройки клиента.".into());
                         }else{this.error=Some("Не удалось определить путь к Desk.".into());}

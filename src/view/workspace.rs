@@ -1,0 +1,833 @@
+//! Одно окно, отдельные сущности экрана и черновики для каждого пространства.
+
+use super::*;
+use crate::spaces::{Color, Home, List, Space};
+use std::path::Path;
+
+struct WorkspaceHandle(WeakEntity<Workspace>);
+impl Global for WorkspaceHandle {}
+
+struct CurrentData(std::path::PathBuf);
+impl Global for CurrentData {}
+
+pub fn current_data(cx: &App) -> Option<&Path> {
+    cx.try_global::<CurrentData>().map(|data| data.0.as_path())
+}
+
+pub fn select_space(index: usize, cx: &mut App) {
+    let Some(handle) = cx.try_global::<WorkspaceHandle>().map(|h| h.0.clone()) else {
+        return;
+    };
+    let _ = handle.update(cx, |this, cx| {
+        if let Some(id) = this.list.spaces.get(index).map(|space| space.id.clone()) {
+            this.select(&id, cx);
+        }
+    });
+}
+
+struct Sessions<T>(HashMap<String, T>);
+
+impl<T> Sessions<T> {
+    fn open(&mut self, id: &str, create: impl FnOnce() -> T) -> &T {
+        self.0.entry(id.to_owned()).or_insert_with(create)
+    }
+}
+
+#[derive(Clone)]
+enum Mode {
+    Create,
+    Rename(String),
+}
+
+struct Form {
+    mode: Mode,
+    name: Entity<InputState>,
+    color: Color,
+    busy: bool,
+    error: Option<String>,
+}
+
+pub struct Workspace {
+    home: Option<Home>,
+    list: List,
+    active: Option<Entity<Desk>>,
+    desks: Sessions<Entity<Desk>>,
+    updater: Option<Entity<Desk>>,
+    error: Option<String>,
+    menu: Vec<FocusHandle>,
+    switch_focus: FocusHandle,
+    next_focus: Option<FocusHandle>,
+    appearance: Option<Subscription>,
+    form: Option<Form>,
+}
+
+impl Workspace {
+    pub fn new(cx: &mut Context<Self>) -> Self {
+        cx.set_global(WorkspaceHandle(cx.weak_entity()));
+        let mut this = Self {
+            home: None,
+            list: List::default(),
+            active: None,
+            desks: Sessions(HashMap::new()),
+            updater: None,
+            error: None,
+            menu: Vec::new(),
+            switch_focus: cx.focus_handle(),
+            next_focus: None,
+            appearance: None,
+            form: None,
+        };
+        this.reload(cx);
+        this
+    }
+
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        let result = Home::locate().and_then(|home| {
+            let list = home.open()?;
+            Ok((home, list))
+        });
+        match result {
+            Ok((home, list)) => {
+                self.error = None;
+                if self.updater.is_none() {
+                    let updater =
+                        cx.new(|cx| Desk::updates(home.profile(crate::spaces::LOCAL), cx));
+                    cx.observe(&updater, |_, _, cx| cx.notify()).detach();
+                    self.updater = Some(updater);
+                }
+                self.home = Some(home);
+                self.activate(list, cx);
+            }
+            Err(e) => {
+                self.error = Some(format!("{e:#}"));
+                cx.notify();
+            }
+        }
+    }
+
+    fn select(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.form.as_ref().is_some_and(|form| form.busy) {
+            return;
+        }
+        let Some(home) = &self.home else { return };
+        if id == self.list.current {
+            self.form = None;
+            self.close_menu(cx);
+            return;
+        }
+        match home.select(id) {
+            Ok(list) => {
+                self.form = None;
+                self.error = None;
+                self.activate(list, cx);
+            }
+            Err(e) => {
+                self.error = Some(format!("{e:#}"));
+                self.close_menu(cx);
+            }
+        }
+    }
+
+    fn activate(&mut self, list: List, cx: &mut Context<Self>) {
+        let Some(home) = &self.home else { return };
+        if let Some(old) = &self.active {
+            old.update(cx, |desk, _| {
+                desk.visible.set(false);
+                desk.phrase_shown = false;
+            });
+            #[cfg(target_os = "macos")]
+            html_letter::hide(cx);
+        }
+        let profile = home.profile(&list.current);
+        let data = profile.data.clone();
+        let desk = self
+            .desks
+            .open(&list.current, || {
+                cx.new(|cx| Desk::new(profile, Rc::new(Cell::new(true)), cx))
+            })
+            .clone();
+        desk.read(cx).visible.set(true);
+        cx.set_global(DeskHandle(desk.downgrade()));
+        cx.set_global(CurrentData(data.clone()));
+        self.active = Some(desk);
+        self.list = list;
+        appearance::restore(&data, cx);
+        crate::set_menus(cx);
+        self.close_menu(cx);
+    }
+
+    fn close_menu(&mut self, cx: &mut Context<Self>) {
+        self.menu.clear();
+        self.next_focus = self.caption().map(|_| self.switch_focus.clone());
+        cx.notify();
+    }
+
+    fn toggle_menu(&mut self, cx: &mut Context<Self>) {
+        if self.form.as_ref().is_some_and(|form| form.busy) {
+            return;
+        }
+        if !self.menu.is_empty() {
+            self.close_menu(cx);
+            return;
+        }
+        #[cfg(target_os = "macos")]
+        html_letter::hide(cx);
+        self.menu = (0..self.list.spaces.len() + 2)
+            .map(|_| cx.focus_handle())
+            .collect();
+        let index = self
+            .list
+            .spaces
+            .iter()
+            .position(|space| space.id == self.list.current)
+            .unwrap_or_default();
+        self.next_focus = Some(self.menu[index].clone());
+        cx.notify();
+    }
+
+    fn open_form(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
+        let (value, color) = match &mode {
+            Mode::Create => self
+                .list
+                .pending
+                .as_ref()
+                .map(|space| (space.name.as_str(), space.color))
+                .unwrap_or(("", Color::default())),
+            Mode::Rename(id) => self
+                .list
+                .spaces
+                .iter()
+                .find(|space| &space.id == id)
+                .map(|space| (space.name.as_str(), space.color))
+                .unwrap_or(("", Color::default())),
+        };
+        let value = value.to_owned();
+        let name = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Например, «Стройка»")
+                .default_value(value)
+        });
+        cx.observe(&name, |_, _, cx| cx.notify()).detach();
+        self.menu.clear();
+        self.next_focus = Some(name.read(cx).focus_handle(cx));
+        self.form = Some(Form {
+            mode,
+            name,
+            color,
+            busy: false,
+            error: None,
+        });
+        #[cfg(target_os = "macos")]
+        html_letter::hide(cx);
+        cx.notify();
+    }
+
+    fn cancel_form(&mut self, cx: &mut Context<Self>) {
+        if self.form.as_ref().is_some_and(|form| form.busy) {
+            return;
+        }
+        self.form = None;
+        self.close_menu(cx);
+    }
+
+    fn submit(&mut self, cx: &mut Context<Self>) {
+        let (Some(form), Some(home)) = (&mut self.form, self.home.clone()) else {
+            return;
+        };
+        if form.busy {
+            return;
+        }
+        let name = form.name.read(cx).value().to_string();
+        let color = form.color;
+        let mode = form.mode.clone();
+        form.busy = true;
+        form.error = None;
+        let task = cx.background_executor().spawn(async move {
+            match mode {
+                Mode::Create => home.create(&name, color),
+                Mode::Rename(id) => home.rename(&id, &name),
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(list) => {
+                        this.form = None;
+                        this.error = None;
+                        this.activate(list, cx);
+                    }
+                    Err(e) => {
+                        if let Some(form) = &mut this.form {
+                            form.busy = false;
+                            form.error = Some(format!("{e:#}"));
+                            this.next_focus = Some(form.name.read(cx).focus_handle(cx));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event.keystroke.key.as_str() {
+            "escape" if !self.menu.is_empty() => self.close_menu(cx),
+            "escape" if self.form.is_some() => self.cancel_form(cx),
+            "up" | "down" if !self.menu.is_empty() => {
+                let size = self.menu.len();
+                let focused = self
+                    .menu
+                    .iter()
+                    .position(|handle| handle.is_focused(window))
+                    .unwrap_or_default();
+                let next = if event.keystroke.key == "up" {
+                    (focused + size - 1) % size
+                } else {
+                    (focused + 1) % size
+                };
+                window.focus(&self.menu[next], cx);
+            }
+            _ => return,
+        }
+        cx.stop_propagation();
+    }
+
+    fn caption(&self) -> Option<&Space> {
+        self.home.as_ref().filter(|home| !home.single())?;
+        self.list.spaces.iter().find(|s| s.id == self.list.current)
+    }
+
+    fn switcher(&self, cx: &App) -> Option<Button> {
+        let space = self.caption()?;
+        let label = format!("Сменить пространство. Сейчас «{}»", space.name);
+        let handle = cx.global::<WorkspaceHandle>().0.clone();
+        Some(
+            Button::new("space-switcher")
+                .ghost()
+                .p_0()
+                .size(px(32.))
+                .rounded(px(9.))
+                .child(badge(&space.name, space.color, 32.))
+                .tooltip(s(&label))
+                .accessibility_label(s(&label))
+                .track_focus(&self.switch_focus)
+                .on_click(move |_, _, cx| {
+                    let _ = handle.update(cx, |this, cx| this.toggle_menu(cx));
+                }),
+        )
+    }
+
+    fn menu(&self, cx: &mut Context<Self>) -> AnyElement {
+        let mut items = v_flex().gap(px(2.));
+        for (index, space) in self.list.spaces.iter().enumerate() {
+            let id = space.id.clone();
+            let active = id == self.list.current;
+            let shortcut = if index < 9 {
+                format!(
+                    "{}{}",
+                    if cfg!(target_os = "macos") {
+                        "⌘"
+                    } else {
+                        "Ctrl+"
+                    },
+                    index + 1
+                )
+            } else {
+                String::new()
+            };
+            let label = format!(
+                "{}{} {}",
+                space.name,
+                if active {
+                    ", текущее пространство"
+                } else {
+                    ""
+                },
+                shortcut
+            );
+            items = items.child(
+                menu_button(eid(format!("space-{id}")))
+                    .accessibility_label(s(&label))
+                    .selected(active)
+                    .track_focus(&self.menu[index])
+                    .child(badge(&space.name, space.color, 32.))
+                    .child(
+                        text(&space.name, 13., pal::TEXT)
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .flex_1()
+                            .min_w_0()
+                            .truncate(),
+                    )
+                    .child(text(&shortcut, 12., pal::MUTED))
+                    .on_click(cx.listener(move |this, _, _, cx| this.select(&id, cx))),
+            );
+        }
+        let end = self.list.spaces.len();
+        let rename = self.list.current.clone();
+        let add_label = if self.list.pending.is_some() {
+            "Продолжить создание"
+        } else {
+            "Новое пространство"
+        };
+        let action_icon = |icon: &'static str| {
+            div()
+                .flex()
+                .flex_none()
+                .items_center()
+                .justify_center()
+                .size(px(32.))
+                .rounded(px(9.))
+                .border_1()
+                .border_color(c(pal::BORDER))
+                .child(
+                    Icon::default()
+                        .path(icon)
+                        .size(px(16.))
+                        .text_color(c(pal::MUTED)),
+                )
+        };
+        let menu = items
+            .child(div().h(px(1.)).bg(c(pal::BORDER)).my(px(6.)))
+            .child(
+                menu_button("space-new")
+                    .track_focus(&self.menu[end])
+                    .accessibility_label(add_label)
+                    .child(action_icon("icons/plus.svg"))
+                    .child(text(add_label, 13., pal::TEXT).flex_1())
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.open_form(Mode::Create, window, cx)),
+                    ),
+            )
+            .child(
+                menu_button("space-rename")
+                    .track_focus(&self.menu[end + 1])
+                    .accessibility_label("Переименовать пространство")
+                    .child(action_icon("icons/pencil.svg"))
+                    .child(text("Переименовать", 13., pal::TEXT).flex_1())
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_form(Mode::Rename(rename.clone()), window, cx)
+                    })),
+            );
+        deferred(
+            div()
+                .id("space-menu")
+                .absolute()
+                .top(px(10.))
+                .left(px(58.))
+                .w(px(300.))
+                .max_h(relative(0.9))
+                .overflow_y_scroll()
+                .p(px(6.))
+                .rounded(px(12.))
+                .bg(c(pal::CARD))
+                .border_1()
+                .border_color(c(pal::BORDER))
+                .shadow_lg()
+                .on_mouse_down_out(cx.listener(|this, event: &MouseDownEvent, _, cx| {
+                    if event.position.x >= px(rail::RAIL) || event.position.y >= px(48.) {
+                        this.close_menu(cx);
+                    }
+                }))
+                .child(menu),
+        )
+        .with_priority(2)
+        .into_any_element()
+    }
+
+    fn form_view(&self, form: &Form, cx: &mut Context<Self>) -> AnyElement {
+        let create = matches!(form.mode, Mode::Create);
+        let title = if create {
+            "Новое пространство"
+        } else {
+            "Переименовать пространство"
+        };
+        let save = if create {
+            "Создать пространство"
+        } else {
+            "Сохранить"
+        };
+        let value = form.name.read(cx).value();
+        let name = if value.trim().is_empty() {
+            "Название пространства"
+        } else {
+            value.trim()
+        };
+        let mut fields = v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap(px(22.))
+            .child(text(title, 20., pal::TEXT).font_weight(FontWeight::SEMIBOLD))
+            .child(
+                v_flex()
+                    .gap(px(6.))
+                    .child(text("Название", 13., pal::TEXT).font_weight(FontWeight::SEMIBOLD))
+                    .child(
+                        Input::new(&form.name)
+                            .aria_label("Название пространства")
+                            .w_full()
+                            .h(px(40.))
+                            .disabled(form.busy),
+                    ),
+            );
+        if create {
+            let mut colors = h_flex().gap(px(10.));
+            for color in Color::ALL {
+                let (label, _) = color.swatch();
+                let chosen = color == form.color;
+                colors = colors.child(
+                    Button::new(eid(format!("space-color-{label}")))
+                        .outline()
+                        .size(px(36.))
+                        .p_0()
+                        .rounded(px(10.))
+                        .selected(chosen)
+                        .disabled(form.busy)
+                        .tooltip(label)
+                        .accessibility_label(label)
+                        .child(badge(if chosen { "✓" } else { "" }, color, 30.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(form) = &mut this.form {
+                                form.color = color;
+                                cx.notify();
+                            }
+                        })),
+                );
+            }
+            fields = fields.child(
+                v_flex()
+                    .gap(px(8.))
+                    .child(text("Цвет значка", 13., pal::TEXT).font_weight(FontWeight::SEMIBOLD))
+                    .child(colors),
+            );
+        }
+        let buttons = h_flex()
+            .gap(px(10.))
+            .child(
+                Button::new("space-save")
+                    .primary()
+                    .label(if form.busy {
+                        "Сохраняю…"
+                    } else {
+                        save
+                    })
+                    .disabled(form.busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.submit(cx))),
+            )
+            .child(
+                Button::new("space-cancel")
+                    .outline()
+                    .label("Отмена")
+                    .disabled(form.busy)
+                    .on_click(cx.listener(|this, _, _, cx| this.cancel_form(cx))),
+            );
+        fields = fields
+            .child(buttons)
+            .when_some(form.error.as_ref(), |d, error| {
+                d.child(text(error, 13., pal::ALERT))
+            });
+        let mut content = h_flex().w_full().items_start().gap(px(56.)).child(fields);
+        if create {
+            let preview = v_flex().flex_1().min_w_0().gap(px(12.))
+                .child(text("Что получится", 15., pal::TEXT).font_weight(FontWeight::SEMIBOLD))
+                .child(v_flex().gap(px(12.)).p(px(18.)).rounded(px(12.)).bg(c(pal::CARD)).border_1().border_color(c(pal::BORDER))
+                    .child(h_flex().items_center().gap(px(12.)).child(badge(name, form.color, 32.))
+                        .child(text(name, 16., pal::TEXT).font_weight(FontWeight::SEMIBOLD).min_w_0().truncate()))
+                    .child(description("icons/folder.svg", "Своя база на этом компьютере. Почта, чаты и память других пространств сюда не попадают."))
+                    .child(description("icons/lock.svg", "Свой ключ и своя фраза восстановления. Сёма покажет её один раз.")));
+            content = content.child(preview);
+        }
+        h_flex()
+            .size_full()
+            .child(rail_box().when_some(self.switcher(cx), |rail, button| rail.child(button)))
+            .child(
+                v_flex()
+                    .id("space-form")
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .overflow_y_scroll()
+                    .p(px(32.))
+                    .gap(px(20.))
+                    .child(
+                        Button::new("space-form-back")
+                            .ghost()
+                            .self_start()
+                            .label("‹ К пространству")
+                            .disabled(form.busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel_form(cx))),
+                    )
+                    .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                        if event.keystroke.key == "enter"
+                            && this.form.as_ref().is_some_and(|f| {
+                                f.name.read(cx).focus_handle(cx).is_focused(window)
+                            })
+                        {
+                            cx.stop_propagation();
+                            this.submit(cx);
+                        }
+                    }))
+                    .child(content),
+            )
+            .into_any_element()
+    }
+}
+
+fn badge(name: &str, color: Color, size: f32) -> Div {
+    let letter = name
+        .chars()
+        .next()
+        .map(|ch| ch.to_uppercase().collect::<String>())
+        .unwrap_or_default();
+    div()
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .size(px(size))
+        .rounded(px(9.))
+        .bg(rgb(color.swatch().1))
+        .text_color(rgb(0xFFFFFF))
+        .text_size(px(14.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(letter)
+}
+
+fn menu_button(id: impl Into<ElementId>) -> Button {
+    Button::new(id)
+        .ghost()
+        .w_full()
+        .h(px(48.))
+        .px(px(8.))
+        .gap(px(10.))
+        .rounded(px(8.))
+}
+
+fn rail_box() -> Div {
+    v_flex()
+        .flex_none()
+        .w(px(rail::RAIL))
+        .h_full()
+        .bg(c(pal::MENU))
+        .border_r_1()
+        .border_color(c(pal::BORDER))
+        .pt(px(12.))
+        .items_center()
+}
+
+fn description(icon: &'static str, message: &str) -> Div {
+    h_flex()
+        .items_start()
+        .gap(px(10.))
+        .child(
+            Icon::default()
+                .path(icon)
+                .size(px(18.))
+                .text_color(c(pal::MUTED)),
+        )
+        .child(text(message, 13., pal::TEXT).flex_1().min_w_0())
+}
+
+impl Desk {
+    pub(super) fn space_button(&self, cx: &App) -> Option<Button> {
+        let host = cx.try_global::<WorkspaceHandle>()?.0.upgrade()?;
+        host.read(cx).switcher(cx)
+    }
+
+    pub(super) fn space_only_rail(&self, cx: &App) -> AnyElement {
+        rail_box()
+            .when_some(self.space_button(cx), |rail, button| rail.child(button))
+            .into_any_element()
+    }
+
+    pub(super) fn missing_key(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let name = cx
+            .try_global::<WorkspaceHandle>()
+            .and_then(|host| host.0.upgrade())
+            .and_then(|host| host.read(cx).caption().map(|space| space.name.clone()))
+            .unwrap_or_else(|| "Основное".into());
+        let mut card = v_flex().w_full().max_w(px(520.)).gap(px(12.)).p(px(20.))
+            .rounded(px(12.)).border_1().border_color(c(pal::BORDER)).bg(c(pal::CARD))
+            .child(text("Нет ключа", 15., pal::TEXT).font_weight(FontWeight::SEMIBOLD))
+            .child(h_flex().items_start().gap(px(10.))
+                .child(Icon::default().path("icons/lock.svg").size(px(18.)).text_color(c(pal::ALERT)))
+                .child(text(&format!("Хранилище ключей не отдало ключ «{name}». Остальные пространства доступны."), 13., pal::TEXT).flex_1().min_w_0()));
+        if let Some(input) = self.recovery.clone() {
+            let field = input.clone();
+            card = card
+                .child(Input::new(&input).aria_label("Фраза восстановления"))
+                .child(
+                    h_flex()
+                        .gap(px(8.))
+                        .child(
+                            Button::new("space-recover-submit")
+                                .primary()
+                                .label("Восстановить ключ")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let value = field.read(cx).value().trim().to_lowercase();
+                                    this.recovery = None;
+                                    this.start_profile(Some(value), cx);
+                                })),
+                        )
+                        .child(
+                            Button::new("space-recover-cancel")
+                                .outline()
+                                .label("Отмена")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.recovery = None;
+                                    cx.notify();
+                                })),
+                        ),
+                );
+        } else {
+            card = card.child(
+                h_flex()
+                    .gap(px(8.))
+                    .child(
+                        Button::new("space-recovery")
+                            .outline()
+                            .label("Ввести фразу восстановления")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let field = cx.new(|cx| {
+                                    InputState::new(window, cx)
+                                        .masked(true)
+                                        .placeholder("Фраза восстановления")
+                                });
+                                window.focus(&field.read(cx).focus_handle(cx), cx);
+                                this.recovery = Some(field);
+                                cx.notify();
+                            })),
+                    )
+                    .child(
+                        Button::new("space-retry-key")
+                            .ghost()
+                            .label("Попробовать снова")
+                            .on_click(cx.listener(|this, _, _, cx| this.retry(cx))),
+                    ),
+            );
+        }
+        card = card.when_some(self.error.as_ref(), |card, error| {
+            card.child(text(error, 13., pal::ALERT))
+        });
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .p(px(24.))
+            .child(card)
+            .into_any_element()
+    }
+}
+
+impl Render for Workspace {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.appearance.is_none() {
+            self.appearance = Some(appearance::observe(window));
+        }
+        if let Some(focus) = self.next_focus.take() {
+            window.focus(&focus, cx);
+        }
+        let content = if let Some(form) = &self.form {
+            self.form_view(form, cx)
+        } else if let Some(active) = self.active.clone() {
+            div()
+                .id(eid(format!("workspace-{}", self.list.current)))
+                .size_full()
+                .child(active)
+                .into_any_element()
+        } else {
+            v_flex()
+                .size_full()
+                .items_center()
+                .justify_center()
+                .gap(px(12.))
+                .p(px(24.))
+                .child(text(
+                    "Не удалось открыть список пространств",
+                    20.,
+                    pal::TEXT,
+                ))
+                .when_some(self.error.as_ref(), |d, e| {
+                    d.child(text(e, 13., pal::ALERT))
+                })
+                .child(
+                    Button::new("spaces-reload")
+                        .outline()
+                        .label("Попробовать снова")
+                        .on_click(cx.listener(|this, _, _, cx| this.reload(cx))),
+                )
+                .into_any_element()
+        };
+        let popup = (!self.menu.is_empty()).then(|| self.menu(cx));
+        let status = self.error.as_ref().filter(|_| self.active.is_some());
+        div()
+            .id("spaces-window")
+            .relative()
+            .size_full()
+            .bg(c(pal::BG))
+            .text_color(c(pal::TEXT))
+            .font_family("Golos Text")
+            .on_key_down(cx.listener(Self::key))
+            .child(content)
+            .when_some(popup, |d, menu| d.child(menu))
+            .when_some(status, |d, e| {
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom(px(18.))
+                        .left(px(62.))
+                        .p(px(12.))
+                        .rounded(px(8.))
+                        .bg(c(pal::ALERT_BG))
+                        .child(text(e, 13., pal::ALERT)),
+                )
+            })
+            .when_some(
+                self.updater
+                    .as_ref()
+                    .and_then(|u| u.read(cx).installation.clone()),
+                |d, panel| {
+                    d.child(panel.clone())
+                        .on_key_down(move |event, window, cx| {
+                            if event.keystroke.key == "escape" && !window.has_active_dialog(cx) {
+                                panel.update(cx, update_dialog::Installation::dismiss);
+                            }
+                        })
+                },
+            )
+    }
+}
+
+pub(super) fn letter_hidden(cx: &App) -> bool {
+    cx.try_global::<WorkspaceHandle>()
+        .and_then(|h| h.0.upgrade())
+        .is_some_and(|host| {
+            let host = host.read(cx);
+            !host.menu.is_empty() || host.form.is_some()
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Sessions;
+    use std::{cell::RefCell, collections::HashMap, rc::Rc};
+
+    #[test]
+    fn reopening_reuses_the_session_and_a_late_reply_stays_with_its_owner() {
+        let mut desks = Sessions(HashMap::new());
+        let first = desks
+            .open("local", || Rc::new(RefCell::new(("черновик A", ""))))
+            .clone();
+        let late = Rc::downgrade(&first);
+        let second = desks
+            .open("aabbccdd", || Rc::new(RefCell::new(("черновик B", ""))))
+            .clone();
+        late.upgrade().unwrap().borrow_mut().1 = "ответ A";
+        assert_eq!(*second.borrow(), ("черновик B", ""));
+        let reopened = desks.open("local", || panic!("Второй запуск первого пространства"));
+        assert!(Rc::ptr_eq(reopened, &first));
+        assert_eq!(*reopened.borrow(), ("черновик A", "ответ A"));
+    }
+}

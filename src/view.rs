@@ -38,17 +38,22 @@ mod reader;
 mod selection;
 mod mark_read;
 mod dock;
+mod workspace;
+pub use workspace::{Workspace, current_data, select_space};
 use crate::api::{ActionRequest, Client, Fetched};
 use crate::dsl;
 use crate::link::{Endpoint, Link};
 use crate::server::Embedded;
+use crate::spaces::Profile;
 use gpui_kit::component::button::{Button, ButtonVariants};
 use gpui_kit::component::input::{Input, InputState, Textarea, TextareaState};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::*;
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -159,6 +164,7 @@ enum Phase {
     Starting(String),
     Ready,
     Failed(String),
+    MissingKey,
 }
 
 enum Pending {
@@ -167,6 +173,9 @@ enum Pending {
 }
 
 pub struct Desk {
+    profile: Profile,
+    visible: Rc<Cell<bool>>,
+    recovery: Option<Entity<InputState>>,
     phase: Phase,
     server: Option<Arc<Mutex<Embedded>>>,
     client: Option<Client>,
@@ -176,6 +185,7 @@ pub struct Desk {
     schedule_state: calendar_sync::CalendarState,
     etag: Option<String>,
     request_generation: u64,
+    memory_load_on_show: Option<String>,
     draft_notice: Option<String>,
     screen: String,
     filter: String,
@@ -246,18 +256,19 @@ pub struct Desk {
     link_label: String,
     centre: Option<Entity<Desk>>,
     centre_open: bool,
-    appearance_observer: Option<Subscription>,
     centre_requested: bool,
     centre_focus: FocusHandle,
     centre_search: Option<Entity<InputState>>,
     centre_term: String,
-    _quit: Option<Subscription>,
 }
 
 /// Окно Сёмы для действий из меню приложения: они приходят без окна.
 struct DeskHandle(WeakEntity<Desk>);
 
 impl Global for DeskHandle {}
+
+struct UpdateHandle(WeakEntity<Desk>);
+impl Global for UpdateHandle {}
 
 /// Обновление в меню «Сёма». Меню перестраивает `set_menus`, а его зовут и
 /// изнутри обработчиков окна (смена связи) — читать само окно оттуда нельзя,
@@ -432,7 +443,7 @@ pub fn check_say(found: &Result<Option<(String, bool)>, String>, current: &str, 
 
 /// «Проверить обновления…» из меню.
 pub fn check_update(cx: &mut App) {
-    let Some(handle) = cx.try_global::<DeskHandle>().map(|h| h.0.clone()) else { return };
+    let Some(handle) = cx.try_global::<UpdateHandle>().map(|h| h.0.clone()) else { return };
     let _ = handle.update(cx, |desk, cx| desk.check_update_now(cx));
 }
 
@@ -450,7 +461,7 @@ pub fn toggle_auto_update(cx: &mut App) {
         eprintln!("Sema Desk: выбор «Обновлять автоматически» не сохранился: {e:#}");
     }
     crate::set_menus(cx);
-    let Some(handle) = cx.try_global::<DeskHandle>().map(|h| h.0.clone()) else { return };
+    let Some(handle) = cx.try_global::<UpdateHandle>().map(|h| h.0.clone()) else { return };
     let away = cx.active_window().is_none();
     let _ = handle.update(cx, |desk, cx| {
         desk.try_auto_install(away, cx);
@@ -460,7 +471,7 @@ pub fn toggle_auto_update(cx: &mut App) {
 
 /// «Обновить до …» из меню: поставить сам или открыть страницу выпуска.
 pub fn install_update(cx: &mut App) {
-    let Some(handle) = cx.try_global::<DeskHandle>().map(|h| h.0.clone()) else { return };
+    let Some(handle) = cx.try_global::<UpdateHandle>().map(|h| h.0.clone()) else { return };
     let _ = handle.update(cx, |desk, cx| {
         let Some(r) = desk.update.clone() else { return };
         if r.installable() {
@@ -480,42 +491,30 @@ pub fn switch_link(link: Link, cx: &mut App) {
 }
 
 impl Desk {
-    pub fn new(cx: &mut Context<Self>) -> Self {
-        // Библиотека перезагружает тему из своего реестра в конце первого
-        // цикла событий — поверх цветов, поставленных в main. Окно
-        // открывается позже, и здесь цвета Сёмы уже не перетираются.
-        appearance::restore(cx);
-        let quit = cx.on_app_quit(|this: &mut Desk, _cx| {
-            if let Some(server) = this.server.take() {
-                if let Ok(mut s) = server.lock() {
-                    s.stop();
-                }
-            }
-            async {}
-        });
-        cx.set_global(DeskHandle(cx.weak_entity()));
-        // Выпуски проверяются и тогда, когда встроенный Сёма не поднялся:
-        // новая версия бывает ровно тем, что чинит запуск.
+    fn new(profile: Profile, visible: Rc<Cell<bool>>, cx: &mut Context<Self>) -> Self {
+        let mut desk = Self::blank(profile, visible, cx);
+        Self::start_mcp_watch(cx);
+        desk.retry(cx);
+        desk
+    }
+
+    fn updates(profile: Profile, cx: &mut Context<Self>) -> Self {
+        cx.set_global(UpdateHandle(cx.weak_entity()));
         Self::start_update_watch(cx);
         Self::start_auto_install_watch(cx);
-        Self::start_mcp_watch(cx);
-        let updated_quietly = cx.try_global::<QuietStart>().is_some_and(|q| q.0);
-        let task = cx.background_executor().spawn(async move { crate::server::start() });
-        cx.spawn(async move |this, cx| {
-            let res = task.await;
-            let _ = this.update(cx, |this, cx| this.started(res, cx));
-        })
-        .detach();
-        let mut desk = Self::blank(cx);
-        desk._quit = Some(quit);
-        desk.updated_quietly = updated_quietly;
+        let mut desk = Self::blank(profile, Rc::new(Cell::new(false)), cx);
+        desk.updated_quietly = cx.try_global::<QuietStart>().is_some_and(|q| q.0);
         desk.update_failed = crate::update::last_rollback();
         desk.update_later = desk.update_failed.clone();
         desk
     }
 
-    fn blank(cx: &mut Context<Self>) -> Self {
+    fn blank(profile: Profile, visible: Rc<Cell<bool>>, cx: &mut Context<Self>) -> Self {
+        let dir = profile.data.clone();
         Desk {
+            profile,
+            visible,
+            recovery: None,
             phase: Phase::Starting("Запускаю Сёму…".into()),
             server: None,
             client: None,
@@ -525,6 +524,7 @@ impl Desk {
             schedule_state: Default::default(),
             etag: None,
             request_generation: 0,
+            memory_load_on_show: None,
             draft_notice: None,
             screen: String::new(),
             filter: String::new(),
@@ -555,9 +555,9 @@ impl Desk {
             calendar_menu: None,
             read_request: None,
             marking_read: Default::default(),
-            sidebar_visible: rail::initial(),
-            calendar_sidebar: calendar_sidebar::Sidebar::load(crate::server::data_dir().ok().as_deref()),
-            alerts: alerts::Alerts::load(),
+            sidebar_visible: rail::initial(&dir),
+            calendar_sidebar: calendar_sidebar::Sidebar::load(Some(&dir)),
+            alerts: alerts::Alerts::load(&dir),
             agenda: Default::default(),
             quick_input: None,
             quick_pending: None,
@@ -567,8 +567,8 @@ impl Desk {
             full_agenda: false,
             hours_scroll: ScrollHandle::new(),
             closed_mailboxes: HashSet::new(),
-            favorite_folders: folders::Favorites::read(crate::server::data_dir().ok().as_deref()),
-            mail_expanded: mail_menu::expanded(crate::server::data_dir().ok().as_deref()),
+            favorite_folders: folders::Favorites::read(Some(&dir)),
+            mail_expanded: mail_menu::expanded(Some(&dir)),
             attachments: Vec::new(),
             values: HashMap::new(),
             composer: None,
@@ -585,12 +585,10 @@ impl Desk {
             link_label: String::new(),
             centre: None,
             centre_open: false,
-            appearance_observer: None,
             centre_requested: false,
             centre_focus: cx.focus_handle(),
             centre_search: None,
             centre_term: String::new(),
-            _quit: None,
         }
     }
 
@@ -612,26 +610,9 @@ impl Desk {
                 // (для разработки и проверок), иначе — тот, что выберет Сёма.
                 let first = std::env::var("SEMA_DESK_SCREEN").unwrap_or_default();
                 self.navigate(first, cx);
-                let quiet = std::mem::take(&mut self.updated_quietly);
-                let result = crate::update::mark_started();
-                if let Some(crate::update::StartOutcome::RolledBack(v)) = result {
-                    self.update_failed = Some(v.clone());
-                    self.update_later = Some(v.clone());
-                    let mut detail = format!("Восстановлена версия {}. Обновление до {v} приостановлено.", crate::update::VERSION);
-                    if let Some(note) = note { detail.push_str(&format!("\n\n{note}")); }
-                    ask(cx, PromptLevel::Warning,
-                        format!("Не удалось запустить Sema Desk {v}"),
-                        format!("{detail}\n\nПовторить проверку?"),
-                        &["Повторить проверку", "Позже"],
-                        |choice, cx| if choice == 0 { check_update(cx) });
-                } else if quiet || result.is_some() {
-                    ask(cx, PromptLevel::Info,
-                        format!("Sema Desk обновлён до {}", crate::update::VERSION),
-                        note.unwrap_or_else(|| "Обновление установлено. Можно продолжать работу.".into()),
-                        &["Готово"], |_, _| {});
-                } else if let Some(note) = note {
-                    ask(cx, PromptLevel::Warning, "Подключение к Сёме".into(), note,
-                        &["Готово"], |_, _| {});
+                if let Some(note) = note { self.info = Some(note); }
+                if let Some(updater) = cx.try_global::<UpdateHandle>().map(|h| h.0.clone()) {
+                    let _ = updater.update(cx, |this, cx| this.mark_server_started(cx));
                 }
                 // после смены связи сервер новый, а опрос тот же: второй
                 // круг опроса удвоил бы запросы (выпуски проверяются с окна)
@@ -640,17 +621,50 @@ impl Desk {
                     self.start_poll(cx);
                 }
             }
+            Err(e) if e.is::<crate::server::RecoveryError>() => {
+                self.phase = Phase::MissingKey;
+                self.error = Some(format!("{e:#}"));
+            }
+            Err(e) if e.is::<crate::keystore::MissingKey>() => self.phase = Phase::MissingKey,
             Err(e) => self.phase = Phase::Failed(format!("{e:#}")),
         }
         cx.notify();
     }
 
+    fn mark_server_started(&mut self, cx: &mut Context<Self>) {
+        self.phase = Phase::Ready;
+        let quiet = std::mem::take(&mut self.updated_quietly);
+        let result = crate::update::mark_started();
+        if let Some(crate::update::StartOutcome::RolledBack(v)) = result {
+            self.update_failed = Some(v.clone());
+            self.update_later = Some(v.clone());
+            ask(cx, PromptLevel::Warning,
+                format!("Не удалось запустить Sema Desk {v}"),
+                format!("Восстановлена версия {}. Обновление до {v} приостановлено.\n\nПовторить проверку?", crate::update::VERSION),
+                &["Повторить проверку", "Позже"],
+                |choice, cx| if choice == 0 { check_update(cx) });
+        } else if quiet || result.is_some() {
+            ask(cx, PromptLevel::Info,
+                format!("Sema Desk обновлён до {}", crate::update::VERSION),
+                "Обновление установлено. Можно продолжать работу.".into(),
+                &["Готово"], |_, _| {});
+        }
+    }
+
     fn retry(&mut self, cx: &mut Context<Self>) {
+        self.start_profile(None, cx);
+    }
+
+    fn start_profile(&mut self, recovery: Option<String>, cx: &mut Context<Self>) {
+        self.error = None;
         self.phase = Phase::Starting("Запускаю Сёму…".into());
-        let task = cx.background_executor().spawn(async move { crate::server::start() });
+        let profile = self.profile.clone();
+        let task = cx.background_executor().spawn(async move { crate::server::start(&profile, recovery.as_deref()) });
         cx.spawn(async move |this, cx| {
             let res = task.await;
-            let _ = this.update(cx, |this, cx| this.started(res, cx));
+            let _ = this.update(cx, |this, cx| {
+                this.started(res, cx);
+            });
         })
         .detach();
         cx.notify();
@@ -660,7 +674,7 @@ impl Desk {
     /// перезапустить его: сервер останавливается начисто и поднимается
     /// снова на том же каталоге данных.
     fn switch_link(&mut self, link: Link, cx: &mut Context<Self>) {
-        let saved = crate::server::data_dir().and_then(|data| crate::link::save(&data, link));
+        let saved = crate::link::save(&self.profile.data, link);
         if let Err(e) = saved {
             self.error = Some(format!("Выбор связи не сохранился: {e:#}"));
             cx.notify();
@@ -679,6 +693,7 @@ impl Desk {
         self.centre_requested = false;
         self.centre_open = false;
         let old = self.server.take();
+        let profile = self.profile.clone();
         self.replies.clear();
         self.client = None;
         self.phase = Phase::Starting(
@@ -692,7 +707,7 @@ impl Desk {
             if let Some(mut s) = old.as_ref().and_then(|o| o.lock().ok()) {
                 s.stop();
             }
-            crate::server::start()
+            crate::server::start(&profile, None)
         });
         cx.spawn(async move |this, cx| {
             let res = task.await;
@@ -710,7 +725,8 @@ impl Desk {
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |this, cx| match res {
-                Ok(url) => open_path(&url),
+                Ok(url) if this.visible.get() => open_path(&url),
+                Ok(_) => {},
                 Err(e) => {
                     this.error = Some(format!("{e:#}"));
                     cx.notify();
@@ -748,7 +764,7 @@ impl Desk {
         if self.centre.is_none() {
             let input = cx.new(|cx| InputState::new(window, cx).placeholder("Поиск по настройкам"));
             let child = cx.new(|cx| {
-                let mut desk = Self::blank(cx);
+                let mut desk = Self::blank(self.profile.clone(), self.visible.clone(), cx);
                 desk.phase = Phase::Ready;
                 desk.client = Some(client);
                 desk.centre_search = Some(input);
@@ -917,6 +933,12 @@ impl Desk {
             let _ = this.update(cx, |this, cx| {
                 if this.request_generation != generation { return; }
                 this.busy = false;
+                let memory = screen.split([':', '~', '@']).next() == Some("memory")
+                    || screen.starts_with("tasks:personal~wiki");
+                if memory && !this.visible.get() {
+                    this.memory_load_on_show = Some(screen);
+                    return;
+                }
                 match res {
                     Ok(Fetched::Changed(doc, tag)) => {
                         this.sync_screen(doc, tag, screen, cx);
@@ -938,7 +960,7 @@ impl Desk {
             eprintln!("экран: спросил {built:?}, active {:?}, screen {:?}", doc.active, doc.screen);
         }
         if !self.dock.embedded {
-            self.alerts.update(&mut doc);
+            self.alerts.update(&mut doc, self.visible.get());
         }
         if built.starts_with("calendar:colors~") || built.starts_with("calendar:hours~") {
             if let Some(old)=self.doc.as_ref().filter(|d|calendar::navigation(d).is_some()){
@@ -997,7 +1019,7 @@ impl Desk {
                 .await;
             if this
                 .update(cx, |this, cx| {
-                    if this.busy || this.pending.is_some() || this.screen != asked || generation != this.request_generation {
+                    if !this.visible.get() || this.busy || this.pending.is_some() || this.screen != asked || generation != this.request_generation {
                         return;
                     }
                     this.refresh_day(cx);
@@ -1249,7 +1271,7 @@ impl Desk {
     }
 
     fn poll_job(&self) -> Option<(Client, String, String, String, Option<String>, u64)> {
-        if self.busy || self.pending.is_some() || !matches!(self.phase, Phase::Ready) {
+        if !self.visible.get() || self.busy || self.pending.is_some() || !matches!(self.phase, Phase::Ready) {
             return None;
         }
         Some((self.client.clone()?, self.screen.clone(), self.filter.clone(), self.query_for(&self.screen), self.etag.clone(), self.request_generation))
@@ -1398,10 +1420,10 @@ impl Desk {
 
     fn open_file(&mut self, id: String, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else { return };
+        let dir = self.profile.data.join("tmp").join("downloads");
         let task = cx.background_executor().spawn(async move {
             let (bytes, name) = client.file(&id)?;
-            let dir = std::env::temp_dir().join("SemaDesk");
-            std::fs::create_dir_all(&dir)?;
+            crate::spaces::private_dir(&dir)?;
             let safe: String = name.chars().filter(|c| !matches!(c, '/' | '\\' | ':')).collect();
             let path = dir.join(if safe.is_empty() { format!("file-{id}") } else { safe });
             std::fs::write(&path, bytes)?;
@@ -1411,7 +1433,8 @@ impl Desk {
             let res = task.await;
             let _ = this.update(cx, |this, cx| {
                 match res {
-                    Ok(path) => open_path(&path.to_string_lossy()),
+                    Ok(path) if this.visible.get() => open_path(&path.to_string_lossy()),
+                    Ok(_) => {},
                     Err(e) => this.error = Some(format!("{e:#}")),
                 }
                 cx.notify();
@@ -1750,7 +1773,7 @@ impl Desk {
                     .tooltip(hint).accessibility_label(hint)
                     .on_click(cx.listener(move|this,_,_,cx|{
                        cx.stop_propagation();
-                       if let Err(e)=crate::server::data_dir().and_then(|dir|this.favorite_folders.toggle(&dir,&key)){
+                       if let Err(e)=this.favorite_folders.toggle(&this.profile.data,&key){
                           this.error=Some(format!("Не удалось сохранить избранное. {e}"));
                        }
                        cx.notify();
@@ -2089,7 +2112,10 @@ impl Desk {
                             .small()
                             .label("Записал")
                             .on_click(cx.listener(|this, _, _, cx| {
-                                this.phrase = None;
+                                match crate::keystore::confirm(&this.profile) {
+                                    Ok(()) => { this.phrase = None; this.phrase_shown = false; }
+                                    Err(e) => this.error = Some(format!("Не удалось сохранить подтверждение: {e}")),
+                                }
                                 cx.notify();
                             }))
                             .into_any_element()
@@ -3297,8 +3323,8 @@ fn contains_screen(scr: &dsl::Screen, id: &str) -> bool {
 
 impl Render for Desk {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self.centre_search.is_none() && !self.dock.embedded && self.appearance_observer.is_none() {
-            self.appearance_observer = Some(appearance::observe(window));
+        if self.visible.get() && let Some(screen) = self.memory_load_on_show.take() {
+            self.load(screen, cx);
         }
         if std::mem::take(&mut self.centre_requested) {
             self.show_centre(window, cx);
@@ -3328,6 +3354,7 @@ impl Render for Desk {
                         .on_click(cx.listener(|this, _, _, cx| this.retry(cx))),
                 )
                 .into_any_element(),
+            Phase::MissingKey => self.missing_key(cx),
             Phase::Ready => match self.doc.clone() {
                 Some(doc) => self.ready(&doc, window.viewport_size().width, cx),
                 None => v_flex()
@@ -3351,6 +3378,14 @@ impl Render for Desk {
         } else {
             body
         };
+        let rail_needed = !self.dock.embedded && self.centre_search.is_none()
+            && (self.doc.is_none() || (self.centre_open && window.viewport_size().width < px(
+                if self.doc.as_ref().is_some_and(|doc| !doc.panel.is_empty()) { 1650. } else { 1430. }))
+                || !matches!(self.phase, Phase::Ready));
+        let body = if rail_needed {
+            h_flex().size_full().child(self.space_only_rail(cx))
+                .child(div().flex_1().min_w_0().h_full().child(body)).into_any_element()
+        } else { body };
         let workspace=!self.centre_open && !self.dock.embedded && self.centre_search.is_none()
             && self.doc.as_ref().is_some_and(|doc|doc.panel_kind=="mail" || calendar::navigation(doc).is_some());
         if workspace && window.focused(cx).is_none(){window.focus(&self.workspace_focus,cx);}
@@ -3358,14 +3393,7 @@ impl Render for Desk {
             .when(workspace || self.dock.embedded || self.doc.as_ref().is_some_and(|d|d.active=="calendar"),|d|d.font_family("Golos Text"))
             .when(workspace,|d|d.track_focus(&self.workspace_focus)
                 .on_key_down(cx.listener(Self::workspace_key))).child(body)
-            .when_some(self.installation.clone(), |d, panel| {
-                let handle=panel.clone();
-                d.child(panel).on_key_down(move |event, window, cx| {
-                    if event.keystroke.key=="escape" && !window.has_active_dialog(cx) {
-                        handle.update(cx,update_dialog::Installation::dismiss);
-                    }
-                })
-            })
+
     }
 }
 
