@@ -761,6 +761,7 @@ impl Desk {
     // Смена подключения сбрасывает обе области, сворачивание сохраняет ввод.
     fn show_centre(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else { return };
+        let memory = self.doc.as_ref().is_some_and(|doc| doc.active_panel == "memory");
         if self.centre.is_none() {
             let input = cx.new(|cx| InputState::new(window, cx).placeholder("Поиск по настройкам"));
             let child = cx.new(|cx| {
@@ -768,15 +769,27 @@ impl Desk {
                 desk.phase = Phase::Ready;
                 desk.client = Some(client);
                 desk.centre_search = Some(input);
-                desk.load("settings".into(), cx);
+                let initial = if memory { "settings:memory" } else { "settings" };
+                desk.load(initial.into(), cx);
                 desk
             });
             // Заголовок с поиском или возвратом зависит от документа панели.
             cx.observe(&child, |_, _, cx| cx.notify()).detach();
             self.centre = Some(child);
+        } else if memory {
+            // В свёрнутой панели другой раздел может хранить несохранённую форму.
+            if let Some(child) = &self.centre {
+                child.update(cx, |desk, cx| {
+                    if desk.screen == "settings" && !desk.busy {
+                        desk.navigate("settings:memory".into(), cx);
+                    }
+                });
+            }
         }
         self.centre_open = true;
-        if let Some(input) = self.centre.as_ref().and_then(|desk| desk.read(cx).centre_search.clone()) {
+        if let Some(input) = self.centre.as_ref().map(|desk| desk.read(cx))
+            .filter(|desk| desk.screen == "settings" || (!memory && desk.doc.is_none()))
+            .and_then(|desk| desk.centre_search.clone()) {
             let handle = input.read(cx).focus_handle(cx);
             window.focus(&handle, cx);
         }
@@ -818,6 +831,15 @@ impl Desk {
             top = top.child(Button::new("centre-back").label("К разделам").disabled(child.busy)
                 .on_click(cx.listener(move |_, _, _, cx| {
                     target.update(cx, |desk, cx| desk.navigate("settings".into(), cx));
+                })));
+        }
+        if self.doc.as_ref().is_some_and(|doc| doc.active_panel == "memory")
+            && !in_catalog && !child.screen.starts_with("settings:memory")
+        {
+            let target = panel.clone();
+            top = top.child(Button::new("centre-memory").label("Память").disabled(child.busy)
+                .on_click(cx.listener(move |_, _, _, cx| {
+                    target.update(cx, |desk, cx| desk.navigate("settings:memory".into(), cx));
                 })));
         }
         top = top.child(Button::new("centre-close").label("Закрыть")

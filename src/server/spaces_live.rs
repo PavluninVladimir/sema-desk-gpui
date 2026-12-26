@@ -1,7 +1,7 @@
 //! Проверка с настоящим Сёмой. Нужен новый временный корень и sqlite3.
 use super::{PID_FILE, start};
 use crate::{
-    api::{Client, Fetched},
+    api::{ActionRequest, Client, Fetched},
     spaces::{Color, Home, Profile},
 };
 use anyhow::{Context, Result, ensure};
@@ -52,11 +52,21 @@ fn isolated_memory() -> Result<()> {
     };
     let a = seed(&local, A)?;
     let b = seed(&work, B)?;
-    for _ in 0..2 {
+    for round in 0..2 {
         let first = start(&local, None)?;
         let second = start(&work, None)?;
         let client_a = Client::new(&first.at, first.token.clone());
         let client_b = Client::new(&second.at, second.token.clone());
+        if round == 0 {
+            for (client, value) in [(&client_a, "75"), (&client_b, "90")] {
+                client.action(&ActionRequest {
+                    screen: "settings:memory".into(),
+                    action: "save_memory_auto".into(),
+                    params: [("auto_above".into(), value.into())].into(),
+                    ..Default::default()
+                })?;
+            }
+        }
         let pid_a = fs::read(local.data.join(PID_FILE))?;
         let pid_b = fs::read(work.data.join(PID_FILE))?;
         ensure!(pid_a != pid_b, "Пространства получили один процесс");
@@ -66,6 +76,17 @@ fn isolated_memory() -> Result<()> {
             (&local, &client_a, a, A, B),
         ] {
             home.select(&profile.id)?;
+            let Fetched::Changed(settings, _) = client.screen("settings:memory", "", None)? else {
+                anyhow::bail!("Нет настроек памяти")
+            };
+            let threshold = settings.components.iter().flat_map(|c| &c.children)
+                .find(|c| c.id == "memory-auto")
+                .and_then(|form| form.fields.iter().find(|f| f.name == "auto_above"))
+                .context("Нет порога разбора памяти")?;
+            ensure!(
+                threshold.value == if profile.id == local.id { "75" } else { "90" },
+                "Порог разбора памяти не сохранился в своём пространстве"
+            );
             check_marker(client, "memory", id, own, other)?;
             check_marker(client, &format!("memory:rec:{id}"), id, own, other)?;
             check_index(profile, id, own, other)?;
