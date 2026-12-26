@@ -5,10 +5,8 @@ pub(super) const RAIL: f32 = 52.;
 pub(super) const MENU: f32 = 236.;
 const KEY: &str = "sidebarVisible";
 
-pub(super) fn initial() -> bool {
-    crate::server::data_dir()
-        .ok()
-        .and_then(|d| crate::link::read_flag(&d, KEY))
+pub(super) fn initial(dir: &std::path::Path) -> bool {
+    crate::link::read_flag(dir, KEY)
         .unwrap_or(true)
 }
 
@@ -94,8 +92,7 @@ impl Desk {
                 if !shown && this.agenda.open && compact {
                     this.agenda.close();
                 }
-                if let Err(e) = crate::server::data_dir()
-                    .and_then(|dir| crate::link::save_value(&dir, KEY, this.sidebar_visible.into()))
+                if let Err(e) = crate::link::save_value(&this.profile.data, KEY, this.sidebar_visible.into())
                 {
                     this.error = Some(format!("Не удалось сохранить вид меню. {e}"));
                 }
@@ -142,6 +139,7 @@ impl Desk {
             .py(px(12.))
             .items_center()
             .gap(px(12.))
+            .when_some(self.space_button(cx), |rail, button| rail.child(button))
             .child(if visibility.is_some() {
                 toggle.into_any_element()
             } else {

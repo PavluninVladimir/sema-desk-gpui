@@ -4,77 +4,42 @@
 //! (`link.rs`), пускает по пропуску, который приложение придумывает при
 //! каждом запуске (SEMA_DESK_TOKEN), а данные держит в своём каталоге.
 
+mod processes;
 mod profile;
 
 use crate::api::Client;
 use crate::keystore;
 use crate::link::{self, Endpoint, Link};
-use anyhow::{anyhow, Context as _, Result};
+use crate::spaces::{self, Profile};
+use processes::{Running, SERVERS};
+use anyhow::{anyhow, ensure, Context as _, Result};
 use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::Mutex;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const PID_FILE: &str = "desk-server.pid";
 const LOG_FILE: &str = "desk-server.log";
 const START_LIMIT: Duration = Duration::from_secs(60);
 
-/// Номер процесса встроенного Сёмы — для остановки по сигналу, когда до
-/// окна и его состояния уже не добраться.
-static CHILD: AtomicI32 = AtomicI32::new(0);
-static PID_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
-
-/// Приложение получило SIGTERM или SIGINT: та же чистая остановка, что при
-/// обычном выходе.
-#[cfg(unix)]
-pub fn stop_on_signal() {
-    let pid = CHILD.swap(0, Ordering::SeqCst);
-    if pid <= 0 {
-        return;
-    }
-    unsafe {
-        libc::kill(pid, libc::SIGTERM);
-        let until = Instant::now() + Duration::from_secs(8);
-        let mut status = 0;
-        while Instant::now() < until {
-            if libc::waitpid(pid, &mut status, libc::WNOHANG) == pid {
-                if let Some(p) = PID_PATH.lock().ok().and_then(|g| g.clone()) {
-                    let _ = fs::remove_file(p);
-                }
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        libc::kill(pid, libc::SIGKILL);
-    }
+/// При выходе сначала останавливаем все запущенные нами процессы.
+pub fn shutdown() {
+    SERVERS.shutdown();
 }
 
 pub struct Embedded {
-    child: Option<Child>,
+    process: Option<Arc<Mutex<Running>>>,
     profile_lock: Option<fs::File>,
     pub at: Endpoint,
     pub token: String,
     /// Связь вышла не той, что выбрана: почему (показывается в окне).
     pub note: Option<String>,
     pub version: String,
-    pub data: PathBuf,
     /// Фраза восстановления, заведённая при этом запуске.
     pub fresh_phrase: Option<String>,
-}
-
-/// Каталог данных встроенного Сёмы. SEMA_DESK_DATA — для разработки.
-pub fn data_dir() -> Result<PathBuf> {
-    if let Ok(v) = std::env::var("SEMA_DESK_DATA") {
-        if !v.is_empty() {
-            return Ok(PathBuf::from(v));
-        }
-    }
-    let base = dirs::data_dir().ok_or_else(|| anyhow!("не нашёл каталог данных пользователя"))?;
-    Ok(base.join("SemaDesk").join("local"))
 }
 
 /// Где лежит сервер: рядом с приложением (в сборке .app — Contents/MacOS
@@ -83,7 +48,7 @@ pub fn data_dir() -> Result<PathBuf> {
 pub fn server_binary() -> Result<PathBuf> {
     if let Ok(v) = std::env::var("SEMA_DESK_SERVER") {
         if !v.is_empty() {
-            return Ok(PathBuf::from(v));
+            return Ok(std::path::absolute(v)?);
         }
     }
     let name = if cfg!(windows) { "sema-server.exe" } else { "sema-server" };
@@ -181,26 +146,27 @@ impl From<std::io::Error> for Fail {
     }
 }
 
-pub fn start() -> Result<Embedded> {
-    let bin = server_binary()?;
-    let data = data_dir()?;
-    fs::create_dir_all(&data).with_context(|| format!("каталог данных {}", data.display()))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&data, fs::Permissions::from_mode(0o700));
+pub fn start(profile: &Profile, recovery: Option<&str>) -> Result<Embedded> {
+    let data = &profile.data;
+    spaces::private_dir(data)?;
+    let profile_lock = profile::acquire(data)?;
+    for name in ["sema.db", "sema.db-wal", "sema.db-shm"] {
+        ensure!(!data.join(name).symlink_metadata().is_ok_and(|meta| meta.is_symlink()),
+            "Файл {name} должен находиться в каталоге пространства");
     }
-    let profile_lock = profile::acquire(&data)?;
-    stop_stale(&data, &bin);
-    // ключ берётся один раз: при первом запуске он заводится здесь, и
-    // фраза восстановления не должна потеряться на повторной попытке
-    let key = keystore::key()?;
+    let bin = server_binary()?;
+    stop_stale(data, &bin);
+    if let Some(value) = recovery {
+        check_recovery(&bin, data, value).and_then(|()| keystore::restore(profile, value))
+            .map_err(RecoveryError)?;
+    }
+    let key = keystore::prepare(profile, false)?;
     let fresh = key.fresh.then(|| key.value.clone());
-    let want = link::chosen(&data);
+    let want = link::chosen(data);
     let mut note = None;
     let first = match want {
         #[cfg(unix)]
-        Link::Socket => match link::socket_path(&data) {
+        Link::Socket => match link::socket_path(data) {
             Some(path) => Endpoint::Socket(path),
             None => {
                 note = Some(format!(
@@ -212,12 +178,12 @@ pub fn start() -> Result<Embedded> {
         },
         _ => Endpoint::Port(free_port()?),
     };
-    let mut emb = match launch(&bin, &data, &key.value, first.clone()) {
+    let mut emb = match launch(&bin, data, &key.value, first.clone()) {
         Ok(emb) => emb,
         // сервер не поднялся на сокете (например, собран до того, как
         // научился слушать файл) — тот же Сёма по порту, и об этом сказано
         Err(Fail::Exited(e)) if first.link() == Link::Socket => {
-            let emb = launch(&bin, &data, &key.value, Endpoint::Port(free_port()?)).map_err(|f| match f {
+            let emb = launch(&bin, data, &key.value, Endpoint::Port(free_port()?)).map_err(|f| match f {
                 Fail::Exited(e) | Fail::Other(e) => e,
             })?;
             let _ = e;
@@ -235,32 +201,55 @@ pub fn start() -> Result<Embedded> {
     Ok(emb)
 }
 
+fn command(bin: &Path, data: &Path, key: &str) -> Result<Command> {
+    let mut cmd = Command::new(std::path::absolute(bin)?);
+    cmd.env_clear();
+    // Другие SEMA_*, учётные данные оболочки и настройки соседних экземпляров
+    // в сервер не передаём. Для внешних программ оставляем системный поиск.
+    for name in ["PATH", "LANG", "LC_ALL", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"] {
+        if let Some(value) = std::env::var_os(name) { cmd.env(name, value); }
+    }
+    let temp = data.join("tmp");
+    spaces::private_dir(&temp)?;
+    let zone = crate::api::local_timezone();
+    if !zone.is_empty() { cmd.env("TZ", zone); }
+    cmd.arg("-config").arg(data.join("config.yaml")).current_dir(data)
+        .env("SEMA_DATA", data).env("SEMA_KEY", key).env("SEMA_KEY_ENV", "SEMA_KEY")
+        .env("HOME", data).env("USERPROFILE", data)
+        .env("APPDATA", data).env("LOCALAPPDATA", data)
+        .env("TMPDIR", &temp).env("TEMP", &temp).env("TMP", &temp)
+        .stdin(Stdio::null());
+    Ok(cmd)
+}
+
+#[derive(Debug)]
+pub struct RecoveryError(anyhow::Error);
+impl std::fmt::Display for RecoveryError {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(out, "{:#}", self.0)
+    }
+}
+impl std::error::Error for RecoveryError {}
+
+fn check_recovery(bin: &Path, data: &Path, value: &str) -> Result<()> {
+    crate::phrase::validate(value)?;
+    let status = command(bin, data, value)?.arg("-doctor").args(["-listen", "127.0.0.1:0"]).output()
+        .context("Не удалось проверить фразу восстановления")?;
+    // Самоосмотр может сообщить и о других настройках. Здесь нужен только его ответ о ключе.
+    let text = String::from_utf8_lossy(&status.stdout);
+    ensure!(text.lines().filter_map(|line| line.split_once(']'))
+        .any(|(_, line)| line.trim().strip_prefix("Ключ шифрования").is_some_and(|s| s.trim() == "подходит")),
+        "Не удалось подтвердить фразу восстановления для базы этого пространства");
+    Ok(())
+}
+
 fn launch(bin: &Path, data: &Path, key: &str, at: Endpoint) -> std::result::Result<Embedded, Fail> {
     let token = new_token()?;
     let log_path = data.join(LOG_FILE);
     let log = OpenOptions::new().create(true).append(true).open(&log_path)?;
-    let mut cmd = Command::new(bin);
-    // На macOS и Linux Go иначе называет локальную зону «Local».
-    // Календарю для сохранения встреч нужно переносимое имя IANA.
-    let zone = crate::api::local_timezone();
-    if !zone.is_empty() {
-        cmd.env("TZ", zone);
-    }
-    cmd.arg("-config")
-        .arg(data.join("config.yaml"))
-        .current_dir(data)
-        .env("SEMA_DATA", data)
-        .env("SEMA_LISTEN", at.listen())
-        .env("SEMA_KEY", key)
-        .env("SEMA_DESK_TOKEN", &token)
-        .env_remove("SEMA_KEY_ENV")
-        .env_remove("SEMA_TLS_LISTEN")
-        .env_remove("SEMA_TLS_CERT")
-        .env_remove("SEMA_TLS_KEY")
-        .env_remove("SEMA_HOST_ALIAS")
-        .stdin(Stdio::null())
-        .stdout(log.try_clone()?)
-        .stderr(log);
+    let mut cmd = command(bin, data, key)?;
+    cmd.env("SEMA_LISTEN", at.listen()).env("SEMA_DESK_TOKEN", &token)
+        .stdout(log.try_clone()?).stderr(log);
     #[cfg(unix)]
     unsafe {
         use std::os::unix::process::CommandExt;
@@ -273,44 +262,36 @@ fn launch(bin: &Path, data: &Path, key: &str, at: Endpoint) -> std::result::Resu
             Ok(())
         });
     }
-    let child = cmd.spawn().with_context(|| format!("не запустился {}", bin.display()))?;
-    CHILD.store(child.id() as i32, Ordering::SeqCst);
-    let _ = fs::write(data.join(PID_FILE), child.id().to_string());
-    if let Ok(mut g) = PID_PATH.lock() {
-        *g = Some(data.join(PID_FILE));
-    }
+    let process = SERVERS.spawn(&mut cmd, data.join(PID_FILE))
+        .with_context(|| format!("Не запустился {}", bin.display()))?;
     let mut emb = Embedded {
-        child: Some(child),
+        process: Some(process.clone()),
         profile_lock: None,
         at: at.clone(),
         token: token.clone(),
         note: None,
         version: String::new(),
-        data: data.to_path_buf(),
         fresh_phrase: None,
     };
     let client = Client::new(&at, token);
     let until = Instant::now() + START_LIMIT;
     loop {
-        if let Some(child) = emb.child.as_mut() {
-            if let Some(status) = child.try_wait()? {
-                // try_wait уже забрал процесс. В stop больше
-                // нечего ждать, поэтому очищаем его PID до запасного запуска.
-                emb.child = None;
-                CHILD.store(0, Ordering::SeqCst);
-                let _ = fs::remove_file(data.join(PID_FILE));
-                return Err(Fail::Exited(anyhow!(
-                    "Сёма остановился при запуске ({status}).\n{}\nЖурнал: {}",
-                    log_tail(&log_path),
-                    log_path.display()
-                )));
-            }
+        let (status, stopped) = {
+            let mut running = process.lock().unwrap();
+            (running.status()?, running.stopped())
+        };
+        if let Some(status) = status {
+            return Err(Fail::Exited(anyhow!(
+                "Сёма остановился при запуске ({status}).\n{}\nЖурнал: {}",
+                log_tail(&log_path), log_path.display()
+            )));
         }
-        if let Ok(h) = client.health() {
-            if h.ok {
-                emb.version = h.version;
-                return Ok(emb);
-            }
+        if stopped {
+            return Err(Fail::Other(anyhow!("Sema Desk завершает работу")));
+        }
+        if let Ok(h) = client.health() && h.ok {
+            emb.version = h.version;
+            return Ok(emb);
         }
         if Instant::now() > until {
             return Err(Fail::Other(anyhow!("Сёма не ответил за минуту. Журнал: {}", log_path.display())));
@@ -323,25 +304,9 @@ impl Embedded {
     /// Чистая остановка: сначала просьба (SIGTERM — сервер закрывает базу),
     /// через восемь секунд — принудительно.
     pub fn stop(&mut self) {
-        // Оставляем файл на месте. Дескриптор освободится после остановки ядра.
-        let _profile_lock = self.profile_lock.take();
-        let Some(mut child) = self.child.take() else { return };
-        CHILD.store(0, Ordering::SeqCst);
-        #[cfg(unix)]
-        unsafe {
-            libc::kill(child.id() as i32, libc::SIGTERM);
-        }
-        let until = Instant::now() + Duration::from_secs(8);
-        while Instant::now() < until {
-            if let Ok(Some(_)) = child.try_wait() {
-                let _ = fs::remove_file(self.data.join(PID_FILE));
-                return;
-            }
-            std::thread::sleep(Duration::from_millis(100));
-        }
-        let _ = child.kill();
-        let _ = child.wait();
-        let _ = fs::remove_file(self.data.join(PID_FILE));
+        // Замок профиля держим до завершения дочернего процесса.
+        if let Some(process) = self.process.take() { SERVERS.stop_one(process); }
+        self.profile_lock = None;
     }
 }
 
@@ -353,3 +318,6 @@ impl Drop for Embedded {
 
 #[cfg(test)]
 mod workspace_launch;
+
+#[cfg(all(test, unix))]
+mod spaces_live;

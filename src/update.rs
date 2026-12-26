@@ -192,8 +192,7 @@ fn current_bundle() -> Result<PathBuf> {
 /// (…/SemaDesk), а при SEMA_DESK_DATA — рядом с ним: проверка на
 /// своём каталоге не трогает настоящий.
 fn state_dir() -> Result<PathBuf> {
-    let data = crate::server::data_dir()?;
-    let d = data.parent().map(Path::to_path_buf).unwrap_or(data);
+    let d = crate::spaces::Home::locate()?.root().to_owned();
     std::fs::create_dir_all(&d)?;
     Ok(d)
 }
@@ -384,7 +383,11 @@ pub fn auto() -> bool {
         1 => Some(true),
         2 => Some(false),
         _ => {
-            let v = auto_from(None, crate::server::data_dir().ok().and_then(|d| crate::link::read_flag(&d, AUTO_KEY)));
+            let v = auto_from(None, crate::spaces::Home::locate().ok().and_then(|home| {
+                crate::link::read_flag(home.root(), AUTO_KEY)
+                    .filter(|_| !home.single())
+                    .or_else(|| crate::link::read_flag(&home.data(crate::spaces::LOCAL), AUTO_KEY))
+            }));
             AUTO_CHOICE.store(if v { 1 } else { 2 }, Ordering::Relaxed);
             Some(v)
         }
@@ -408,8 +411,9 @@ pub fn auto_forced() -> Option<bool> {
 
 /// Запомнить выбор «Обновлять автоматически».
 pub fn set_auto(on: bool) -> Result<()> {
-    let data = crate::server::data_dir()?;
-    crate::link::save_value(&data, AUTO_KEY, serde_json::Value::Bool(on))?;
+    let home = crate::spaces::Home::locate()?;
+    let path = if home.single() { home.data(crate::spaces::LOCAL) } else { home.root().to_owned() };
+    crate::link::save_value(&path, AUTO_KEY, serde_json::Value::Bool(on))?;
     AUTO_CHOICE.store(if on { 1 } else { 2 }, std::sync::atomic::Ordering::Relaxed);
     Ok(())
 }

@@ -172,7 +172,7 @@ impl Desk {
             return false;
         };
         let child = cx.new(|cx| {
-            let mut view = Desk::blank(cx);
+            let mut view = Desk::blank(self.profile.clone(), self.visible.clone(), cx);
             view.phase = Phase::Ready;
             view.client = Some(client);
             view.dock.embedded = true;

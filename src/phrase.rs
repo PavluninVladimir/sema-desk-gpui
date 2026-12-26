@@ -14,6 +14,15 @@ pub fn new_phrase() -> anyhow::Result<String> {
     Ok(full.as_bytes().chunks(4).map(|c| std::str::from_utf8(c).unwrap()).collect::<Vec<_>>().join("-"))
 }
 
+pub fn validate(value: &str) -> anyhow::Result<()> {
+    let groups: Vec<_> = value.split('-').collect();
+    anyhow::ensure!(groups.len() == 7 && groups.iter().all(|g| g.len() == 4 && g.bytes().all(|b| ALPHABET.contains(&b))),
+        "Введите семь групп фразы восстановления по четыре знака через дефис");
+    let flat = groups.concat();
+    anyhow::ensure!(checksum(&flat[..BODY]) == flat[BODY..], "Проверьте знаки фразы восстановления");
+    Ok(())
+}
+
 fn checksum(body: &str) -> String {
     let n = ALPHABET.len();
     let mut acc = [0usize; 4];

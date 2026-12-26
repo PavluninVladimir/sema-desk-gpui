@@ -180,7 +180,7 @@ impl Render for Installation {
 // создаёт прозрачную подложку над остальными элементами.
 pub fn show_update_progress(cx: &mut App) {
     cx.defer(|cx| {
-        let Some(desk) = cx.try_global::<DeskHandle>().and_then(|h| h.0.upgrade()) else {
+        let Some(desk) = cx.try_global::<UpdateHandle>().and_then(|h| h.0.upgrade()) else {
             return;
         };
         let Some(view) = desk.read(cx).installation.clone() else {
@@ -196,7 +196,7 @@ pub fn show_update_progress(cx: &mut App) {
 
 #[cfg(target_os = "macos")]
 pub(super) fn exclusion(window: &Window, cx: &App) -> [f64; 4] {
-    if let Some(desk) = cx.try_global::<DeskHandle>().and_then(|h| h.0.upgrade())
+    if let Some(desk) = cx.try_global::<UpdateHandle>().and_then(|h| h.0.upgrade())
         && let Some(view) = desk.read(cx).installation.as_ref()
         && view.read(cx).visible
     {

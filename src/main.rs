@@ -11,6 +11,7 @@ mod link;
 mod mcp;
 mod phrase;
 mod server;
+mod spaces;
 mod update;
 mod view;
 
@@ -38,9 +39,29 @@ actions!(
     ]
 );
 
+actions!(spaces, [SpaceOne, SpaceTwo, SpaceThree, SpaceFour, SpaceFive, SpaceSix, SpaceSeven, SpaceEight, SpaceNine]);
+
+fn bind_space_keys(cx: &mut App) {
+    macro_rules! bind {
+        ($($action:ident => $index:literal),+ $(,)?) => {
+            $(
+                cx.on_action(|_: &$action, cx| view::select_space($index - 1, cx));
+                let key = if cfg!(target_os = "macos") { concat!("cmd-", $index) } else { concat!("ctrl-", $index) };
+                cx.bind_keys([KeyBinding::new(key, $action, None)]);
+            )+
+        };
+    }
+    bind!(SpaceOne => 1, SpaceTwo => 2, SpaceThree => 3, SpaceFour => 4, SpaceFive => 5,
+        SpaceSix => 6, SpaceSeven => 7, SpaceEight => 8, SpaceNine => 9);
+}
+
 fn main() {
-    if std::env::args().nth(1).as_deref()==Some("--mcp"){
-        if let Err(e)=mcp::serve(){eprintln!("MCP: {e}");std::process::exit(1);}
+    let mut args = std::env::args().skip(1);
+    if args.next().as_deref() == Some("--mcp") {
+        if let Err(e) = mcp::serve(args.next().as_deref()) {
+            eprintln!("MCP: {e}");
+            std::process::exit(1);
+        }
         return;
     }
     // `--version` отвечает до окна: так установщик обновления проверяет, что
@@ -58,7 +79,12 @@ fn main() {
             eprintln!("Golos Text: {err}");
         }
         gpui_kit::component::set_locale("ru");
+        cx.on_app_quit(|_| {
+            server::shutdown();
+            async {}
+        }).detach();
         cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
+        bind_space_keys(cx);
         cx.on_action(|_: &About, cx: &mut App| view::about(cx));
         cx.on_action(|_: &OpenSettings, cx: &mut App| view::open_settings(cx));
         cx.on_action(|_: &Hide, cx: &mut App| cx.hide());
@@ -87,7 +113,7 @@ fn main() {
             window_min_size: Some(size(px(900.), px(560.))),
             ..Default::default()
         };
-        gpui_kit::open_window(options, cx, |_, cx| cx.new(view::Desk::new)).detach_and_log_err(cx);
+        gpui_kit::open_window(options, cx, |_, cx| cx.new(view::Workspace::new)).detach_and_log_err(cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
@@ -98,6 +124,7 @@ fn main() {
             cx.activate(true);
         }
     });
+    server::shutdown();
 }
 
 /// Меню «Сёма» — как у любого приложения macOS: «О программе», обновления,
@@ -123,7 +150,7 @@ pub fn set_menus(cx: &mut App) {
     items.push(MenuItem::separator());
     #[cfg(unix)]
     if !link::forced() {
-        let now = server::data_dir().map(|d| link::chosen(&d)).ok();
+        let now = view::current_data(cx).map(link::chosen);
         items.push(MenuItem::submenu(Menu::new("Связь с Сёмой").items([
             MenuItem::action("Файл-сокет", LinkSocket).checked(now == Some(link::Link::Socket)),
             MenuItem::action("Порт 127.0.0.1", LinkPort).checked(now == Some(link::Link::Port)),
@@ -160,7 +187,7 @@ fn watch_signals() {
         std::thread::spawn(move || {
             let mut sig = 0;
             libc::sigwait(&set, &mut sig);
-            server::stop_on_signal();
+            server::shutdown();
             std::process::exit(0);
         });
     }
