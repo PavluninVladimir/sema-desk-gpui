@@ -204,10 +204,18 @@ pub fn start(profile: &Profile, recovery: Option<&str>) -> Result<Embedded> {
 fn command(bin: &Path, data: &Path, key: &str) -> Result<Command> {
     let mut cmd = Command::new(std::path::absolute(bin)?);
     cmd.env_clear();
-    // Другие SEMA_*, учётные данные оболочки и настройки соседних экземпляров
-    // в сервер не передаём. Для внешних программ оставляем системный поиск.
-    for name in ["PATH", "LANG", "LC_ALL", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT"] {
-        if let Some(value) = std::env::var_os(name) { cmd.env(name, value); }
+    // Установленные CLI ищут программы и вход по подписке в профиле пользователя.
+    // Переменные Сёмы задаём отдельно для пространства. Ключи API из оболочки
+    // не наследуются. Для сетевых клиентов сохраняем настройки прокси и доверия.
+    for name in [
+        "PATH", "LANG", "LC_ALL", "LC_CTYPE", "SYSTEMROOT", "WINDIR", "COMSPEC", "PATHEXT",
+        "HOME", "USER", "LOGNAME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "XDG_CONFIG_HOME",
+        "HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+        "http_proxy", "https_proxy", "no_proxy", "all_proxy", "SSL_CERT_FILE", "SSL_CERT_DIR",
+    ] {
+        if let Some(value) = std::env::var_os(name) {
+            cmd.env(name, value);
+        }
     }
     let temp = data.join("tmp");
     spaces::private_dir(&temp)?;
@@ -215,8 +223,6 @@ fn command(bin: &Path, data: &Path, key: &str) -> Result<Command> {
     if !zone.is_empty() { cmd.env("TZ", zone); }
     cmd.arg("-config").arg(data.join("config.yaml")).current_dir(data)
         .env("SEMA_DATA", data).env("SEMA_KEY", key).env("SEMA_KEY_ENV", "SEMA_KEY")
-        .env("HOME", data).env("USERPROFILE", data)
-        .env("APPDATA", data).env("LOCALAPPDATA", data)
         .env("TMPDIR", &temp).env("TEMP", &temp).env("TMP", &temp)
         .stdin(Stdio::null());
     Ok(cmd)
@@ -321,3 +327,6 @@ mod workspace_launch;
 
 #[cfg(all(test, unix))]
 mod spaces_live;
+
+#[cfg(all(test, unix))]
+mod environment_tests;
