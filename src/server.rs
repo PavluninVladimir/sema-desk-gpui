@@ -268,8 +268,22 @@ fn launch(bin: &Path, data: &Path, key: &str, at: Endpoint) -> std::result::Resu
             Ok(())
         });
     }
+    #[cfg(target_os = "macos")]
+    let vault = {
+        use std::os::{fd::OwnedFd, unix::net::UnixStream};
+        let (desk, child) = UnixStream::pair()?;
+        cmd.stdin(Stdio::from(OwnedFd::from(child))).env("SEMA_VAULT_CHANNEL", "1");
+        desk
+    };
     let process = SERVERS.spawn(&mut cmd, data.join(PID_FILE))
         .with_context(|| format!("Не запустился {}", bin.display()))?;
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::fd::IntoRawFd;
+        unsafe extern "C" { fn sema_vault_watch(fd: std::ffi::c_int); }
+        // SAFETY: передаём единственного владельца сокета. Нативный код закрывает его при EOF.
+        unsafe { sema_vault_watch(vault.into_raw_fd()) };
+    }
     let mut emb = Embedded {
         process: Some(process.clone()),
         profile_lock: None,
