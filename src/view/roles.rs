@@ -3,7 +3,7 @@ use super::*;
 pub(super) fn select_label(value: &str, action: &str) -> String {
     if value.is_empty() || value == "нет" {
         return match action {
-            "set_role_spare" => "Без запасной",
+            "set_role_spare" | "set_default_spare" => "Без запасной",
             "set_role_model" => "Не назначена",
             _ if value.is_empty() => "Выбрать",
             _ => "Нет",
@@ -113,6 +113,7 @@ impl Desk {
 mod tests {
     #[test]
     fn missing_roles_are_unambiguous() {
+        assert_eq!(super::select_label("нет", "set_default_spare"), "Без запасной");
         assert_eq!(super::select_label("нет", "set_role_model"), "Не назначена");
         assert_eq!(super::select_label("нет", "set_role_spare"), "Без запасной");
         assert_eq!(super::select_label("нет", "save_settings"), "Нет");

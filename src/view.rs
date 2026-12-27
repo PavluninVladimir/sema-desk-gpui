@@ -2868,7 +2868,7 @@ impl Desk {
         if !sel.label.is_empty() {
             row = row.child(text(&sel.label, 12., pal::FAINT).flex_none());
         }
-        if matches!(sel.action.action.as_str(),"set_role_model"|"set_role_spare"|"save_embed_model"|"set_image_model") || sel.options_ref=="модели" {
+        if matches!(sel.action.action.as_str(),"set_role_model"|"set_role_spare"|"save_embed_model"|"set_image_model"|"choose_vector_connection"|"choose_image_connection"|"set_default_spare"|"set_decision_model") || sel.options_ref=="модели" {
             return self.model_picker(sel,options,path,cx)
         }
         let value=sel.value.clone();
