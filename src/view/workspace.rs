@@ -4,6 +4,8 @@ use super::*;
 use crate::spaces::{Color, Home, List, Space};
 use std::path::Path;
 
+mod agenda;
+
 struct WorkspaceHandle(WeakEntity<Workspace>);
 impl Global for WorkspaceHandle {}
 
@@ -12,6 +14,12 @@ impl Global for CurrentData {}
 
 pub fn current_data(cx: &App) -> Option<&Path> {
     cx.try_global::<CurrentData>().map(|data| data.0.as_path())
+}
+
+pub(super) fn return_to_current_space(cx: &mut App) {
+    if let Some(handle) = cx.try_global::<WorkspaceHandle>().map(|h| h.0.clone()) {
+        let _ = handle.update(cx, |workspace, cx| workspace.close_overview(cx));
+    }
 }
 
 pub fn select_space(index: usize, cx: &mut App) {
@@ -52,6 +60,7 @@ pub struct Workspace {
     list: List,
     active: Option<Entity<Desk>>,
     desks: Sessions<Entity<Desk>>,
+    overview: Option<Entity<agenda::Overview>>,
     updater: Option<Entity<Desk>>,
     error: Option<String>,
     menu: Vec<FocusHandle>,
@@ -69,6 +78,7 @@ impl Workspace {
             list: List::default(),
             active: None,
             desks: Sessions(HashMap::new()),
+            overview: None,
             updater: None,
             error: None,
             menu: Vec::new(),
@@ -112,6 +122,7 @@ impl Workspace {
         let Some(home) = &self.home else { return };
         if id == self.list.current {
             self.form = None;
+            self.close_overview(cx);
             self.close_menu(cx);
             return;
         }
@@ -130,6 +141,7 @@ impl Workspace {
 
     fn activate(&mut self, list: List, cx: &mut Context<Self>) {
         let Some(home) = &self.home else { return };
+        self.overview = None;
         if let Some(old) = &self.active {
             old.update(cx, |desk, _| {
                 desk.visible.set(false);
@@ -172,17 +184,64 @@ impl Workspace {
         }
         #[cfg(target_os = "macos")]
         html_letter::hide(cx);
-        self.menu = (0..self.list.spaces.len() + 2)
+        let actions = if self.can_manage_spaces() { 3 } else { 1 };
+        self.menu = (0..self.list.spaces.len() + actions)
             .map(|_| cx.focus_handle())
             .collect();
-        let index = self
+        let index = if self.overview.is_some() {
+            self.list.spaces.len()
+        } else {
+            self.list
+                .spaces
+                .iter()
+                .position(|space| space.id == self.list.current)
+                .unwrap_or_default()
+        };
+        self.next_focus = Some(self.menu[index].clone());
+        cx.notify();
+    }
+
+    fn open_overview(&mut self, cx: &mut Context<Self>) {
+        if self.overview.is_some() {
+            self.close_menu(cx);
+            return;
+        }
+        let spaces = self
             .list
             .spaces
             .iter()
-            .position(|space| space.id == self.list.current)
-            .unwrap_or_default();
-        self.next_focus = Some(self.menu[index].clone());
-        cx.notify();
+            .cloned()
+            .map(|space| {
+                let desk = self.desks.0.get(&space.id).map(Entity::downgrade);
+                (space, desk)
+            })
+            .collect();
+        if let Some(active) = &self.active {
+            active.update(cx, |desk, _| {
+                desk.visible.set(false);
+                desk.phrase_shown = false;
+            });
+        }
+        #[cfg(target_os = "macos")]
+        html_letter::hide(cx);
+        let current = self.list.current.clone();
+        let overview = cx.new(|cx| agenda::Overview::new(current, spaces, cx));
+        self.close_menu(cx);
+        self.next_focus = Some(overview.read(cx).back_focus.clone());
+        self.overview = Some(overview);
+    }
+
+    fn close_overview(&mut self, cx: &mut Context<Self>) {
+        if self.overview.take().is_none() {
+            return;
+        }
+        if let Some(active) = &self.active {
+            active.update(cx, |desk, cx| {
+                desk.visible.set(true);
+                cx.notify();
+            });
+        }
+        self.close_menu(cx);
     }
 
     fn open_form(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
@@ -276,6 +335,9 @@ impl Workspace {
         match event.keystroke.key.as_str() {
             "escape" if !self.menu.is_empty() => self.close_menu(cx),
             "escape" if self.form.is_some() => self.cancel_form(cx),
+            "escape" if self.overview.is_some() && !window.has_active_dialog(cx) => {
+                self.close_overview(cx);
+            }
             "up" | "down" if !self.menu.is_empty() => {
                 let size = self.menu.len();
                 let focused = self
@@ -296,8 +358,12 @@ impl Workspace {
     }
 
     fn caption(&self) -> Option<&Space> {
-        self.home.as_ref().filter(|home| !home.single())?;
+        self.home.as_ref()?;
         self.list.spaces.iter().find(|s| s.id == self.list.current)
+    }
+
+    fn can_manage_spaces(&self) -> bool {
+        self.home.as_ref().is_some_and(|home| !home.single())
     }
 
     fn switcher(&self, cx: &App) -> Option<Button> {
@@ -392,25 +458,36 @@ impl Workspace {
         let menu = items
             .child(div().h(px(1.)).bg(c(pal::BORDER)).my(px(6.)))
             .child(
-                menu_button("space-new")
+                menu_button("space-overview")
                     .track_focus(&self.menu[end])
-                    .accessibility_label(add_label)
-                    .child(action_icon("icons/plus.svg"))
-                    .child(text(add_label, 13., pal::TEXT).flex_1())
-                    .on_click(
-                        cx.listener(|this, _, window, cx| this.open_form(Mode::Create, window, cx)),
-                    ),
+                    .selected(self.overview.is_some())
+                    .accessibility_label("Все пространства, общая повестка")
+                    .child(action_icon("icons/calendar.svg"))
+                    .child(text("Все пространства", 13., pal::TEXT).flex_1())
+                    .on_click(cx.listener(|this, _, _, cx| this.open_overview(cx))),
             )
-            .child(
-                menu_button("space-rename")
-                    .track_focus(&self.menu[end + 1])
-                    .accessibility_label("Переименовать пространство")
-                    .child(action_icon("icons/pencil.svg"))
-                    .child(text("Переименовать", 13., pal::TEXT).flex_1())
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.open_form(Mode::Rename(rename.clone()), window, cx)
-                    })),
-            );
+            .when(self.can_manage_spaces(), |menu| {
+                menu.child(
+                    menu_button("space-new")
+                        .track_focus(&self.menu[end + 1])
+                        .accessibility_label(add_label)
+                        .child(action_icon("icons/plus.svg"))
+                        .child(text(add_label, 13., pal::TEXT).flex_1())
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.open_form(Mode::Create, window, cx)
+                        })),
+                )
+                .child(
+                    menu_button("space-rename")
+                        .track_focus(&self.menu[end + 2])
+                        .accessibility_label("Переименовать пространство")
+                        .child(action_icon("icons/pencil.svg"))
+                        .child(text("Переименовать", 13., pal::TEXT).flex_1())
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            this.open_form(Mode::Rename(rename.clone()), window, cx)
+                        })),
+                )
+            });
         deferred(
             div()
                 .id("space-menu")
@@ -731,6 +808,12 @@ impl Render for Workspace {
         }
         let content = if let Some(form) = &self.form {
             self.form_view(form, cx)
+        } else if let Some(overview) = &self.overview {
+            h_flex()
+                .size_full()
+                .child(rail_box().when_some(self.switcher(cx), |rail, button| rail.child(button)))
+                .child(div().size_full().flex_1().min_w_0().child(overview.clone()))
+                .into_any_element()
         } else if let Some(active) = self.active.clone() {
             div()
                 .id(eid(format!("workspace-{}", self.list.current)))
@@ -805,7 +888,7 @@ pub(super) fn letter_hidden(cx: &App) -> bool {
         .and_then(|h| h.0.upgrade())
         .is_some_and(|host| {
             let host = host.read(cx);
-            !host.menu.is_empty() || host.form.is_some()
+            !host.menu.is_empty() || host.form.is_some() || host.overview.is_some()
         })
 }
 
