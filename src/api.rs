@@ -8,6 +8,11 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::time::Duration;
 
+mod agenda;
+pub use agenda::{
+    AgendaCalendar, AgendaDay, AgendaKind, AgendaSettings, Processing, ReserveRoute, Visibility,
+};
+
 const BODY_LIMIT: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone)]

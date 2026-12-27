@@ -383,6 +383,7 @@ fn about_text(desk: &str, server: &str) -> String {
 /// «Настройки» (⌘,) открывают ту же панель, что и кнопка в заголовке.
 pub fn open_settings(cx: &mut App) {
     let Some(handle) = cx.try_global::<DeskHandle>().map(|h| h.0.clone()) else { return };
+    workspace::return_to_current_space(cx);
     if let Some(win) = cx.windows().into_iter().next() {
         let _ = win.update(cx, |_, window, _| window.activate_window());
     }
