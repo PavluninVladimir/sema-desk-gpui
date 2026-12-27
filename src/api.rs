@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::time::Duration;
 
 mod agenda;
+pub(crate) mod transfer;
 pub use agenda::{
     AgendaCalendar, AgendaDay, AgendaKind, AgendaSettings, Processing, ReserveRoute, Visibility,
 };

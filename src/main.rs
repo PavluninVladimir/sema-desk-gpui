@@ -83,7 +83,11 @@ fn main() {
             server::shutdown();
             async {}
         }).detach();
-        cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
+        cx.on_action(|_: &Quit, cx: &mut App| {
+            if view::return_from_transfer(cx) {
+                cx.quit();
+            }
+        });
         bind_space_keys(cx);
         cx.on_action(|_: &About, cx: &mut App| view::about(cx));
         cx.on_action(|_: &OpenSettings, cx: &mut App| view::open_settings(cx));

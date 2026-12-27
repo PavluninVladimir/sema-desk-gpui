@@ -10,6 +10,7 @@ mod mcp_control;
 mod roles;
 mod model_picker;
 mod attachments;
+mod files_search;
 mod assistance;
 mod calendar;
 mod planner;
@@ -39,7 +40,7 @@ mod selection;
 mod mark_read;
 mod dock;
 mod workspace;
-pub use workspace::{Workspace, current_data, select_space};
+pub use workspace::{Workspace, current_data, return_from_transfer, select_space};
 use crate::api::{ActionRequest, Client, Fetched};
 use crate::dsl;
 use crate::link::{Endpoint, Link};
@@ -209,6 +210,7 @@ pub struct Desk {
     wiki_return: Option<String>,
     wiki_query: String,
     wiki_search: Option<Entity<InputState>>,
+    files_search: files_search::Search,
     history: history::History,
     sender: sender::State,
     mail_return: mail_return::MailReturn,
@@ -383,7 +385,9 @@ fn about_text(desk: &str, server: &str) -> String {
 /// «Настройки» (⌘,) открывают ту же панель, что и кнопка в заголовке.
 pub fn open_settings(cx: &mut App) {
     let Some(handle) = cx.try_global::<DeskHandle>().map(|h| h.0.clone()) else { return };
-    workspace::return_to_current_space(cx);
+    if !workspace::return_to_current_space(cx) {
+        return;
+    }
     if let Some(win) = cx.windows().into_iter().next() {
         let _ = win.update(cx, |_, window, _| window.activate_window());
     }
@@ -472,6 +476,9 @@ pub fn toggle_auto_update(cx: &mut App) {
 
 /// «Обновить до …» из меню: поставить сам или открыть страницу выпуска.
 pub fn install_update(cx: &mut App) {
+    if !return_from_transfer(cx) {
+        return;
+    }
     let Some(handle) = cx.try_global::<UpdateHandle>().map(|h| h.0.clone()) else { return };
     let _ = handle.update(cx, |desk, cx| {
         let Some(r) = desk.update.clone() else { return };
@@ -487,6 +494,9 @@ pub fn install_update(cx: &mut App) {
 /// «Связь с Сёмой: …» из меню: запомнить выбор и перезапустить встроенного
 /// Сёму на новой связи.
 pub fn switch_link(link: Link, cx: &mut App) {
+    if !return_from_transfer(cx) {
+        return;
+    }
     let Some(handle) = cx.try_global::<DeskHandle>().map(|h| h.0.clone()) else { return };
     let _ = handle.update(cx, |desk, cx| desk.switch_link(link, cx));
 }
@@ -547,6 +557,7 @@ impl Desk {
             wiki_return: None,
             wiki_query: String::new(),
             wiki_search: None,
+            files_search: Default::default(),
             history: Default::default(),
             sender: Default::default(),
             mail_return: Default::default(),
@@ -887,12 +898,25 @@ impl Desk {
         self.load(target, cx);
     }
 
+    fn find_files(&mut self, clear: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.screen != files_search::SCREEN || self.busy {
+            return;
+        }
+        let Some(input) = &self.files_search.input else { return };
+        if clear {
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.files_search.set_query(&input.read(cx).value());
+        self.error = None;
+        self.load(files_search::SCREEN.into(), cx);
+    }
+
     fn query_for(&self, screen: &str) -> String {
         if screen == "settings" { self.centre_term.clone() }
         else if screen=="tasks:personal~wiki" || screen.starts_with("tasks:personal~wiki@") {self.wiki_query.clone()}
         else if screen == "inbox" || screen.starts_with("inbox@") || screen.starts_with("mail-client:received~") {
             self.mail_query.clone()
-        } else { String::new() }
+        } else { self.files_search.query_for(screen).to_owned() }
     }
 
     fn navigate(&mut self, screen: String, cx: &mut Context<Self>) {
@@ -943,6 +967,7 @@ impl Desk {
 
     fn load(&mut self, screen: String, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else { return };
+        self.files_search.visit(&screen);
         self.request_generation += 1;
         let generation = self.request_generation;
         self.busy = true;
@@ -979,6 +1004,7 @@ impl Desk {
 
     fn apply(&mut self, mut doc: dsl::Document, asked: String) {
         let built = if doc.screen.is_empty() { asked } else { doc.screen.clone() };
+        self.files_search.visit(if doc.active == files_search::SCREEN { &built } else { "" });
         if std::env::var("SEMA_DESK_DEBUG").is_ok() {
             eprintln!("экран: спросил {built:?}, active {:?}, screen {:?}", doc.active, doc.screen);
         }
@@ -1193,7 +1219,7 @@ impl Desk {
     /// `quiet` — без кнопки: новое приложение поднимется в фоне.
     fn install_update(&mut self, quiet: bool, cx: &mut Context<Self>) {
         let Some(r) = self.update.clone() else { return };
-        if self.installation.is_some() {
+        if self.installation.is_some() || workspace::transfer_open(cx) {
             return;
         }
         let r_version = r.version.clone();
@@ -1476,6 +1502,12 @@ impl Desk {
     /// документ только читается.
     fn ensure_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(doc) = self.doc.clone() else { return };
+        if self.screen == files_search::SCREEN && doc.active == files_search::SCREEN
+            && !self.busy && self.files_search.input.is_none()
+        {
+            self.files_search.input = Some(cx.new(|cx| InputState::new(window, cx)
+                .placeholder("Поиск по файлам")));
+        }
         if self.assist.open {
             let query=(doc.panel_kind=="mail").then(|| self.mail_search.as_ref().map(|q|q.read(cx).value().to_string()).unwrap_or_default());
             self.assist.init(query,window,cx);
@@ -2423,6 +2455,21 @@ impl Desk {
         if !doc.subtabs.is_empty() {
             main = main
                 .child(div().px(px(24.)).pb(px(6.)).child(self.tabs(&doc.subtabs, &doc.active_subtab, "subtab", false, cx)));
+        }
+        if self.screen == files_search::SCREEN && let Some(input) = &self.files_search.input {
+            main = main.child(h_flex().px(px(24.)).pb(px(6.)).gap(px(6.)).items_center().max_w(px(620.))
+                .child(div().flex_1().min_w(px(0.)).child(Input::new(input).aria_label("Поиск по файлам").disabled(self.busy)))
+                .child(Button::new("files-find").label("Найти").disabled(self.busy)
+                    .on_click(cx.listener(|this, _, window, cx| this.find_files(false, window, cx))))
+                .child(Button::new("files-clear").ghost().icon(Icon::default().path("icons/x.svg"))
+                    .tooltip("Очистить поиск").accessibility_label("Очистить поиск по файлам").disabled(self.busy)
+                    .on_click(cx.listener(|this, _, window, cx| this.find_files(true, window, cx))))
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "escape") {
+                        this.find_files(event.keystroke.key == "escape", window, cx);
+                        cx.stop_propagation();
+                    }
+                })));
         }
         if !doc.filters.is_empty() {
             main = main
