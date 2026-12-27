@@ -123,7 +123,9 @@ fn isolated_restart() -> Result<()> {
         ensure!(d.active == expected, "открыт другой раздел вместо {screen}");
         if screen == "memory" {
             ensure!(d.active_panel=="memory" && d.filters.is_empty()
-                && d.subtabs.iter().any(|tab| tab.id=="memory~guardrails"),
+                && d.subtabs.iter().map(|tab| tab.id.as_str()).eq([
+                    "memory", "memory:sessions", "memory:graph", "memory:log",
+                ]),
                 "доступ к областям должен быть в настройках памяти");
         }
         if screen == "calendar" {
@@ -134,6 +136,16 @@ fn isolated_restart() -> Result<()> {
             ensure!(d.components.iter().any(|c| c.style=="calendar-hours" && c.children.len()==7),
                 "нет недельной сетки");
         }
+    }
+    for (screen, control) in [("settings:memory", "memory-auto"), ("settings:memory~guardrails", "newmask")] {
+        let Fetched::Changed(doc, _) = client.screen(screen, "", None)? else {
+            anyhow::bail!("нет настроек памяти")
+        };
+        ensure!(doc.active == "settings" && doc.active_panel == "settings:memory"
+            && doc.active_subtab == screen && doc.components.iter().any(|c| {
+                c.id == control || c.children.iter().any(|child| child.id == control)
+            }),
+            "нет формы {control} в {screen}");
     }
     let Fetched::Changed(task, _) = client.screen("tasks:personal~new", "", None)? else {
         anyhow::bail!("нет редактора задачи")
