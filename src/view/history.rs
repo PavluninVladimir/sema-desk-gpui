@@ -200,29 +200,31 @@ fn append(doc: &mut dsl::Document, target: &str, mut page: dsl::Document) -> boo
     true
 }
 
-/// Trigger from rows actually laid out by GPUI, including its small overdraw.
-/// A collapsed thread can leave the viewport short even without a wheel event.
-pub(super) fn near_end(index: usize, count: usize) -> bool {
-    index < count && count - index <= 10
+impl History {
+    fn begin_next(&mut self, doc: &dsl::Document) -> Option<String> {
+        if self.loading.is_some() || self.failed {
+            return None;
+        }
+        let target = &doc.mail_page.as_ref()?.next;
+        if target.is_empty() {
+            return None;
+        }
+        self.loading = Some(target.clone());
+        Some(target.clone())
+    }
 }
 
 impl Desk {
+    // Follow the folder cursor even when no rows match the active filter.
     pub(super) fn older_mail(&mut self, cx: &mut Context<Self>) {
-        if self.history.loading.is_some() || self.history.failed {
-            return;
-        }
         let Some(doc) = self.doc.as_ref() else { return };
-        let Some(page) = doc.mail_page.as_ref().filter(|p| !p.next.is_empty()) else {
-            return;
-        };
         let Some(client) = self.client.clone() else {
             return;
         };
-        let target = page.next.clone();
+        let Some(target) = self.history.begin_next(doc) else {
+            return;
+        };
         let scroll = self.history.instance.clone();
-        self.history.loading = Some(target.clone());
-        self.history.failed = false;
-        cx.notify();
         let ask = target.clone();
         let job = cx
             .background_executor()
@@ -245,8 +247,7 @@ impl Desk {
                     _ => true,
                 };
                 if this.history.failed {
-                    // Wake only the current folder. A retry is issued only when
-                    // the end of that list is still on screen after the delay.
+                    // Retry only if the same folder still needs this page.
                     let h = &mut this.history;
                     h.failures = h.failures.saturating_add(1);
                     let delay = Duration::from_secs(2 << h.failures.min(5));
@@ -263,6 +264,7 @@ impl Desk {
                                     .is_some_and(|p| p.next == target)
                             {
                                 this.history.failed = false;
+                                this.older_mail(cx);
                                 cx.notify();
                             }
                         });
@@ -270,6 +272,7 @@ impl Desk {
                     .detach();
                 } else {
                     this.history.failures = 0;
+                    this.older_mail(cx);
                 }
                 cx.notify();
             });
@@ -308,13 +311,40 @@ impl Desk {
 mod tests {
     use super::{HashSet, History, append, dsl, reader, visible};
     #[test]
-    fn prefetch_depends_on_rendered_rows_and_stops_after_append() {
-        assert!(!super::near_end(39, 50));
-        assert!(super::near_end(40, 50));
-        assert!(super::near_end(49, 50));
-        assert!(!super::near_end(49, 100));
-        assert!(super::near_end(0, 3));
-        assert!(!super::near_end(0, 0));
+    fn entire_folder_without_scroll_or_matching_rows() {
+        fn page(start: usize) -> dsl::Document {
+            let mut d = batch(start);
+            d.panel.truncate(1183 - start);
+            let p = d.mail_page.as_mut().unwrap();
+            p.total = 1182;
+            p.next = if start + 50 <= 1182 {
+                format!("next-{}", start + 50)
+            } else {
+                String::new()
+            };
+            d
+        }
+        let mut d = page(1);
+        let mut h = History::default();
+        d.active_panel = "letter-31".into();
+        for start in (51..=1182).step_by(50) {
+            assert_eq!(d.panel.len(), start - 1);
+            if start == 451 {
+                assert!(visible(&d, &HashSet::new(), "absent", reader::Filter::All).is_empty());
+                h.failed = true;
+                assert!(h.begin_next(&d).is_none());
+                h.failed = false;
+            }
+            let target = h.begin_next(&d).unwrap();
+            assert_eq!(target, format!("next-{start}"));
+            assert!(h.begin_next(&d).is_none());
+            h.loading = None;
+            assert!(append(&mut d, &target, page(start)));
+        }
+        assert!(h.begin_next(&d).is_none());
+        assert_eq!(d.panel.len(), 1182);
+        assert_eq!(d.panel.last().unwrap().id, "letter-1182");
+        assert_eq!(d.active_panel, "letter-31");
     }
 
     fn batch(start: usize) -> dsl::Document {

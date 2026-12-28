@@ -1259,6 +1259,7 @@ impl Desk {
         // При ручном возврате исходной цифры нужна новая сверка и без записи сервера.
         self.etag = if self.draft_notice.is_some() { None } else { tag };
         self.apply(doc, asked);
+        self.older_mail(cx);
         self.acknowledge_letter(cx);
         self.refresh_sender(cx);
     }
@@ -1418,6 +1419,7 @@ impl Desk {
                         }
                         this.proposed_invitation=None;
                         this.apply(doc, current);
+                        this.older_mail(cx);
                         if let Some(msg) = invitation_notice {this.info=Some(msg.into());}
                         this.refresh_sender(cx);
                         this.await_images(generation, cx);
@@ -1896,22 +1898,9 @@ impl Desk {
         let before=state.item_count();
         if before==0 && count>0 {state.reset_with_uniform_height(count,px(86.));}
         else if count!=before {state.splice(before.min(count)..before,count.saturating_sub(before));}
-        let mut prefetch=doc.mail_page.as_ref().is_some_and(|p|!p.next.is_empty());
         let owner=cx.weak_entity();
         let snapshot=self.doc.clone().expect("displayed mail document");
         let body=gpui_kit::list(state,move|i,_,cx|{
-            if prefetch && history::near_end(i,count) {
-                prefetch=false;
-                let owner=owner.clone();
-                let expected=snapshot.clone();
-                cx.defer(move|cx|{
-                    let _=owner.update(cx,|this,cx|{
-                        if this.doc.as_ref().is_some_and(|d|Arc::ptr_eq(d,&expected)){
-                            this.older_mail(cx);
-                        }
-                    });
-                });
-            }
             let Some(&history::Row{index,count,nested,more,day,unread,selected})=rows.get(i) else{return div().into_any_element()};
             let item=&snapshot.panel[index];
             owner.update(cx,|this,cx|{
