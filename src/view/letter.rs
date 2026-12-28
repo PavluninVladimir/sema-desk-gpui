@@ -147,6 +147,23 @@ fn signature_edit(body: &str, old: &str, quote: &str, new: &str) -> Option<(Rang
     Some((start..written.len(), text))
 }
 
+fn saved_signature(body: &str, snapshot: &str) -> Option<(String, String)> {
+    let text = signatures::Signature::parse(snapshot).text;
+    if text.is_empty() {
+        return None;
+    }
+    let marker = format!("\n\n{text}");
+    let mut matches = body.match_indices(marker.as_str()).filter_map(|(start, _)| {
+        let rest = &body[start + marker.len()..];
+        (rest.is_empty() || rest.starts_with('\n') || text.ends_with('\n')).then_some(rest)
+    });
+    let rest = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    Some((text, rest.to_string()))
+}
+
 pub(super) struct Letter {
     signature: Option<(String, String)>,
     pub(super) snapshot: String,
@@ -303,20 +320,24 @@ impl Desk {
                 .unwrap_or_default()
         };
         let body = field("body");
-        let signature = comp
-            .fields
-            .iter()
-            .find(|f| f.name == "account")
-            .and_then(|f| {
-                let at = f.options.iter().position(|v| v == &f.value)?;
-                let sig = signatures::Signature::parse(f.signatures.get(at)?).text;
-                let quote = if sig.is_empty() {
-                    body.as_str()
-                } else {
-                    body.strip_prefix("\n\n")?.strip_prefix(&sig)?
-                };
-                Some((sig.clone(), quote.to_string()))
-            });
+        let snapshot = field("signature");
+        let signature = if self.screen.starts_with("mail-client:draft~") {
+            saved_signature(&body, &snapshot)
+        } else {
+            comp.fields
+                .iter()
+                .find(|f| f.name == "account")
+                .and_then(|f| {
+                    let at = f.options.iter().position(|v| v == &f.value)?;
+                    let sig = signatures::Signature::parse(f.signatures.get(at)?).text;
+                    let quote = if sig.is_empty() {
+                        body.as_str()
+                    } else {
+                        body.strip_prefix("\n\n")?.strip_prefix(&sig)?
+                    };
+                    Some((sig, quote.to_string()))
+                })
+        };
         let mut format: Format = serde_json::from_str(&field("format")).unwrap_or_default();
         if !(9..=32).contains(&format.size) {
             format.size = 12;
@@ -364,7 +385,7 @@ impl Desk {
         });
         self.letter = Some(Letter {
             signature,
-            snapshot: field("signature"),
+            snapshot,
             input,
             format,
             next: None,
@@ -527,7 +548,8 @@ impl Desk {
                             }
                             let k = key.clone();
                             let v = val.clone();
-                            let next_signature = f.signatures.get(i).cloned();
+                            let switching_sender = val != current;
+                            let next_signature = f.signatures.get(i).cloned().unwrap_or_default();
                             let label = f
                                 .option_labels
                                 .get(i)
@@ -541,12 +563,12 @@ impl Desk {
                                     .hover(|d| d.bg(c(pal::ACCENT_BG)))
                                     .child(text(label, 13., pal::TEXT))
                                     .on_click(cx.listener(move |this, _, win, cx| {
-                                        if let (Some(letter), Some(raw)) =
-                                            (&mut this.letter, &next_signature)
+                                        if switching_sender
+                                            && let Some(letter) = &mut this.letter
                                             && let Some((old, quote)) = &mut letter.signature
                                         {
-                                            let sig = signatures::Signature::parse(raw).text;
-                                            letter.snapshot = raw.clone();
+                                            let sig = signatures::Signature::parse(&next_signature).text;
+                                            letter.snapshot = next_signature.clone();
                                             if *old != sig {
                                                 let state = letter.input.read(cx);
                                                 let value = state.value().to_string();
@@ -571,6 +593,14 @@ impl Desk {
                                                     );
                                                 }
                                             }
+                                        } else if switching_sender
+                                            && let Some(letter) = &mut this.letter
+                                            && !letter.snapshot.is_empty()
+                                        {
+                                            letter.snapshot.clear();
+                                            this.info = Some(
+                                                "Проверьте подпись после смены ящика.".into(),
+                                            );
                                         }
                                         this.cancel_people();
                                         this.values.insert(k.clone(), v.clone());
@@ -838,6 +868,20 @@ mod tests {
         }
         assert_eq!(body, format!("Добрый день!\n\nПётр{quote}"));
         assert!(signature_edit(&body, "Иван", quote, "Оля").is_none());
+    }
+    #[test]
+    fn saved_signature_changes_only_its_original_block() {
+        use super::{saved_signature, signature_edit};
+        let snapshot = r#"{"name":"Рабочая","text":"Анна"}"#;
+        let mut body = "Черновик\n\nАнна\n\n> Исходное письмо".to_string();
+        let (old, quote) = saved_signature(&body, snapshot).unwrap();
+        assert_eq!(body, "Черновик\n\nАнна\n\n> Исходное письмо");
+        let (span, replacement) = signature_edit(&body, &old, &quote, "Анна Иванова").unwrap();
+        body.replace_range(span, &replacement);
+        assert_eq!(body, "Черновик\n\nАнна Иванова\n\n> Исходное письмо");
+        assert!(saved_signature(&body, snapshot).is_none());
+        assert!(saved_signature("Черновик\n\nАнна\n\nАнна", snapshot).is_none());
+        assert!(saved_signature("Черновик без подписи", "").is_none());
     }
     #[test]
     fn overlap_utf8_and_replacement() {
