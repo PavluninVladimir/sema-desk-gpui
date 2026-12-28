@@ -11,6 +11,7 @@ mod roles;
 mod model_picker;
 mod attachments;
 mod files_search;
+mod memory_graph;
 mod assistance;
 mod calendar;
 mod planner;
@@ -2328,6 +2329,9 @@ impl Desk {
         }
         let calendar_nav = calendar::navigation(doc);
         if calendar_nav.is_none() {
+            if let Some(select) = memory_graph::eyes_select(doc) {
+                toolbar = toolbar.child(self.inline_select(&select, "memory-eyes".into(), cx));
+            }
             for (i, a) in doc.toolbar_actions.iter().enumerate() {
                 if mail_menu::is_new(a) {
                     if !mail && writing.is_none(){ toolbar=toolbar.child(self.compose_button(a,cx)); }
@@ -2666,6 +2670,7 @@ impl Desk {
                     .into_any_element()
             }
             "alarm" => self.alarm(comp, path, cx),
+            "graph" => self.memory_graph(comp.graph.as_ref(), path, cx),
             "chipset" => h_flex()
                 .gap(px(6.))
                 .flex_wrap()
@@ -2921,26 +2926,33 @@ impl Desk {
         let value=sel.value.clone();
         let description=roles::select_label(&value,&sel.action.action);
         let label=description.split_once(" · ").map_or(description.as_str(),|v|v.0);
+        let accessibility = if sel.label.is_empty() { description.clone() } else { format!("{} · {description}", sel.label) };
+        let graph_screen = (sel.action.action == memory_graph::EYES_ACTION).then(|| self.screen.clone());
         let desk=cx.weak_entity();
-        let name=sel.name.clone();
-        let action=sel.action.clone();
+        let select = sel.clone();
         let button=Button::new(eid(path)).small().outline()
             .min_w(px(0.)).max_w_full()
             .child(text(label, 12., pal::TEXT).min_w(px(0.)).truncate())
             .child(Icon::default().path("icons/chevron-down.svg").size(px(13.)).flex_none())
-            .tooltip(s(&description)).accessibility_label(s(&description))
+            .tooltip(s(&description)).accessibility_label(s(&accessibility))
             .disabled(self.busy || options.is_empty())
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
                 menu = menu.max_w(px(540.)).max_h(px(320.)).scrollable(true);
                 for option in &options {
-                    let desk=desk.clone();
-                    let mut a=action.clone();
-                    let (key,val)=(name.clone(),option.clone());
-                    a.label=val.clone();
-                    menu=menu.item(PopupMenuItem::new(s(&roles::select_label(option,&a.action))).checked(*option==value)
+                    let desk = desk.clone();
+                    let graph_screen = graph_screen.clone();
+                    let (action, params) = select.choice(option);
+                    let current = *option == value;
+                    menu = menu.item(PopupMenuItem::new(s(&roles::select_label(option, &action.action))).checked(current)
+                        .disabled(current && graph_screen.is_some())
                         .on_click(move |_,win,cx| {
                             let _=desk.update(cx, |this,cx| {
-                                this.run(a.clone(),HashMap::from([(key.clone(),val.clone())]),false,win,cx);
+                                if graph_screen.as_deref().is_some_and(|screen| {
+                                    screen != this.screen || this.busy || !this.visible.get()
+                                }) {
+                                    return;
+                                }
+                                this.run(action.clone(), params.clone(), false, win, cx);
                             });
                         }));
                 }

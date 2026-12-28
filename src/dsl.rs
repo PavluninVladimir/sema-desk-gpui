@@ -38,6 +38,8 @@ pub struct Document {
     pub status: Option<Badge>,
     pub toolbar_actions: Vec<Action>,
     pub toolbar_menu: Vec<Action>,
+    #[serde(deserialize_with = "null_default")]
+    pub header_selects: Vec<Select>,
     pub notice: Option<Notice>,
     pub panel: Vec<PanelItem>,
     pub mail_page: Option<MailPage>,
@@ -152,6 +154,14 @@ pub struct Select {
     pub options_ref: String,
 }
 
+impl Select {
+    pub fn choice(&self, value: &str) -> (Action, HashMap<String, String>) {
+        let mut action = self.action.clone();
+        action.label = value.to_owned();
+        (action, HashMap::from([(self.name.clone(), value.to_owned())]))
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Component {
@@ -182,6 +192,7 @@ pub struct Component {
     pub level: String,
     pub props: Vec<Prop>,
     pub facts: Vec<Prop>,
+    pub graph: Option<Graph>,
     pub expanded: bool,
     pub expand: String,
     #[serde(deserialize_with = "null_default")]
@@ -194,6 +205,34 @@ pub struct Component {
     pub deferred: bool,
     #[serde(deserialize_with = "null_default")]
     pub actions: Vec<Action>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Graph {
+    #[serde(deserialize_with = "null_default")]
+    pub nodes: Vec<GraphNode>,
+    #[serde(deserialize_with = "null_default")]
+    pub edges: Vec<GraphEdge>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct GraphNode {
+    pub id: String,
+    pub label: String,
+    pub area: String,
+    pub color: String,
+    pub dim: bool,
+    pub selected: bool,
+    pub target: String,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct GraphEdge {
+    pub from: String,
+    pub to: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
