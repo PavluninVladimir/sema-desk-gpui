@@ -174,6 +174,16 @@ enum Pending {
     Prompt { action: dsl::Action, params: HashMap<String, String>, input: Entity<InputState> },
 }
 
+fn confirmed_screen_change<'a>(
+    response: &'a anyhow::Result<Fetched>,
+    requested: &'a str,
+    current: &str,
+) -> Option<&'a str> {
+    let Ok(Fetched::Changed(doc, _)) = response else { return None };
+    let screen = if doc.screen.is_empty() { requested } else { &doc.screen };
+    (screen != current).then_some(screen)
+}
+
 pub struct Desk {
     profile: Profile,
     visible: Rc<Cell<bool>>,
@@ -770,6 +780,15 @@ impl Desk {
         self.etag = None;
     }
 
+    fn can_preview_mail(&self) -> bool {
+        // Если на экране есть редактор, оставляем его открытым до ответа.
+        self.inputs.is_empty() && self.areas.is_empty() && self.dates.is_empty()
+            && self.attachments.is_empty() && self.values.is_empty()
+            && self.letter.is_none() && self.signatures.is_none() && self.composer.is_none()
+            && self.quick_input.is_none() && self.quick_pending.is_none()
+            && self.files_search.input.is_none() && self.pending.is_none() && !self.assist.open
+    }
+
     // У панели свой документ и свои поля, но тот же клиент и процесс.
     // Смена подключения сбрасывает обе области, сворачивание сохраняет ввод.
     fn show_centre(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -921,11 +940,10 @@ impl Desk {
     }
 
     fn navigate(&mut self, screen: String, cx: &mut Context<Self>) {
+        if self.start_letter(&screen,cx){return;}
+        if self.client.is_none() { return; }
         self.schedule_state.clear_choice();
         self.schedule_state.year_day=None;
-        if self.start_letter(&screen,cx){return;}
-        if !screen.starts_with("calendar:"){self.full_agenda=false;self.quick_input=None;}
-        if !screen.starts_with("calendar:new~"){self.quick_pending=None;}
         self.dock.active=None;
         self.agenda.origin=None;
         let screen = self.mail_return.navigate(&self.screen, screen);
@@ -947,28 +965,27 @@ impl Desk {
             self.mail_query.clear();
             self.mail_search = None;
         }
-        if screen != self.screen {
-            self.forget_screen_state();
-        }
         self.filter.clear();
-        if (screen.starts_with("mail-client:letter~") || screen.starts_with("mail-client:received~"))
-            && self.screen != screen
-            && self.doc.as_mut().is_some_and(|doc| selection::opening(Arc::make_mut(doc), &screen))
-        {
-            self.screen.clone_from(&screen);
-            self.mail_html = SharedString::default();
-        } else if let Some(shell) = self.doc.as_ref().and_then(|d| folders::opening(d, &screen)) {
-            self.history = Default::default();
-            self.mail_filter = reader::Filter::All;
-            self.screen.clone_from(&screen);
-            self.doc = Some(Arc::new(shell));
+        if self.can_preview_mail() && self.screen != screen {
+            if (screen.starts_with("mail-client:letter~") || screen.starts_with("mail-client:received~"))
+                && self.doc.as_mut().is_some_and(|doc| selection::opening(Arc::make_mut(doc), &screen))
+            {
+                self.forget_screen_state();
+                self.screen.clone_from(&screen);
+                self.mail_html = SharedString::default();
+            } else if let Some(shell) = self.doc.as_ref().and_then(|d| folders::opening(d, &screen)) {
+                self.forget_screen_state();
+                self.history = Default::default();
+                self.mail_filter = reader::Filter::All;
+                self.screen.clone_from(&screen);
+                self.doc = Some(Arc::new(shell));
+            }
         }
         self.load(screen, cx);
     }
 
     fn load(&mut self, screen: String, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else { return };
-        self.files_search.visit(&screen);
         self.request_generation += 1;
         let generation = self.request_generation;
         self.busy = true;
@@ -987,6 +1004,16 @@ impl Desk {
                 if memory && !this.visible.get() {
                     this.memory_load_on_show = Some(screen);
                     return;
+                }
+                if let Some(confirmed) = confirmed_screen_change(&res, &screen, &this.screen) {
+                    if !confirmed.starts_with("calendar:") {
+                        this.full_agenda = false;
+                        this.quick_input = None;
+                    }
+                    if !confirmed.starts_with("calendar:new~") {
+                        this.quick_pending = None;
+                    }
+                    this.forget_screen_state();
                 }
                 match res {
                     Ok(Fetched::Changed(doc, tag)) => {
@@ -2421,7 +2448,6 @@ impl Desk {
             crumb=Some(Button::new("back-to-mail").ghost().small().label("‹ К письмам")
                 .on_click(cx.listener(move|this,_,_,cx|{
                     this.agenda.origin=None;
-                    this.forget_screen_state();
                     this.load(origin.clone(),cx)
                 })).into_any_element());
         }
@@ -3369,7 +3395,22 @@ fn form_in_rows(style: &str, panel_open: bool, inside_panel: bool) -> bool {
 
 #[cfg(test)]
 mod centre_tests {
-    use super::{dsl, form_in_rows, has_settings, sidebar_order};
+    use super::{Fetched, confirmed_screen_change, dsl, form_in_rows, has_settings, sidebar_order};
+
+    #[test]
+    fn draft_cleanup_requires_a_confirmed_screen_change() {
+        let current = "settings:agents";
+        let failed = Err(anyhow::anyhow!("timeout"));
+        let unchanged = Ok(Fetched::Same);
+        let redirected_back = Ok(Fetched::Changed(dsl::Document { screen: current.into(), ..Default::default() }, None));
+        for reply in [failed, unchanged, redirected_back] {
+            assert_eq!(confirmed_screen_change(&reply, "settings", current), None);
+        }
+        let accepted = Ok(Fetched::Changed(dsl::Document { screen: "settings:models".into(), ..Default::default() }, None));
+        assert_eq!(confirmed_screen_change(&accepted, "settings", current), Some("settings:models"));
+        let unnamed = Ok(Fetched::Changed(dsl::Document::default(), None));
+        assert_eq!(confirmed_screen_change(&unnamed, "settings", current), Some("settings"));
+    }
 
     #[test]
     fn bell_is_unique_and_keeps_server_count() {
