@@ -399,6 +399,37 @@ mod tests {
     }
 
     #[test]
+    fn opening_a_letter_keeps_the_pending_page_and_poll_preserves_progress() {
+        let mut h = History::default();
+        let mut folder = batch(1);
+        let tab = folder.active_tab.clone();
+        let id = "mail-client:letter~selected";
+        folder.panel_kind = "mail".into();
+        folder.panel[0].id = id.into();
+        h.applied(&mut folder, None, &tab);
+        let cursor = h.begin_next(&folder).unwrap();
+        let mut letter = dsl::Document {
+            active_tab: tab.clone(),
+            heading: "Тема письма".into(),
+            ..Default::default()
+        };
+        super::dock::panel(&mut letter, id, Some(&folder));
+        h.applied(&mut letter, Some(&folder), id);
+        assert!(h.begin_next(&letter).is_none());
+        assert_eq!(h.loading.take(), Some(cursor.clone()));
+        assert!(append(&mut letter, &cursor, batch(51)));
+        assert_eq!(letter.active_panel, id);
+        assert_eq!(letter.components[0].text, "Тема письма");
+        let next = h.begin_next(&letter).unwrap();
+        h.applied(&mut folder, Some(&letter), &tab);
+        assert_eq!(folder.panel.len(), 100);
+        assert_eq!(h.loading.take(), Some(next.clone()));
+        assert!(append(&mut folder, &next, batch(101)));
+        assert_eq!(folder.panel.len(), 150);
+        assert_eq!(h.begin_next(&folder).as_deref(), Some("next-151"));
+    }
+
+    #[test]
     fn late_or_failed_pages_do_not_replace_the_list() {
         let mut d = batch(1);
         let mut foreign = batch(51);
