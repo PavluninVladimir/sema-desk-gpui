@@ -13,6 +13,7 @@ mod attachments;
 mod assistance;
 mod calendar;
 mod planner;
+mod work_board;
 mod calendar_sidebar;
 mod calendar_sync;
 mod invitations;
@@ -1046,7 +1047,13 @@ impl Desk {
                         return;
                     }
                     this.refresh_day(cx);
-                    if let Ok(Fetched::Changed(doc, tag)) = res {
+                    if res.is_err() && (asked.starts_with("tasks:personal~hub:incoming:")
+                        || asked.starts_with("tasks:personal~hub:shared")) {
+                        this.doc = None;
+                        this.etag = None;
+                        this.error = Some("Источник недоступен. Не удалось проверить доступ.".into());
+                        cx.notify();
+                    } else if let Ok(Fetched::Changed(doc, tag)) = res {
                         this.sync_screen(doc, tag, asked, cx);
                         cx.notify();
                     }
@@ -2513,6 +2520,7 @@ impl Desk {
     // ── компоненты ─────────────────────────────────────────────────────
 
     fn comp(&self, comp: &dsl::Component, path: String, cx: &mut Context<Self>) -> AnyElement {
+        if comp.style=="work-board" {return self.work_board(comp,path,cx);}
         if comp.style=="mail-parts" {return self.mail_parts(comp,cx);}
         match comp.kind.as_str() {
             "button" if comp.style=="mail-images" => {
@@ -2550,7 +2558,7 @@ impl Desk {
                     })).into_any_element()
             },
             "text" if comp.style=="wiki-body" => div().max_w(px(760.)).py(px(8.))
-                .child(text(&comp.text,15.,pal::TEXT).line_height(px(24.))).into_any_element(),
+                .child(gpui_kit::component::text::TextView::markdown(eid(path),comp.text.replace("![", "\\![")).selectable(true)).into_any_element(),
             #[cfg(target_os = "macos")]
             "text" if comp.style=="mail-html" => html_letter::Letter {id:"mail-reader".into(),preparing:comp.level=="inline-pending",html:if comp.level=="inline-pending"{SharedString::default()}else{self.mail_html.clone()},screen:self.screen.clone()}.into_any_element(),
             #[cfg(not(target_os = "macos"))]
