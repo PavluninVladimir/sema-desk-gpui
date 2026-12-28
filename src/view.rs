@@ -10,6 +10,7 @@ mod mcp_control;
 mod roles;
 mod model_picker;
 mod attachments;
+mod chat;
 mod files_search;
 mod memory_graph;
 mod assistance;
@@ -1462,7 +1463,9 @@ impl Desk {
                             this.dates.clear();
                             this.attachments.clear();
                             this.values.clear();
-                            this.composer = None;
+                            if !chat::keeps_composer(&a.action) {
+                                this.composer = None;
+                            }
                         }
                         this.etag = None;
                         if this.dock.embedded && a.action=="mail_draft_delete" {this.dock.closed=true;}
@@ -2323,6 +2326,7 @@ impl Desk {
             && let Some(screen)=self.planner(doc,nav,width,cx) {return screen;}
         let heading = if doc.heading.is_empty() { &doc.title } else { &doc.heading };
         let mail = doc.panel_kind == "mail";
+        let chat = chat::is_chat(doc);
         let compact=mail && agenda::compact(width);
         let section = rail::context(doc, &self.screen);
         let panel = !mail && !doc.panel.is_empty();
@@ -2359,6 +2363,9 @@ impl Desk {
             if let Some(select) = memory_graph::eyes_select(doc) {
                 toolbar = toolbar.child(self.inline_select(&select, "memory-eyes".into(), cx));
             }
+            if chat {
+                toolbar = toolbar.child(self.chat_controls(doc, cx));
+            }
             for (i, a) in doc.toolbar_actions.iter().enumerate() {
                 if mail_menu::is_new(a) {
                     if !mail && writing.is_none(){ toolbar=toolbar.child(self.compose_button(a,cx)); }
@@ -2366,7 +2373,10 @@ impl Desk {
                 }
                 toolbar = toolbar.child(self.button(a, format!("tool-{i}"), false, cx));
             }
-            for (i, a) in doc.toolbar_menu.iter().enumerate() {
+            if chat {
+                toolbar = toolbar.when_some(self.chat_menu(doc, cx), |toolbar, menu| toolbar.child(menu));
+            }
+            for (i, a) in doc.toolbar_menu.iter().enumerate().filter(|_| !chat) {
                 if a.action=="mail_draft_delete" && (writing.is_some()||self.dock.embedded){continue;}
                 if let Some(path)=reader::icon(a) {
                     let act=a.clone();
@@ -2506,6 +2516,12 @@ impl Desk {
                 .child(div().px(px(24.)).pb(px(6.)).child(self.tabs(&doc.filters, &doc.active_filter, "filter", true, cx)));
         }
         let bars = self.bars(cx);
+        let bars = if chat {
+            main = main.child(v_flex().px(px(28.)).gap(px(6.)).children(bars));
+            Vec::new()
+        } else {
+            bars
+        };
         let timetable = calendar::start_hour(doc).is_some();
         let empty_letter = doc.panel_kind=="mail" && doc.components.iter().any(|c| c.style=="mail-empty");
         main = main.child(
@@ -2525,14 +2541,17 @@ impl Desk {
             let submit = comp.submit.clone();
             let field = comp.field.clone();
             let state = input.clone();
-            main = main.child(
-                h_flex()
+            let mut composer = h_flex()
                     .gap(px(8.))
                     .px(px(28.))
                     .py(px(12.))
                     .border_t_1()
-                    .border_color(c(pal::BORDER))
-                    .child(div().flex_1().child(Input::new(input)))
+                    .border_color(c(pal::BORDER));
+            if let Some(attach) = chat::attachment(doc) {
+                composer = composer.child(self.chat_attachment_button(attach, cx));
+            }
+            main = main.child(composer
+                    .child(div().flex_1().min_w_0().child(Input::new(input).aria_label(s(&comp.placeholder))))
                     .child(
                         Button::new("composer-send")
                             .primary()
@@ -2953,7 +2972,8 @@ impl Desk {
         let description=roles::select_label(&value,&sel.action.action);
         let label=description.split_once(" · ").map_or(description.as_str(),|v|v.0);
         let accessibility = if sel.label.is_empty() { description.clone() } else { format!("{} · {description}", sel.label) };
-        let graph_screen = (sel.action.action == memory_graph::EYES_ACTION).then(|| self.screen.clone());
+        let scope = (sel.action.action == memory_graph::EYES_ACTION
+            || chat::control_label(&sel.action.action).is_some()).then(|| self.screen.clone());
         let desk=cx.weak_entity();
         let select = sel.clone();
         let button=Button::new(eid(path)).small().outline()
@@ -2966,14 +2986,14 @@ impl Desk {
                 menu = menu.max_w(px(540.)).max_h(px(320.)).scrollable(true);
                 for option in &options {
                     let desk = desk.clone();
-                    let graph_screen = graph_screen.clone();
+                    let scope = scope.clone();
                     let (action, params) = select.choice(option);
                     let current = *option == value;
                     menu = menu.item(PopupMenuItem::new(s(&roles::select_label(option, &action.action))).checked(current)
-                        .disabled(current && graph_screen.is_some())
+                        .disabled(current && scope.is_some())
                         .on_click(move |_,win,cx| {
                             let _=desk.update(cx, |this,cx| {
-                                if graph_screen.as_deref().is_some_and(|screen| {
+                                if scope.as_deref().is_some_and(|screen| {
                                     screen != this.screen || this.busy || !this.visible.get()
                                 }) {
                                     return;

@@ -6,6 +6,7 @@ use crate::link::Endpoint;
 use anyhow::{anyhow, Context as _, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io::Read;
 use std::time::Duration;
 
 mod agenda;
@@ -161,6 +162,47 @@ impl Client {
             files: &'a [F],
         }
         self.send_action(&WithFiles { action: req, files })
+    }
+
+    pub fn attach_chat_file(
+        &self,
+        mut req: ActionRequest,
+        name: &str,
+        data: impl Read,
+        size: u64,
+    ) -> Result<Document> {
+        anyhow::ensure!(req.action == "attach_file" && req.target.parse::<i64>().is_ok_and(|id| id > 0),
+            "Файл можно прикрепить только в открытом чате");
+        let mut nonce = [0; 16];
+        getrandom::fill(&mut nonce).map_err(|error| anyhow!("Не удалось подготовить загрузку: {error}"))?;
+        let boundary = format!("sema-desk-{:032x}", u128::from_ne_bytes(nonce));
+        // The basename is a field value. The server uses it to infer the content type.
+        let head = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\n{name}\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"origin\"\r\n\r\n{}\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"upload\"\r\n\r\n",
+            req.screen,
+        );
+        let tail = format!("\r\n--{boundary}--\r\n");
+        let length = size.checked_add((head.len() + tail.len()) as u64)
+            .context("Не удалось определить размер файла")?;
+        let mut body = head.as_bytes().chain(data.take(size)).chain(tail.as_bytes());
+        let mut response = self.agent.post(&format!("{}/api/files", self.base))
+            .header("Authorization", &format!("Bearer {}", self.token))
+            .header("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
+            .header("Content-Length", length.to_string())
+            .header("Expect", "100-continue")
+            .send(ureq::SendBody::from_reader(&mut body)).context("Хранилище не ответило")?;
+        if !response.status().is_success() {
+            let detail = response.body_mut().with_config().limit(4096).read_to_string().unwrap_or_default();
+            return Err(anyhow!("Хранилище отклонило файл: HTTP {} {}", response.status(), detail.trim()));
+        }
+        #[derive(Deserialize)]
+        struct Upload { id: i64 }
+        let upload: Upload = response.body_mut().with_config().limit(4096).read_json()?;
+        anyhow::ensure!(upload.id > 0, "Хранилище не вернуло номер файла");
+        req.params.insert("value".into(), upload.id.to_string());
+        self.action(&req).context("Файл загружен, сервер не подтвердил его добавление в чат")
     }
 
     fn send_action(&self, req: &impl Serialize) -> Result<Document> {
@@ -431,5 +473,88 @@ mod tests {
         a.read_to_string(&mut got).unwrap();
         assert_eq!(got, "HTTP/1.1 200 OK\r\n\r\n");
         assert!(super::unix::set_timeout(Err(std::io::Error::from_raw_os_error(2))).is_err(), "чужая ошибка проглочена");
+    }
+
+    #[test]
+    fn chat_attachment_uploads_bytes_then_uses_the_advertised_chat_target() {
+        use std::{net::TcpListener, thread};
+        struct RefusedFile;
+
+        impl Read for RefusedFile {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                panic!("refused upload must not consume the file");
+            }
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = thread::spawn(move || {
+            let mut requests = Vec::new();
+            for (status, response) in [
+                ("200 OK", r#"{"id":42}"#),
+                ("200 OK", r#"{"screen":"chat:12"}"#),
+                ("403 Forbidden", "загрузка выключена"),
+                ("200 OK", r#"{"id":43}"#),
+                ("500 Internal Server Error", "сбой добавления"),
+            ] {
+                let (mut socket, _) = listener.accept().unwrap();
+                socket.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+                let mut reader = BufReader::new(&mut socket);
+                let mut head = String::new();
+                loop {
+                    let mut line = String::new();
+                    let n = reader.read_line(&mut line).unwrap();
+                    assert!(n > 0);
+                    if line == "\r\n" { break; }
+                    head.push_str(&line);
+                }
+                let mut body = Vec::new();
+                if status != "403 Forbidden" {
+                    let length: u64 = head.lines().find_map(|line| {
+                        let (key, value) = line.split_once(':')?;
+                        key.eq_ignore_ascii_case("content-length").then(|| value.trim().parse().unwrap())
+                    }).unwrap();
+                    if head.to_lowercase().contains("expect: 100-continue") {
+                        reader.get_mut().write_all(b"HTTP/1.1 100 Continue\r\n\r\n").unwrap();
+                    }
+                    assert_eq!(reader.take(length).read_to_end(&mut body).unwrap() as u64, length);
+                }
+                requests.push((head, body));
+                write!(socket, "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}", response.len()).unwrap();
+            }
+            requests
+        });
+        let client = Client::new(&Endpoint::Port(port), "synthetic-attachment");
+        let req = ActionRequest {
+            action: "attach_file".into(), target: "12".into(), screen: "chat:12".into(), ..Default::default()
+        };
+        let file = [0, 0xff, 1, 0xfe];
+        let size = 21 << 20;
+        let data = file.as_slice().chain(std::io::repeat(0xfc));
+        assert_eq!(client.attach_chat_file(req.clone(), "план.txt", data, size).unwrap().screen, "chat:12");
+        let refusal = client.attach_chat_file(req.clone(), "план.txt", RefusedFile, size).unwrap_err();
+        assert!(refusal.to_string().contains("403"));
+        assert!(refusal.to_string().contains("загрузка выключена"));
+        let failure = client.attach_chat_file(req, "план.txt", file.as_slice(), file.len() as u64).unwrap_err();
+        assert!(failure.to_string().contains("сервер не подтвердил его добавление в чат"));
+        let req = server.join().unwrap();
+        assert!(req[0].0.starts_with("POST /api/files "));
+        assert!(req[0].0.to_lowercase().contains("authorization: bearer synthetic-attachment"));
+        let (head, data) = req[0].1.split_at(req[0].1.windows(file.len()).position(|window| window == file).unwrap());
+        let head = String::from_utf8_lossy(head);
+        assert!(head.contains("план.txt"));
+        assert!(!head.contains("application/octet-stream"));
+        let (data, tail) = data.split_at(size as usize);
+        assert_eq!(&data[..file.len()], file);
+        assert!(data[file.len()..].iter().all(|&b| b == 0xfc));
+        assert!(tail.starts_with(b"\r\n--sema-desk-"));
+        assert!(req[1].0.starts_with("POST /api/action "));
+        let attached: serde_json::Value = serde_json::from_slice(&req[1].1).unwrap();
+        assert_eq!(attached["action"], "attach_file");
+        assert_eq!(attached["target"], "12");
+        assert_eq!(attached["params"]["value"], "42");
+        assert!(req[2].0.starts_with("POST /api/files "));
+        assert!(req[3].0.starts_with("POST /api/files "));
+        assert!(req[4].0.starts_with("POST /api/action "));
     }
 }

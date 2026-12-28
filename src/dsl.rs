@@ -115,6 +115,9 @@ pub struct Composer {
     pub placeholder: String,
     pub field: String,
     pub submit: Action,
+    pub attach: Option<Action>,
+    pub peer: String,
+    pub call: String,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
