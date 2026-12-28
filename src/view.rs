@@ -10,6 +10,9 @@ mod mcp_control;
 mod roles;
 mod model_picker;
 mod attachments;
+mod chat;
+mod files_search;
+mod memory_graph;
 mod assistance;
 mod calendar;
 mod planner;
@@ -39,7 +42,7 @@ mod selection;
 mod mark_read;
 mod dock;
 mod workspace;
-pub use workspace::{Workspace, current_data, select_space};
+pub use workspace::{Workspace, current_data, return_from_transfer, select_space};
 use crate::api::{ActionRequest, Client, Fetched};
 use crate::dsl;
 use crate::link::{Endpoint, Link};
@@ -172,6 +175,16 @@ enum Pending {
     Prompt { action: dsl::Action, params: HashMap<String, String>, input: Entity<InputState> },
 }
 
+fn confirmed_screen_change<'a>(
+    response: &'a anyhow::Result<Fetched>,
+    requested: &'a str,
+    current: &str,
+) -> Option<&'a str> {
+    let Ok(Fetched::Changed(doc, _)) = response else { return None };
+    let screen = if doc.screen.is_empty() { requested } else { &doc.screen };
+    (screen != current).then_some(screen)
+}
+
 pub struct Desk {
     profile: Profile,
     visible: Rc<Cell<bool>>,
@@ -209,6 +222,7 @@ pub struct Desk {
     wiki_return: Option<String>,
     wiki_query: String,
     wiki_search: Option<Entity<InputState>>,
+    files_search: files_search::Search,
     history: history::History,
     sender: sender::State,
     mail_return: mail_return::MailReturn,
@@ -383,7 +397,9 @@ fn about_text(desk: &str, server: &str) -> String {
 /// «Настройки» (⌘,) открывают ту же панель, что и кнопка в заголовке.
 pub fn open_settings(cx: &mut App) {
     let Some(handle) = cx.try_global::<DeskHandle>().map(|h| h.0.clone()) else { return };
-    workspace::return_to_current_space(cx);
+    if !workspace::return_to_current_space(cx) {
+        return;
+    }
     if let Some(win) = cx.windows().into_iter().next() {
         let _ = win.update(cx, |_, window, _| window.activate_window());
     }
@@ -472,6 +488,9 @@ pub fn toggle_auto_update(cx: &mut App) {
 
 /// «Обновить до …» из меню: поставить сам или открыть страницу выпуска.
 pub fn install_update(cx: &mut App) {
+    if !return_from_transfer(cx) {
+        return;
+    }
     let Some(handle) = cx.try_global::<UpdateHandle>().map(|h| h.0.clone()) else { return };
     let _ = handle.update(cx, |desk, cx| {
         let Some(r) = desk.update.clone() else { return };
@@ -487,6 +506,9 @@ pub fn install_update(cx: &mut App) {
 /// «Связь с Сёмой: …» из меню: запомнить выбор и перезапустить встроенного
 /// Сёму на новой связи.
 pub fn switch_link(link: Link, cx: &mut App) {
+    if !return_from_transfer(cx) {
+        return;
+    }
     let Some(handle) = cx.try_global::<DeskHandle>().map(|h| h.0.clone()) else { return };
     let _ = handle.update(cx, |desk, cx| desk.switch_link(link, cx));
 }
@@ -547,6 +569,7 @@ impl Desk {
             wiki_return: None,
             wiki_query: String::new(),
             wiki_search: None,
+            files_search: Default::default(),
             history: Default::default(),
             sender: Default::default(),
             mail_return: Default::default(),
@@ -758,6 +781,15 @@ impl Desk {
         self.etag = None;
     }
 
+    fn can_preview_mail(&self) -> bool {
+        // Если на экране есть редактор, оставляем его открытым до ответа.
+        self.inputs.is_empty() && self.areas.is_empty() && self.dates.is_empty()
+            && self.attachments.is_empty() && self.values.is_empty()
+            && self.letter.is_none() && self.signatures.is_none() && self.composer.is_none()
+            && self.quick_input.is_none() && self.quick_pending.is_none()
+            && self.files_search.input.is_none() && self.pending.is_none() && !self.assist.open
+    }
+
     // У панели свой документ и свои поля, но тот же клиент и процесс.
     // Смена подключения сбрасывает обе области, сворачивание сохраняет ввод.
     fn show_centre(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -887,20 +919,32 @@ impl Desk {
         self.load(target, cx);
     }
 
+    fn find_files(&mut self, clear: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.screen != files_search::SCREEN || self.busy {
+            return;
+        }
+        let Some(input) = &self.files_search.input else { return };
+        if clear {
+            input.update(cx, |input, cx| input.set_value("", window, cx));
+        }
+        self.files_search.set_query(&input.read(cx).value());
+        self.error = None;
+        self.load(files_search::SCREEN.into(), cx);
+    }
+
     fn query_for(&self, screen: &str) -> String {
         if screen == "settings" { self.centre_term.clone() }
         else if screen=="tasks:personal~wiki" || screen.starts_with("tasks:personal~wiki@") {self.wiki_query.clone()}
         else if screen == "inbox" || screen.starts_with("inbox@") || screen.starts_with("mail-client:received~") {
             self.mail_query.clone()
-        } else { String::new() }
+        } else { self.files_search.query_for(screen).to_owned() }
     }
 
     fn navigate(&mut self, screen: String, cx: &mut Context<Self>) {
+        if self.start_letter(&screen,cx){return;}
+        if self.client.is_none() { return; }
         self.schedule_state.clear_choice();
         self.schedule_state.year_day=None;
-        if self.start_letter(&screen,cx){return;}
-        if !screen.starts_with("calendar:"){self.full_agenda=false;self.quick_input=None;}
-        if !screen.starts_with("calendar:new~"){self.quick_pending=None;}
         self.dock.active=None;
         self.agenda.origin=None;
         let screen = self.mail_return.navigate(&self.screen, screen);
@@ -922,21 +966,21 @@ impl Desk {
             self.mail_query.clear();
             self.mail_search = None;
         }
-        if screen != self.screen {
-            self.forget_screen_state();
-        }
         self.filter.clear();
-        if (screen.starts_with("mail-client:letter~") || screen.starts_with("mail-client:received~"))
-            && self.screen != screen
-            && self.doc.as_mut().is_some_and(|doc| selection::opening(Arc::make_mut(doc), &screen))
-        {
-            self.screen.clone_from(&screen);
-            self.mail_html = SharedString::default();
-        } else if let Some(shell) = self.doc.as_ref().and_then(|d| folders::opening(d, &screen)) {
-            self.history = Default::default();
-            self.mail_filter = reader::Filter::All;
-            self.screen.clone_from(&screen);
-            self.doc = Some(Arc::new(shell));
+        if self.can_preview_mail() && self.screen != screen {
+            if (screen.starts_with("mail-client:letter~") || screen.starts_with("mail-client:received~"))
+                && self.doc.as_mut().is_some_and(|doc| selection::opening(Arc::make_mut(doc), &screen))
+            {
+                self.forget_screen_state();
+                self.screen.clone_from(&screen);
+                self.mail_html = SharedString::default();
+            } else if let Some(shell) = self.doc.as_ref().and_then(|d| folders::opening(d, &screen)) {
+                self.forget_screen_state();
+                self.history = Default::default();
+                self.mail_filter = reader::Filter::All;
+                self.screen.clone_from(&screen);
+                self.doc = Some(Arc::new(shell));
+            }
         }
         self.load(screen, cx);
     }
@@ -962,6 +1006,16 @@ impl Desk {
                     this.memory_load_on_show = Some(screen);
                     return;
                 }
+                if let Some(confirmed) = confirmed_screen_change(&res, &screen, &this.screen) {
+                    if !confirmed.starts_with("calendar:") {
+                        this.full_agenda = false;
+                        this.quick_input = None;
+                    }
+                    if !confirmed.starts_with("calendar:new~") {
+                        this.quick_pending = None;
+                    }
+                    this.forget_screen_state();
+                }
                 match res {
                     Ok(Fetched::Changed(doc, tag)) => {
                         this.sync_screen(doc, tag, screen, cx);
@@ -979,6 +1033,7 @@ impl Desk {
 
     fn apply(&mut self, mut doc: dsl::Document, asked: String) {
         let built = if doc.screen.is_empty() { asked } else { doc.screen.clone() };
+        self.files_search.visit(if doc.active == files_search::SCREEN { &built } else { "" });
         if std::env::var("SEMA_DESK_DEBUG").is_ok() {
             eprintln!("экран: спросил {built:?}, active {:?}, screen {:?}", doc.active, doc.screen);
         }
@@ -1193,7 +1248,7 @@ impl Desk {
     /// `quiet` — без кнопки: новое приложение поднимется в фоне.
     fn install_update(&mut self, quiet: bool, cx: &mut Context<Self>) {
         let Some(r) = self.update.clone() else { return };
-        if self.installation.is_some() {
+        if self.installation.is_some() || workspace::transfer_open(cx) {
             return;
         }
         let r_version = r.version.clone();
@@ -1409,7 +1464,9 @@ impl Desk {
                             this.dates.clear();
                             this.attachments.clear();
                             this.values.clear();
-                            this.composer = None;
+                            if !chat::keeps_composer(&a.action) {
+                                this.composer = None;
+                            }
                         }
                         this.etag = None;
                         if this.dock.embedded && a.action=="mail_draft_delete" {this.dock.closed=true;}
@@ -1478,6 +1535,12 @@ impl Desk {
     /// документ только читается.
     fn ensure_inputs(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(doc) = self.doc.clone() else { return };
+        if self.screen == files_search::SCREEN && doc.active == files_search::SCREEN
+            && !self.busy && self.files_search.input.is_none()
+        {
+            self.files_search.input = Some(cx.new(|cx| InputState::new(window, cx)
+                .placeholder("Поиск по файлам")));
+        }
         if self.assist.open {
             let query=(doc.panel_kind=="mail").then(|| self.mail_search.as_ref().map(|q|q.read(cx).value().to_string()).unwrap_or_default());
             self.assist.init(query,window,cx);
@@ -2252,6 +2315,7 @@ impl Desk {
             && let Some(screen)=self.planner(doc,nav,width,cx) {return screen;}
         let heading = if doc.heading.is_empty() { &doc.title } else { &doc.heading };
         let mail = doc.panel_kind == "mail";
+        let chat = chat::is_chat(doc);
         let compact=mail && agenda::compact(width);
         let section = rail::context(doc, &self.screen);
         let panel = !mail && !doc.panel.is_empty();
@@ -2285,6 +2349,12 @@ impl Desk {
         }
         let calendar_nav = calendar::navigation(doc);
         if calendar_nav.is_none() {
+            if let Some(select) = memory_graph::eyes_select(doc) {
+                toolbar = toolbar.child(self.inline_select(&select, "memory-eyes".into(), cx));
+            }
+            if chat {
+                toolbar = toolbar.child(self.chat_controls(doc, cx));
+            }
             for (i, a) in doc.toolbar_actions.iter().enumerate() {
                 if mail_menu::is_new(a) {
                     if !mail && writing.is_none(){ toolbar=toolbar.child(self.compose_button(a,cx)); }
@@ -2292,7 +2362,10 @@ impl Desk {
                 }
                 toolbar = toolbar.child(self.button(a, format!("tool-{i}"), false, cx));
             }
-            for (i, a) in doc.toolbar_menu.iter().enumerate() {
+            if chat {
+                toolbar = toolbar.when_some(self.chat_menu(doc, cx), |toolbar, menu| toolbar.child(menu));
+            }
+            for (i, a) in doc.toolbar_menu.iter().enumerate().filter(|_| !chat) {
                 if a.action=="mail_draft_delete" && (writing.is_some()||self.dock.embedded){continue;}
                 if let Some(path)=reader::icon(a) {
                     let act=a.clone();
@@ -2374,7 +2447,6 @@ impl Desk {
             crumb=Some(Button::new("back-to-mail").ghost().small().label("‹ К письмам")
                 .on_click(cx.listener(move|this,_,_,cx|{
                     this.agenda.origin=None;
-                    this.forget_screen_state();
                     this.load(origin.clone(),cx)
                 })).into_any_element());
         }
@@ -2413,11 +2485,32 @@ impl Desk {
             main = main
                 .child(div().px(px(24.)).pb(px(6.)).child(self.tabs(&doc.subtabs, &doc.active_subtab, "subtab", false, cx)));
         }
+        if self.screen == files_search::SCREEN && let Some(input) = &self.files_search.input {
+            main = main.child(h_flex().px(px(24.)).pb(px(6.)).gap(px(6.)).items_center().max_w(px(620.))
+                .child(div().flex_1().min_w(px(0.)).child(Input::new(input).aria_label("Поиск по файлам").disabled(self.busy)))
+                .child(Button::new("files-find").label("Найти").disabled(self.busy)
+                    .on_click(cx.listener(|this, _, window, cx| this.find_files(false, window, cx))))
+                .child(Button::new("files-clear").ghost().icon(Icon::default().path("icons/x.svg"))
+                    .tooltip("Очистить поиск").accessibility_label("Очистить поиск по файлам").disabled(self.busy)
+                    .on_click(cx.listener(|this, _, window, cx| this.find_files(true, window, cx))))
+                .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                    if matches!(event.keystroke.key.as_str(), "enter" | "escape") {
+                        this.find_files(event.keystroke.key == "escape", window, cx);
+                        cx.stop_propagation();
+                    }
+                })));
+        }
         if !doc.filters.is_empty() {
             main = main
                 .child(div().px(px(24.)).pb(px(6.)).child(self.tabs(&doc.filters, &doc.active_filter, "filter", true, cx)));
         }
         let bars = self.bars(cx);
+        let bars = if chat {
+            main = main.child(v_flex().px(px(28.)).gap(px(6.)).children(bars));
+            Vec::new()
+        } else {
+            bars
+        };
         let timetable = calendar::start_hour(doc).is_some();
         let empty_letter = doc.panel_kind=="mail" && doc.components.iter().any(|c| c.style=="mail-empty");
         main = main.child(
@@ -2437,14 +2530,17 @@ impl Desk {
             let submit = comp.submit.clone();
             let field = comp.field.clone();
             let state = input.clone();
-            main = main.child(
-                h_flex()
+            let mut composer = h_flex()
                     .gap(px(8.))
                     .px(px(28.))
                     .py(px(12.))
                     .border_t_1()
-                    .border_color(c(pal::BORDER))
-                    .child(div().flex_1().child(Input::new(input)))
+                    .border_color(c(pal::BORDER));
+            if let Some(attach) = chat::attachment(doc) {
+                composer = composer.child(self.chat_attachment_button(attach, cx));
+            }
+            main = main.child(composer
+                    .child(div().flex_1().min_w_0().child(Input::new(input).aria_label(s(&comp.placeholder))))
                     .child(
                         Button::new("composer-send")
                             .primary()
@@ -2608,6 +2704,7 @@ impl Desk {
                     .into_any_element()
             }
             "alarm" => self.alarm(comp, path, cx),
+            "graph" => self.memory_graph(comp.graph.as_ref(), path, cx),
             "chipset" => h_flex()
                 .gap(px(6.))
                 .flex_wrap()
@@ -2863,26 +2960,34 @@ impl Desk {
         let value=sel.value.clone();
         let description=roles::select_label(&value,&sel.action.action);
         let label=description.split_once(" · ").map_or(description.as_str(),|v|v.0);
+        let accessibility = if sel.label.is_empty() { description.clone() } else { format!("{} · {description}", sel.label) };
+        let scope = (sel.action.action == memory_graph::EYES_ACTION
+            || chat::control_label(&sel.action.action).is_some()).then(|| self.screen.clone());
         let desk=cx.weak_entity();
-        let name=sel.name.clone();
-        let action=sel.action.clone();
+        let select = sel.clone();
         let button=Button::new(eid(path)).small().outline()
             .min_w(px(0.)).max_w_full()
             .child(text(label, 12., pal::TEXT).min_w(px(0.)).truncate())
             .child(Icon::default().path("icons/chevron-down.svg").size(px(13.)).flex_none())
-            .tooltip(s(&description)).accessibility_label(s(&description))
+            .tooltip(s(&description)).accessibility_label(s(&accessibility))
             .disabled(self.busy || options.is_empty())
             .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
                 menu = menu.max_w(px(540.)).max_h(px(320.)).scrollable(true);
                 for option in &options {
-                    let desk=desk.clone();
-                    let mut a=action.clone();
-                    let (key,val)=(name.clone(),option.clone());
-                    a.label=val.clone();
-                    menu=menu.item(PopupMenuItem::new(s(&roles::select_label(option,&a.action))).checked(*option==value)
+                    let desk = desk.clone();
+                    let scope = scope.clone();
+                    let (action, params) = select.choice(option);
+                    let current = *option == value;
+                    menu = menu.item(PopupMenuItem::new(s(&roles::select_label(option, &action.action))).checked(current)
+                        .disabled(current && scope.is_some())
                         .on_click(move |_,win,cx| {
                             let _=desk.update(cx, |this,cx| {
-                                this.run(a.clone(),HashMap::from([(key.clone(),val.clone())]),false,win,cx);
+                                if scope.as_deref().is_some_and(|screen| {
+                                    screen != this.screen || this.busy || !this.visible.get()
+                                }) {
+                                    return;
+                                }
+                                this.run(action.clone(), params.clone(), false, win, cx);
                             });
                         }));
                 }
@@ -3299,7 +3404,22 @@ fn form_in_rows(style: &str, panel_open: bool, inside_panel: bool) -> bool {
 
 #[cfg(test)]
 mod centre_tests {
-    use super::{dsl, form_in_rows, has_settings, sidebar_order};
+    use super::{Fetched, confirmed_screen_change, dsl, form_in_rows, has_settings, sidebar_order};
+
+    #[test]
+    fn draft_cleanup_requires_a_confirmed_screen_change() {
+        let current = "settings:agents";
+        let failed = Err(anyhow::anyhow!("timeout"));
+        let unchanged = Ok(Fetched::Same);
+        let redirected_back = Ok(Fetched::Changed(dsl::Document { screen: current.into(), ..Default::default() }, None));
+        for reply in [failed, unchanged, redirected_back] {
+            assert_eq!(confirmed_screen_change(&reply, "settings", current), None);
+        }
+        let accepted = Ok(Fetched::Changed(dsl::Document { screen: "settings:models".into(), ..Default::default() }, None));
+        assert_eq!(confirmed_screen_change(&accepted, "settings", current), Some("settings:models"));
+        let unnamed = Ok(Fetched::Changed(dsl::Document::default(), None));
+        assert_eq!(confirmed_screen_change(&unnamed, "settings", current), Some("settings"));
+    }
 
     #[test]
     fn bell_is_unique_and_keeps_server_count() {
