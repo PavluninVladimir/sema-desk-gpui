@@ -558,3 +558,16 @@ mod tests {
         assert!(req[4].0.starts_with("POST /api/action "));
     }
 }
+
+impl Client {
+    pub fn vault_field(&self, target: &str) -> Result<String> {
+        let mut response = self.agent.post(&format!("{}/api/desk/vault/field", self.base))
+            .header("Authorization", &format!("Bearer {}", self.token))
+            .config().max_redirects(0).timeout_global(Some(Duration::from_secs(8)))
+            .build().send_json(serde_json::json!({"target":target}))?;
+        if response.status().as_u16() != 200 {
+            return Err(anyhow!("Поле недоступно"));
+        }
+        Ok(response.body_mut().with_config().limit(65536).read_to_string()?)
+    }
+}

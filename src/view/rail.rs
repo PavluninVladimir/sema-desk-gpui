@@ -16,6 +16,7 @@ fn icon(id: &str) -> &'static str {
         "notifications" => "icons/bell.svg",
         "files" => "icons/files.svg",
         "scripts" => "icons/code-xml.svg",
+        "vault" => "icons/lock.svg",
         "modules" => "icons/puzzle.svg",
         "health" => "icons/activity.svg",
         "settings" => "icons/settings.svg",

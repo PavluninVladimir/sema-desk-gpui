@@ -18,6 +18,10 @@ sign=${SEMA_DESK_SIGN:--}
 bundle_id=${SEMA_DESK_BUNDLE_ID:-org.example.semadesk.app}
 work="$root/build/bundle"
 dist="$root/build/dist"
+if [ "$arch" = local ]; then
+ work="$root/build/local-stage"
+ dist="$root/build/local-dist"
+fi
 app="$work/SemaDesk.app"
 rm -rf "$work" "$dist"
 mkdir -p "$work" "$dist"
@@ -33,6 +37,10 @@ if [ "$arch" = universal ]; then
 	lipo -create -output "$work/sema-desk" \
 		target/aarch64-apple-darwin/release/sema-desk target/x86_64-apple-darwin/release/sema-desk
 	lipo -create -output "$work/sema-server" "$work/sema-server-arm64" "$work/sema-server-amd64"
+elif [ "$arch" = local ]; then
+    SEMA_DESK_VERSION="$version" cargo build --locked
+    cp "${CARGO_TARGET_DIR:-target}/debug/sema-desk" "$work/sema-desk"
+    SEMA_SERVER_OUT="$work/sema-server" ./scripts/build-server.sh
 else
 	SEMA_DESK_VERSION="$version" cargo build --release --locked
 	cp target/release/sema-desk "$work/sema-desk"
@@ -70,4 +78,9 @@ if [ "${SEMA_RELEASE:-}" = 1 ]; then
 	exit 0
 fi
 codesign --force --deep --options runtime --sign "$sign" "$app"
+if [ "$arch" = local ]; then
+    codesign --verify --deep --strict "$app"
+    test "$("$app/Contents/MacOS/sema-desk" --version)" = "$version"
+    exit 0
+fi
 exec sh scripts/package-mac.sh

@@ -1397,6 +1397,27 @@ impl Desk {
             "$mcp_open" if confirmed => self.accept_mcp(a.target, cx),
             "$desk_alerts" | "$push" => self.change_alerts(cx),
             "$close-letter" if self.dock.embedded => {self.dock.closed=true;cx.notify();},
+            "$vault_copy" if confirmed && !a.confirm.is_empty()
+                && self.screen.starts_with("vault@") && a.target.starts_with(&format!("{}:", &self.screen[6..])) => {
+                let Some(client) = self.client.clone() else { return };
+                let screen = self.screen.clone();
+                let generation = self.request_generation;
+                let task = cx.background_executor().spawn(async move { client.vault_field(&a.target) });
+                cx.spawn(async move |this, cx| {
+                    let result = task.await;
+                    let _ = this.update(cx, |this, cx| {
+                        if !this.visible.get() || this.screen != screen || this.request_generation != generation { return; }
+                        match result {
+                            Ok(value) => {
+                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(value));
+                                this.info = Some("Поле скопировано в буфер обмена".into());
+                            }
+                            Err(_) => this.error = Some("Не удалось скопировать поле".into()),
+                        }
+                        cx.notify();
+                    });
+                }).detach();
+            }
             "$goto" => self.navigate(a.target, cx),
             "$open" if a.target.starts_with("/api/") => self.open_in_browser(a.target, cx),
             "$open" => open_path(&a.target),
