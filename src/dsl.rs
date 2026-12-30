@@ -29,7 +29,9 @@ where
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Document {
+    pub wiki: Option<WikiWorkspace>,
     pub desk_alert: i64,
+    pub desk_signals: Option<Vec<[i64; 3]>>,
     pub dictionary: u32,
     pub layout: String,
     pub title: String,
@@ -44,6 +46,7 @@ pub struct Document {
     pub panel: Vec<PanelItem>,
     pub mail_page: Option<MailPage>,
     pub mail_sender: Option<MailSender>,
+    pub mail_projects: bool,
     pub panel_title: String,
     pub panel_kind: String,
     pub active_panel: String,
@@ -369,4 +372,53 @@ mod tests {
                 .unwrap();
         assert_eq!(f.option_labels, vec!["А"]);
     }
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all="PascalCase")]
+pub struct WikiWorkspace {
+    #[serde(deserialize_with="null_default")]
+    pub processes:Vec<DiagramEntry>,
+    #[serde(deserialize_with="null_default")]
+    pub diagrams:Vec<DiagramEntry>,
+    pub project:String,
+    pub current:WikiPage,
+    #[serde(deserialize_with="null_default")]
+    pub pages:Vec<WikiPage>,
+    #[serde(deserialize_with="null_default")]
+    pub backlinks:Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all="PascalCase")]
+pub struct WikiPage {
+    #[serde(rename="ID")]
+    pub id:String,
+    pub title:String,
+    pub body:String,
+    pub parent:String,
+    pub project:String,
+    pub favorite:bool,
+    pub created:i64,
+    pub updated:i64,
+    pub properties:std::collections::HashMap<String,Vec<String>>,
+    pub property_types:std::collections::HashMap<String,String>,
+    pub version:i64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
+#[serde(default, rename_all="PascalCase")]
+pub struct DiagramEntry {
+    #[serde(rename="XML")]
+    pub xml:String,
+    #[serde(rename="ProcessID")]
+    pub process_id:String,
+    pub name:String,
+    #[serde(rename="PageID")]
+    pub page_id:String,
+    pub version:i64,
+    pub title:String,
+    pub project:String,
+    pub language:String,
+    pub offset:usize,
 }

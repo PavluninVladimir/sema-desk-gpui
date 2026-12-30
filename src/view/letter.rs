@@ -164,6 +164,72 @@ fn saved_signature(body: &str, snapshot: &str) -> Option<(String, String)> {
     Some((text, rest.to_string()))
 }
 
+// Пустые строки перед цитатой принадлежат письму. Не вставляем в черновик
+// маркеры изображения и не меняем смещения форматирования при прокрутке.
+fn logo_slot(body: &str, signature: &str) -> Option<(usize, usize)> {
+    if signature.is_empty() {
+        return None;
+    }
+    let marker = format!("\n\n{signature}");
+    let mut matches = body.match_indices(&marker).filter_map(|(i, _)| {
+        let end = i + marker.len();
+        let rest = &body[end..];
+        let breaks = rest.bytes().take_while(|&b| b == b'\n').count();
+        if breaks == 0 && !rest.is_empty() {
+            return None;
+        }
+        let rows = if breaks == rest.len() {
+            3
+        } else {
+            breaks.saturating_sub(1)
+        };
+        Some((end, rows.min(3)))
+    });
+    let slot = matches.next()?;
+    (slot.1 > 0 && matches.next().is_none()).then_some(slot)
+}
+
+fn signature_logo(letter: &Letter, cx: &App) -> Option<AnyElement> {
+    if letter.snapshot.is_empty() {
+        return None;
+    }
+    let sig = signatures::Signature::parse(&letter.snapshot);
+    let input = letter.input.clone();
+    let (end, rows) = logo_slot(&input.read(cx).value(), &sig.text)?;
+    let line = f32::from(letter.format.size) * 1.9;
+    let mut logo = sig.preview_at((line * rows as f32 - 4.).min(48.))?;
+    Some(
+        canvas(
+            move |bounds, window, cx| {
+                let state = input.read(cx);
+                let last = state.range_to_bounds(&(end..end))?;
+                let x = state.text_bounds()?.origin.x;
+                let y = last.bottom() + px(2.);
+                if y >= bounds.bottom() || y < bounds.top() {
+                    return None;
+                }
+                logo.prepaint_as_root(
+                    point(x, y),
+                    size(AvailableSpace::MaxContent, AvailableSpace::MaxContent),
+                    window,
+                    cx,
+                );
+                Some(logo)
+            },
+            |_, logo, window, cx| {
+                if let Some(mut logo) = logo {
+                    logo.paint(window, cx);
+                }
+            },
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .into_any_element(),
+    )
+}
+
 pub(super) struct Letter {
     signature: Option<(String, String)>,
     pub(super) snapshot: String,
@@ -348,9 +414,13 @@ impl Desk {
             r.start < r.end && body.is_char_boundary(r.start) && body.is_char_boundary(r.end)
         });
         let input = cx.new(|cx| {
-            let mut ed = TextareaState::new(win, cx)
-                .rows(12)
-                .soft_wrap(true)
+            let input = TextareaState::new(win, cx);
+            let input = if comp.id == "signature-editor" {
+                input.auto_grow(2, 10)
+            } else {
+                input.rows(12)
+            };
+            let mut ed = input.soft_wrap(true)
                 .default_value(body);
             format.decorate(&mut ed, cx);
             ed.set_selected_range(0..0, cx);
@@ -395,7 +465,7 @@ impl Desk {
     }
 
     pub(super) fn write_bar(&self, comp: &dsl::Component, cx: &mut Context<Self>) -> AnyElement {
-        let mut bar = h_flex().items_center().gap(px(3.));
+        let mut bar = h_flex().items_center().min_w_0().flex_wrap().gap(px(5.));
         let addressed = ["to", "cc", "bcc"].iter().any(|name| {
             self.inputs
                 .get(&Self::field_key("mail-editor", name))
@@ -438,32 +508,16 @@ impl Desk {
         let Some(letter) = self.letter.as_ref() else {
             return div().into_any_element();
         };
+        let signature = comp.id == "signature-editor";
         let mut col = v_flex()
             .w_full()
             .min_w(px(0.))
-            .flex_1()
+            .when(!signature, |d| d.flex_1())
             .min_h(px(0.))
             .bg(c(pal::CARD));
         let form = "mail-editor";
         let mut foot = v_flex().gap(px(5.));
-        if !letter.snapshot.is_empty() {
-            let sig = signatures::Signature::parse(&letter.snapshot);
-            if letter
-                .input
-                .read(cx)
-                .value()
-                .contains(&format!("\n\n{}", sig.text))
-                && let Some(logo) = sig.preview()
-            {
-                foot = foot.child(
-                    h_flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(text(&sig.name, 12., pal::MUTED))
-                        .child(logo),
-                );
-            }
-        }
+        let logo = signature_logo(letter, cx);
         for f in &comp.fields {
             let name = f.name.as_str();
             if matches!(name, "body" | "format" | "signature") {
@@ -499,7 +553,7 @@ impl Desk {
                 .py(px(5.))
                 .border_b_1()
                 .border_color(c(pal::SUBTLE))
-                .child(div().w(px(56.)).flex_none().child(text(
+                .child(div().w(px(72.)).flex_none().child(text(
                     match name {
                         "account" => "От",
                         "bcc" => "СК",
@@ -527,8 +581,8 @@ impl Desk {
                             .gap(px(6.))
                             .items_center()
                             .cursor_pointer()
-                            .child(text(title, 14., pal::TEXT).min_w(px(0.)).truncate())
-                            .child(Icon::default().path("icons/chevron-down.svg").size(px(15.)))
+                            .child(text(title, 14., pal::TEXT).flex_1().min_w(px(0.)).truncate())
+                            .child(Icon::default().path("icons/chevron-down.svg").size(px(15.)).flex_none())
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if !this.more.remove(&k) {
                                     this.more.insert(k.clone());
@@ -798,9 +852,10 @@ impl Desk {
                     .child(foot),
             )
             .child(
-                div().w_full().flex_1().min_w(px(0.)).min_h(px(128.)).child(
+                div().relative().w_full().min_w(px(0.))
+                    .when(!signature, |d| d.flex_1().min_h(px(128.)).overflow_hidden()).child(
                     Textarea::new(&letter.input)
-                        .h(relative(1.))
+                        .when(!signature, |input| input.h(relative(1.)))
                         .w_full()
                         .appearance(false)
                         .bordered(false)
@@ -809,13 +864,14 @@ impl Desk {
                         .text_size(px(f32::from(size) * 4. / 3.))
                         .line_height(px(f32::from(size) * 1.9))
                         .px(px(16.))
-                        .py(px(12.))
-                        .aria_label(if comp.fields.is_empty() {
+                        .pt(px(12.))
+                        .pb(px(if signature { 2. } else { 12. }))
+                        .aria_label(if signature {
                             "Текст подписи"
                         } else {
                             "Текст письма"
                         }),
-                ),
+                ).children(logo),
             )
             .when(form == comp.id, |d| {
                 d.child(
@@ -849,6 +905,16 @@ mod tests {
                 body.replace_range(r, &marker);
             }
             assert_eq!(body, format!("План\n{expected}\nКонец"));
+        }
+    }
+    #[test]
+    fn signature_logo_stays_in_the_gap_before_the_quote() {
+        let sig = "С уважением,\nАвтор";
+        let start = format!("Письмо\n\n{sig}");
+        assert_eq!(super::logo_slot(&start, sig), Some((start.len(), 3)));
+        assert_eq!(super::logo_slot(&format!("{start}\n\nЦитата"), sig), Some((start.len(), 1)));
+        for suffix in ["\nЦитата", " правка", "\n\nС уважением,\nАвтор"] {
+            assert_eq!(super::logo_slot(&format!("{start}{suffix}"), sig), None);
         }
     }
     #[test]

@@ -1,0 +1,22 @@
+#workspace{display:flex;flex:1;min-height:0}
+#workspace #editor{min-width:0}
+#processTools{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:7px 16px;border-bottom:1px solid #e3e6ee;background:#fafbfc}
+#processTools button,#issues button{background:white;border:1px solid #dfe3eb;border-radius:7px;color:#242b36;padding:6px 10px;font:inherit;cursor:pointer}
+#processTools button:hover,#issues button:hover{background:#edf3ff}
+#processTools button:disabled{opacity:.5;cursor:default}
+#processTools #simulate{color:#154cce}
+#processTools #simulate[aria-pressed=true]{color:white;background:#2355cf}
+#feedback{font-size:13px;color:#425169;flex:1 1 160px}
+#issues{width:min(310px,38%);border-left:1px solid #dfe3eb;padding:12px;overflow:auto}
+#issues>div{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px}
+#issues #dismiss{font-size:19px;border:0}
+#issues section button{display:block;width:100%;margin-bottom:8px;text-align:left;overflow-wrap:anywhere;border-left:3px solid #ca403b}
+#issues section button.warning{border-left-color:#cc800e}
+#issues small{display:block;color:#637085;margin-bottom:5px}
+#editor .bts-toggle-mode{display:none}
+#editor .sema-error .djs-visual>:first-child{stroke:#cc3636!important;stroke-width:3px!important}
+#editor .sema-warning .djs-visual>:first-child{stroke:#c77700!important;stroke-width:2px!important}
+body.running #subprocess,body.running #validate,body.running #undo,body.running #redo{display:none}
+body.running #backProcess,body.running #call{display:none}
+#simulationCanvas{flex:1;min-width:0;min-height:0;position:relative;overflow:hidden}
+body.running #editor,#simulationCanvas .bts-toggle-mode{display:none}

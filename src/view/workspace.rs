@@ -5,7 +5,6 @@ use crate::spaces::{Color, Home, List, Space};
 use std::path::Path;
 
 mod agenda;
-mod transfer;
 
 struct WorkspaceHandle(WeakEntity<Workspace>);
 impl Global for WorkspaceHandle {}
@@ -17,43 +16,9 @@ pub fn current_data(cx: &App) -> Option<&Path> {
     cx.try_global::<CurrentData>().map(|data| data.0.as_path())
 }
 
-pub(super) fn return_to_current_space(cx: &mut App) -> bool {
-    let Some(handle) = cx.try_global::<WorkspaceHandle>().map(|h| h.0.clone()) else {
-        return true;
-    };
-    handle
-        .update(cx, |workspace, cx| workspace.close_overview(cx))
-        .unwrap_or(true)
-}
-
-pub fn return_from_transfer(cx: &mut App) -> bool {
-    let Some(handle) = cx.try_global::<WorkspaceHandle>().map(|h| h.0.clone()) else {
-        return true;
-    };
-    handle
-        .update(cx, |workspace, cx| {
-            workspace.transfer.is_none() || workspace.close_overview(cx)
-        })
-        .unwrap_or(true)
-}
-
-pub(super) fn transfer_open(cx: &App) -> bool {
-    cx.try_global::<WorkspaceHandle>()
-        .and_then(|handle| handle.0.upgrade())
-        .is_some_and(|workspace| workspace.read(cx).transfer.is_some())
-}
-
-fn finish_transfer(id: EntityId, cx: &mut App) {
+pub(super) fn return_to_current_space(cx: &mut App) {
     if let Some(handle) = cx.try_global::<WorkspaceHandle>().map(|h| h.0.clone()) {
-        let _ = handle.update(cx, |workspace, cx| {
-            if workspace
-                .transfer
-                .as_ref()
-                .is_some_and(|wizard| wizard.entity_id() == id)
-            {
-                workspace.close_overview(cx);
-            }
-        });
+        let _ = handle.update(cx, |workspace, cx| workspace.close_overview(cx));
     }
 }
 
@@ -96,7 +61,6 @@ pub struct Workspace {
     active: Option<Entity<Desk>>,
     desks: Sessions<Entity<Desk>>,
     overview: Option<Entity<agenda::Overview>>,
-    transfer: Option<Entity<transfer::Wizard>>,
     updater: Option<Entity<Desk>>,
     error: Option<String>,
     menu: Vec<FocusHandle>,
@@ -115,7 +79,6 @@ impl Workspace {
             active: None,
             desks: Sessions(HashMap::new()),
             overview: None,
-            transfer: None,
             updater: None,
             error: None,
             menu: Vec::new(),
@@ -129,9 +92,6 @@ impl Workspace {
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
-        if !self.can_leave_transfer(cx) {
-            return;
-        }
         let result = Home::locate().and_then(|home| {
             let list = home.open()?;
             Ok((home, list))
@@ -156,7 +116,7 @@ impl Workspace {
     }
 
     fn select(&mut self, id: &str, cx: &mut Context<Self>) {
-        if self.form.as_ref().is_some_and(|form| form.busy) || !self.can_leave_transfer(cx) {
+        if self.form.as_ref().is_some_and(|form| form.busy) {
             return;
         }
         let Some(home) = &self.home else { return };
@@ -182,8 +142,10 @@ impl Workspace {
     fn activate(&mut self, list: List, cx: &mut Context<Self>) {
         let Some(home) = &self.home else { return };
         self.overview = None;
-        self.transfer = None;
         if let Some(old) = &self.active {
+            if self.list.current != list.current {
+                crate::server::lock_vaults();
+            }
             old.update(cx, |desk, _| {
                 desk.visible.set(false);
                 desk.phrase_shown = false;
@@ -216,12 +178,7 @@ impl Workspace {
     }
 
     fn toggle_menu(&mut self, cx: &mut Context<Self>) {
-        if self.form.as_ref().is_some_and(|form| form.busy)
-            || self
-                .transfer
-                .as_ref()
-                .is_some_and(|wizard| wizard.read(cx).busy())
-        {
+        if self.form.as_ref().is_some_and(|form| form.busy) {
             return;
         }
         if !self.menu.is_empty() {
@@ -234,9 +191,7 @@ impl Workspace {
         self.menu = (0..self.list.spaces.len() + actions)
             .map(|_| cx.focus_handle())
             .collect();
-        let index = if self.transfer.is_some() {
-            self.list.spaces.len() + 1
-        } else if self.overview.is_some() {
+        let index = if self.overview.is_some() {
             self.list.spaces.len()
         } else {
             self.list
@@ -250,10 +205,6 @@ impl Workspace {
     }
 
     fn open_overview(&mut self, cx: &mut Context<Self>) {
-        if !self.can_leave_transfer(cx) {
-            return;
-        }
-        self.transfer = None;
         if self.overview.is_some() {
             self.close_menu(cx);
             return;
@@ -283,55 +234,21 @@ impl Workspace {
         self.overview = Some(overview);
     }
 
-    fn open_transfer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.form.is_some()
-            || self
-                .updater
-                .as_ref()
-                .is_some_and(|desk| desk.read(cx).installation.is_some())
-        {
-            return;
-        }
-        if self.transfer.is_some() {
-            self.close_menu(cx);
-            return;
-        }
+    fn open_agent_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(active) = self.active.clone() else {
             return;
         };
-        let Some(client) = active.read(cx).client.clone() else {
-            return;
-        };
-        let name = self
-            .caption()
-            .map(|space| space.name.clone())
-            .unwrap_or_default();
-        active.update(cx, |desk, _| {
-            desk.visible.set(false);
-            desk.phrase_shown = false;
-        });
-        self.overview = None;
-        let wizard = cx.new(|cx| transfer::Wizard::new(client, name, window, cx));
+        self.close_overview(cx);
         self.close_menu(cx);
-        self.next_focus = Some(wizard.read(cx).focus(cx));
-        self.transfer = Some(wizard);
-        cx.notify();
+        active.update(cx, |desk, cx| {
+            desk.show_centre_at(Some("settings:agents~sync"), window, cx);
+        });
     }
 
-    fn can_leave_transfer(&mut self, cx: &mut Context<Self>) -> bool {
-        self.transfer
-            .as_ref()
-            .is_none_or(|wizard| wizard.update(cx, |wizard, cx| wizard.request_close(cx)))
-    }
-
-    fn close_overview(&mut self, cx: &mut Context<Self>) -> bool {
-        if !self.can_leave_transfer(cx) {
-            return false;
+    fn close_overview(&mut self, cx: &mut Context<Self>) {
+        if self.overview.take().is_none() {
+            return;
         }
-        if self.overview.take().is_none() && self.transfer.is_none() {
-            return true;
-        }
-        self.transfer = None;
         if let Some(active) = &self.active {
             active.update(cx, |desk, cx| {
                 desk.visible.set(true);
@@ -339,13 +256,9 @@ impl Workspace {
             });
         }
         self.close_menu(cx);
-        true
     }
 
     fn open_form(&mut self, mode: Mode, window: &mut Window, cx: &mut Context<Self>) {
-        if self.transfer.is_some() && !self.close_overview(cx) {
-            return;
-        }
         let (value, color) = match &mode {
             Mode::Create => self
                 .list
@@ -436,10 +349,7 @@ impl Workspace {
         match event.keystroke.key.as_str() {
             "escape" if !self.menu.is_empty() => self.close_menu(cx),
             "escape" if self.form.is_some() => self.cancel_form(cx),
-            "escape"
-                if (self.overview.is_some() || self.transfer.is_some())
-                    && !window.has_active_dialog(cx) =>
-            {
+            "escape" if self.overview.is_some() && !window.has_active_dialog(cx) => {
                 self.close_overview(cx);
             }
             "up" | "down" if !self.menu.is_empty() => {
@@ -571,19 +481,18 @@ impl Workspace {
                     .on_click(cx.listener(|this, _, _, cx| this.open_overview(cx))),
             )
             .child(
-                menu_button("space-transfer")
+                menu_button("space-agent-sync")
                     .track_focus(&self.menu[end + 1])
-                    .selected(self.transfer.is_some())
                     .disabled(
                         self.active
                             .as_ref()
                             .and_then(|desk| desk.read(cx).client.as_ref())
                             .is_none(),
                     )
-                    .accessibility_label("Перенос на сервер")
+                    .accessibility_label("Подключить через агента")
                     .child(action_icon("icons/arrow-right.svg"))
-                    .child(text("Перенос на сервер", 13., pal::TEXT).flex_1())
-                    .on_click(cx.listener(|this, _, window, cx| this.open_transfer(window, cx))),
+                    .child(text("Подключить через агента", 13., pal::TEXT).flex_1())
+                    .on_click(cx.listener(|this, _, window, cx| this.open_agent_sync(window, cx))),
             )
             .when(self.can_manage_spaces(), |menu| {
                 menu.child(
@@ -921,15 +830,12 @@ impl Render for Workspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if self.appearance.is_none() {
             self.appearance = Some(appearance::observe(window));
-            window.on_window_should_close(cx, |_, cx| return_from_transfer(cx));
         }
         if let Some(focus) = self.next_focus.take() {
             window.focus(&focus, cx);
         }
         let content = if let Some(form) = &self.form {
             self.form_view(form, cx)
-        } else if let Some(wizard) = &self.transfer {
-            wizard.clone().into_any_element()
         } else if let Some(overview) = &self.overview {
             h_flex()
                 .size_full()
@@ -1013,7 +919,6 @@ pub(super) fn letter_hidden(cx: &App) -> bool {
             !host.menu.is_empty()
                 || host.form.is_some()
                 || host.overview.is_some()
-                || host.transfer.is_some()
         })
 }
 

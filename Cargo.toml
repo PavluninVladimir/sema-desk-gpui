@@ -11,7 +11,11 @@ publish = false
 embed-resource = "3.0.12"
 
 [dependencies]
+regex = "1"
 gpui-kit = "1"
+markdown = "1"
+roxmltree = "0.21"
+flate2 = "1"
 image = { version = "0.25", default-features = false, features = ["png","jpeg"] }
 jiff = "1"
 serde = { version = "1", features = ["derive"] }
@@ -22,6 +26,7 @@ anyhow = "1"
 dirs = "6"
 getrandom = "0.3"
 sha2 = "0.10"
+serde_yaml_ng = "0.10"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

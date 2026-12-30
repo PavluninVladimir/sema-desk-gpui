@@ -1,0 +1,4 @@
+{"type":"excalidraw","version":2,"source":"sema","elements":[
+  {"id":"a","type":"rectangle","x":0,"y":0,"width":180,"height":80,"strokeColor":"#254dcc","backgroundColor":"transparent"},
+  {"id":"t","type":"text","x":25,"y":25,"width":125,"height":26,"text":"Новый блок","fontSize":20,"containerId":"a"}
+],"appState":{},"files":{}}

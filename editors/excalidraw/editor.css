@@ -1,0 +1,26 @@
+:root{color-scheme:light;font:14px/1.45 -apple-system,BlinkMacSystemFont,"Segoe UI",sans-serif;color:#17181c;background:white}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0;overflow:hidden}
+body{display:flex;flex-direction:column}
+#header{display:flex;align-items:center;gap:12px;flex-wrap:wrap;padding:12px 18px;border-bottom:1px solid #e2e4e9}
+#header strong{display:flex;align-items:center;gap:9px;font-size:17px;font-weight:650;letter-spacing:-.3px}
+#header strong svg{color:#1f4fd8}
+#header nav{display:flex;flex-wrap:wrap;gap:6px;align-items:center;margin-left:auto}
+#status{color:#585b64;font-size:13px;flex:1 1 80px;overflow-wrap:anywhere}
+#status:empty{display:none}
+#status.error{color:#be3320;min-width:min(100%,240px)}
+#header button{appearance:none;min-height:34px;padding:5px 12px;border:1px solid transparent;background:transparent;font:inherit;font-weight:500;cursor:pointer;border-radius:8px;color:#434650}
+#header button:hover{background:#eff1f5}
+#header button:focus-visible{outline:2px solid #1f4fd8;outline-offset:2px}
+#header #cancel{border-color:#d6d9e0}
+#header #save{background:#1f4fd8;color:white}
+#header #save:hover{background:#153cb4}
+#header button:disabled{opacity:.55;cursor:default}
+#editor{flex:1 1 0;min-height:0;position:relative}
+#editor .excalidraw{--color-primary:#1f4fd8;--color-primary-light:#e8edfc;--color-primary-darker:#163daf}
+.expanded #header{padding:3px 8px}
+.expanded #header strong{display:none}
+@media(max-width:650px){#header{gap:6px;padding:8px}#header strong{font-size:15px}#header button{padding:4px 8px;font-size:13px}}
+/* У библиотеки 0.18.1 идентификатор lib-dropdown--remove относится к публикации. */
+.excalidraw .library-menu-browse-button,.excalidraw [data-testid="lib-dropdown--remove"],
+.excalidraw [data-testid="lib-dropdown--export"],#editor .help-icon{display:none}

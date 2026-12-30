@@ -17,8 +17,6 @@ pub struct Section {
     pub id: String,
     pub count: usize,
     pub available: bool,
-    #[serde(default)]
-    pub reason: String,
 }
 #[derive(Clone, Deserialize)]
 struct Source {
@@ -40,7 +38,6 @@ pub struct Preview {
     pub sections: Vec<Section>,
     revision: String,
     digest: String,
-    pub expires_at: String,
 }
 #[derive(Clone, Deserialize, Default)]
 pub struct Counts {
@@ -286,12 +283,12 @@ impl Connection {
             ids == sections && list.iter().all(|s| s.available),
             "Источник не подтвердил состав"
         );
+        field(&plan, "expires_at")?;
         Ok(Preview {
             id: nonce,
             sections: list,
             revision: field(&plan, "revision")?,
             digest: field(&plan, "digest")?,
-            expires_at: field(&plan, "expires_at")?,
         })
     }
     pub fn confirm(&self, p: &Preview) -> Result<Receipt> {

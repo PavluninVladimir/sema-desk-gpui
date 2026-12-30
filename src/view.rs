@@ -6,6 +6,10 @@
 //! только со знаком `$`, всё остальное делает Сёма через `/api/action`.
 
 mod appearance;
+#[cfg(any(test, target_os = "macos"))]
+mod vault_presence;
+mod project_library;
+mod wiki;
 mod mcp_control;
 mod roles;
 mod model_picker;
@@ -16,6 +20,11 @@ mod memory_graph;
 mod assistance;
 mod calendar;
 mod planner;
+mod today;
+mod task_list;
+mod task_editor;
+mod task_capture;
+mod workspace_tabs;
 mod work_board;
 mod calendar_sidebar;
 mod calendar_sync;
@@ -43,7 +52,7 @@ mod selection;
 mod mark_read;
 mod dock;
 mod workspace;
-pub use workspace::{Workspace, current_data, return_from_transfer, select_space};
+pub use workspace::{Workspace, current_data, select_space};
 use crate::api::{ActionRequest, Client, Fetched};
 use crate::dsl;
 use crate::link::{Endpoint, Link};
@@ -61,18 +70,18 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// Палитра — та же, что у веб-клиента (`style.css`, светлая тема).
+/// Светлая палитра Desk. Для тёмных тем цвета задаёт appearance.
 mod pal {
-    pub const BG: u32 = 0xFBFAF7;
-    pub const READER: u32 = 0xFBFAF7;
+    pub const BG: u32 = 0xFAFAFB;
+    pub const READER: u32 = 0xFAFAFB;
     pub const CARD: u32 = 0xFFFFFF;
-    pub const MENU: u32 = 0xF4F2EC;
-    pub const SURFACE: u32 = 0xEFEDE6;
+    pub const MENU: u32 = 0xF7F6F2;
+    pub const SURFACE: u32 = 0xEFF1F5;
     pub const TEXT: u32 = 0x17181C;
     pub const MUTED: u32 = 0x585B64;
     pub const FAINT: u32 = 0x686B74;
-    pub const BORDER: u32 = 0xE3E0D8;
-    pub const SUBTLE: u32 = 0xEFECE4;
+    pub const BORDER: u32 = 0xE2E4E9;
+    pub const SUBTLE: u32 = 0xEEF0F4;
     pub const OUTSIDE_HOURS: u32 = 0xF9F9F9;
     pub const HOUR_RULE: u32 = 0xF7F7F7;
     pub const SHADED_RULE: u32 = 0xEDEDED;
@@ -220,6 +229,7 @@ pub struct Desk {
     dates: HashMap<String, Entity<gpui_kit::component::date_picker::DatePickerState>>,
     mail_search: Option<Entity<InputState>>,
     mail_query: String,
+    wiki: wiki::State,
     wiki_return: Option<String>,
     wiki_query: String,
     wiki_search: Option<Entity<InputState>>,
@@ -235,9 +245,13 @@ pub struct Desk {
     read_request: Option<String>,
     marking_read: HashSet<String>,
     sidebar_visible: bool,
+    short_nav: bool,
+    today: today::State,
     calendar_sidebar: calendar_sidebar::Sidebar,
     alerts: alerts::Alerts,
     agenda: agenda::Agenda,
+    capture: Option<task_capture::Capture>,
+    capture_draft: Option<task_capture::Draft>,
     quick_input: Option<Entity<InputState>>,
     quick_pending: Option<quick_event::Entry>,
     workspace_focus: FocusHandle,
@@ -398,9 +412,7 @@ fn about_text(desk: &str, server: &str) -> String {
 /// «Настройки» (⌘,) открывают ту же панель, что и кнопка в заголовке.
 pub fn open_settings(cx: &mut App) {
     let Some(handle) = cx.try_global::<DeskHandle>().map(|h| h.0.clone()) else { return };
-    if !workspace::return_to_current_space(cx) {
-        return;
-    }
+    workspace::return_to_current_space(cx);
     if let Some(win) = cx.windows().into_iter().next() {
         let _ = win.update(cx, |_, window, _| window.activate_window());
     }
@@ -489,9 +501,6 @@ pub fn toggle_auto_update(cx: &mut App) {
 
 /// «Обновить до …» из меню: поставить сам или открыть страницу выпуска.
 pub fn install_update(cx: &mut App) {
-    if !return_from_transfer(cx) {
-        return;
-    }
     let Some(handle) = cx.try_global::<UpdateHandle>().map(|h| h.0.clone()) else { return };
     let _ = handle.update(cx, |desk, cx| {
         let Some(r) = desk.update.clone() else { return };
@@ -507,9 +516,6 @@ pub fn install_update(cx: &mut App) {
 /// «Связь с Сёмой: …» из меню: запомнить выбор и перезапустить встроенного
 /// Сёму на новой связи.
 pub fn switch_link(link: Link, cx: &mut App) {
-    if !return_from_transfer(cx) {
-        return;
-    }
     let Some(handle) = cx.try_global::<DeskHandle>().map(|h| h.0.clone()) else { return };
     let _ = handle.update(cx, |desk, cx| desk.switch_link(link, cx));
 }
@@ -567,6 +573,7 @@ impl Desk {
             dates: HashMap::new(),
             mail_search: None,
             mail_query: String::new(),
+            wiki: Default::default(),
             wiki_return: None,
             wiki_query: String::new(),
             wiki_search: None,
@@ -581,9 +588,12 @@ impl Desk {
             read_request: None,
             marking_read: Default::default(),
             sidebar_visible: rail::initial(&dir),
+            short_nav: false,
+            today: today::State::default(),
             calendar_sidebar: calendar_sidebar::Sidebar::load(Some(&dir)),
             alerts: alerts::Alerts::load(&dir),
             agenda: Default::default(),
+            capture: None, capture_draft: None,
             quick_input: None,
             quick_pending: None,
             workspace_focus: cx.focus_handle(),
@@ -764,6 +774,7 @@ impl Desk {
     // ── переходы и действия ────────────────────────────────────────────
 
     fn forget_screen_state(&mut self) {
+        self.wiki = Default::default();
         self.proposed_invitation=None;
         self.assist.clear();
         self.inputs.clear();
@@ -784,7 +795,7 @@ impl Desk {
 
     fn can_preview_mail(&self) -> bool {
         // Если на экране есть редактор, оставляем его открытым до ответа.
-        self.inputs.is_empty() && self.areas.is_empty() && self.dates.is_empty()
+        !self.wiki.editing() && self.inputs.is_empty() && self.areas.is_empty() && self.dates.is_empty()
             && self.attachments.is_empty() && self.values.is_empty()
             && self.letter.is_none() && self.signatures.is_none() && self.composer.is_none()
             && self.quick_input.is_none() && self.quick_pending.is_none()
@@ -794,6 +805,15 @@ impl Desk {
     // У панели свой документ и свои поля, но тот же клиент и процесс.
     // Смена подключения сбрасывает обе области, сворачивание сохраняет ввод.
     fn show_centre(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_centre_at(None, window, cx);
+    }
+
+    fn show_centre_at(
+        &mut self,
+        screen: Option<&str>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(client) = self.client.clone() else { return };
         let memory = self.doc.as_ref().is_some_and(|doc| doc.active_panel == "memory");
         if self.centre.is_none() {
@@ -803,22 +823,22 @@ impl Desk {
                 desk.phase = Phase::Ready;
                 desk.client = Some(client);
                 desk.centre_search = Some(input);
-                let initial = if memory { "settings:memory" } else { "settings" };
+                let initial = screen.unwrap_or(if memory { "settings:memory" } else { "settings" });
                 desk.load(initial.into(), cx);
                 desk
             });
             // Заголовок с поиском или возвратом зависит от документа панели.
             cx.observe(&child, |_, _, cx| cx.notify()).detach();
             self.centre = Some(child);
-        } else if memory {
-            // В свёрнутой панели другой раздел может хранить несохранённую форму.
-            if let Some(child) = &self.centre {
-                child.update(cx, |desk, cx| {
-                    if desk.screen == "settings" && !desk.busy {
-                        desk.navigate("settings:memory".into(), cx);
-                    }
-                });
-            }
+        } else if let Some(child) = &self.centre {
+            child.update(cx, |desk, cx| {
+                // Автоматический переход в «Память» оставляет открытые формы на месте.
+                let screen = screen.or((memory && desk.screen == "settings" && !desk.busy)
+                    .then_some("settings:memory"));
+                if let Some(screen) = screen.filter(|screen| *screen != desk.screen) {
+                    desk.navigate(screen.into(), cx);
+                }
+            });
         }
         self.centre_open = true;
         if let Some(input) = self.centre.as_ref().map(|desk| desk.read(cx))
@@ -942,6 +962,8 @@ impl Desk {
     }
 
     fn navigate(&mut self, screen: String, cx: &mut Context<Self>) {
+        if self.wiki_before_navigation(&screen,cx) {return;}
+        if !screen.starts_with("tasks:personal~wiki:new"){self.wiki.new_canvas=None;}
         if self.start_letter(&screen,cx){return;}
         if self.client.is_none() { return; }
         self.schedule_state.clear_choice();
@@ -1015,7 +1037,10 @@ impl Desk {
                     if !confirmed.starts_with("calendar:new~") {
                         this.quick_pending = None;
                     }
+                    if this.wiki_before_navigation(confirmed, cx) { return; }
+                    let destination=this.wiki.take_destination(confirmed);
                     this.forget_screen_state();
+                    this.wiki=destination;
                 }
                 match res {
                     Ok(Fetched::Changed(doc, tag)) => {
@@ -1024,7 +1049,10 @@ impl Desk {
                         this.refresh_day(cx);
                     }
                     Ok(Fetched::Same) => {}
-                    Err(e) => this.error = Some(format!("{e:#}")),
+                    Err(e) => {
+                        this.wiki.cancel_process_transition();
+                        this.error = Some(format!("{e:#}"));
+                    }
                 }
                 cx.notify();
             });
@@ -1049,7 +1077,11 @@ impl Desk {
         if !self.dock.embedded {dock::panel(&mut doc,&built,self.doc.as_deref());}
         self.history.applied(&mut doc, self.doc.as_deref(), &built);
         self.fill_quick_entry(&built,&mut doc);
+        task_capture::prepare(&mut self.capture_draft,&built,&mut doc);
+        task_editor::prepare_text_fields(&mut doc);
         if built != self.screen {
+            self.capture=None;
+            self.wiki.leave_page();
             self.assist.clear();
             self.inputs.clear();
             self.areas.clear();
@@ -1255,7 +1287,7 @@ impl Desk {
     /// `quiet` — без кнопки: новое приложение поднимется в фоне.
     fn install_update(&mut self, quiet: bool, cx: &mut Context<Self>) {
         let Some(r) = self.update.clone() else { return };
-        if self.installation.is_some() || workspace::transfer_open(cx) {
+        if self.installation.is_some() {
             return;
         }
         let r_version = r.version.clone();
@@ -1321,7 +1353,6 @@ impl Desk {
         // При ручном возврате исходной цифры нужна новая сверка и без записи сервера.
         self.etag = if self.draft_notice.is_some() { None } else { tag };
         self.apply(doc, asked);
-        self.older_mail(cx);
         self.acknowledge_letter(cx);
         self.refresh_sender(cx);
     }
@@ -1357,7 +1388,8 @@ impl Desk {
     }
 
     fn poll_job(&self) -> Option<(Client, String, String, String, Option<String>, u64)> {
-        if !self.visible.get() || self.busy || self.pending.is_some() || !matches!(self.phase, Phase::Ready) {
+        // Reloading a new form replaces the draft's generated ID and initial signal.
+        if self.screen.starts_with("tasks:personal~new") || self.wiki.editing() || !self.visible.get() || self.busy || self.pending.is_some() || !matches!(self.phase, Phase::Ready) {
             return None;
         }
         Some((self.client.clone()?, self.screen.clone(), self.filter.clone(), self.query_for(&self.screen), self.etag.clone(), self.request_generation))
@@ -1372,6 +1404,7 @@ impl Desk {
         cx: &mut Context<Self>,
     ) {
         self.info = None;
+        if task_capture::available(&self.screen) && task_capture::add(&a) {self.begin_capture(&a,window,cx);return;}
         if !confirmed && !a.confirm.is_empty() {
             self.pending = Some(Pending::Confirm { action: a, params });
             cx.notify();
@@ -1402,8 +1435,30 @@ impl Desk {
                 let Some(client) = self.client.clone() else { return };
                 let screen = self.screen.clone();
                 let generation = self.request_generation;
-                let task = cx.background_executor().spawn(async move { client.vault_field(&a.target) });
+                let executor = cx.background_executor().clone();
+                #[cfg(target_os = "macos")]
+                let approval = {
+                    let title = self.doc.as_ref().map(|doc| doc.heading.clone()).unwrap_or_default();
+                    let target = a.target.clone();
+                    executor.spawn(async move { vault_presence::confirm(&title, &target) })
+                };
                 cx.spawn(async move |this, cx| {
+                    #[cfg(target_os = "macos")]
+                    {
+                        let decision = approval.await;
+                        let current = this.update(cx, |this, cx| {
+                            if !this.visible.get() || this.screen != screen || this.request_generation != generation { return false; }
+                            match decision {
+                                vault_presence::Decision::Granted => return true,
+                                vault_presence::Decision::Cancelled => this.info = Some("Копирование отменено".into()),
+                                vault_presence::Decision::Unavailable => this.error = Some("macOS не подтвердила доступ. Поле не скопировано.".into()),
+                            }
+                            cx.notify();
+                            false
+                        });
+                        if !matches!(current, Ok(true)) { return; }
+                    }
+                    let task = executor.spawn(async move { client.vault_field(&a.target) });
                     let result = task.await;
                     let _ = this.update(cx, |this, cx| {
                         if !this.visible.get() || this.screen != screen || this.request_generation != generation { return; }
@@ -1504,7 +1559,6 @@ impl Desk {
                         }
                         this.proposed_invitation=None;
                         this.apply(doc, current);
-                        this.older_mail(cx);
                         if let Some(msg) = invitation_notice {this.info=Some(msg.into());}
                         this.refresh_sender(cx);
                         this.await_images(generation, cx);
@@ -1576,6 +1630,11 @@ impl Desk {
         if self.quick_input.is_none() && calendar::navigation(&doc).is_some_and(|nav|nav.children.len()==3){
             self.quick_input=Some(cx.new(|cx|InputState::new(window,cx).placeholder("+   Создать событие словами, например «Обед в субботу в 13»")));
         }
+        self.init_wiki(&doc,window,cx);
+        self.init_today(&doc,window,cx);
+        if is_workspace(&doc) {
+            self.init_workspace_navigation(window,cx);
+        }
         if let Some(search) = doc.components.iter().find(|c|c.style=="wiki-search") {
             if self.wiki_search.is_none() || self.wiki_query!=search.text {
                 self.wiki_query=search.text.clone();
@@ -1592,6 +1651,7 @@ impl Desk {
                 let p = format!("{path}.{i}");
                 if comp.kind == "form" {
                     let form = form_key(comp, &p);
+                    if form=="wiki-page" && desk.wiki.editing(){continue;}
                     if form=="signature-editor"{desk.init_signatures(comp,window,cx);}
                     if form=="mail-editor"{desk.init_letter(comp,window,cx);}
                     for f in &comp.fields {
@@ -1610,6 +1670,25 @@ impl Desk {
                                 }
                             }
                         } else if f.kind == "textarea" {
+                            if form=="personal-task" && matches!(f.name.as_str(),"title"|"comment"|"checks"|"details") {
+                                desk.areas.entry(key).or_insert_with(|| {
+                                    let (min,hint)=match f.name.as_str(){
+                                        "title"=>(1,"Название задачи"),
+                                        "comment"=>(1,"Написать комментарий…"),
+                                        _=>(3,""),
+                                    };
+                                    let e=cx.new(|cx| TextareaState::new(window,cx).auto_grow(min,24)
+                                        .placeholder(hint).default_value(f.value.clone()));
+                                    if f.name=="comment" {
+                                        cx.observe(&e,|_,_,cx|cx.notify()).detach();
+                                    }
+                                    if f.name=="title" && desk.screen.starts_with("tasks:personal~new") && !desk.centre_open && desk.pending.is_none() {
+                                        e.update(cx, |field,cx| field.focus(window,cx));
+                                    }
+                                    e
+                                });
+                                continue;
+                            }
                             desk.areas.entry(key).or_insert_with(|| cx.new(|cx|
                                 TextareaState::new(window, cx).auto_grow(if f.name == "body" {7} else {3}, 16)
                                     .default_value(f.value.clone())));
@@ -1737,6 +1816,9 @@ impl Desk {
     fn button(&self, a: &dsl::Action, id: String, small: bool, cx: &mut Context<Self>) -> AnyElement {
         let act = a.clone();
         let mut b = Button::new(eid(id)).label(s(if a.label.is_empty() { "Открыть" } else { &a.label }));
+        if a.target.starts_with("tasks:personal~manage@") && let Some(color)=planner::color_sample(&a.value) {
+            b=b.child(div().rounded_full().size(px(12.)).bg(rgb(color)));
+        }
         b = match a.style.as_str() {
             "primary" => b.primary(),
             "destructive" | "danger" => b.danger(),
@@ -1991,6 +2073,21 @@ impl Desk {
         else if count!=before {state.splice(before.min(count)..before,count.saturating_sub(before));}
         let owner=cx.weak_entity();
         let snapshot=self.doc.clone().expect("displayed mail document");
+        // A render, poll or successful append must never drain the cursor.
+        let scroll_owner = owner.clone();
+        let expected = Arc::downgrade(&snapshot);
+        state.set_scroll_handler(move |event, _, cx| {
+            if !history::at_end(event.visible_range.end, event.count) { return; }
+            let owner = scroll_owner.clone();
+            let expected = expected.clone();
+            cx.defer(move |cx| {
+                let _ = owner.update(cx, |this, cx| {
+                    if this.doc.as_ref().is_some_and(|doc| expected.ptr_eq(&Arc::downgrade(doc))) {
+                        this.older_mail(cx);
+                    }
+                });
+            });
+        });
         let body=gpui_kit::list(state,move|i,_,cx|{
             let Some(&history::Row{index,count,nested,more,day,unread,selected})=rows.get(i) else{return div().into_any_element()};
             let item=&snapshot.panel[index];
@@ -2050,7 +2147,13 @@ impl Desk {
                                 }))
                         )))
                 })
-                .when(!item.preview.is_empty(),|d|d.child(text(&item.preview,12.,pal::MUTED).truncate())))
+                .when(!item.preview.is_empty(),|d| {
+                    if item.level=="warn" {
+                        let preview=item.preview.strip_prefix("Без проекта · ").unwrap_or("");
+                        d.child(h_flex().gap(px(6.)).items_center().min_w_0().child(capsule("Без проекта","warn"))
+                            .child(text(preview,12.,pal::MUTED).min_w_0().flex_1().truncate()))
+                    } else { d.child(text(&item.preview,12.,pal::MUTED).truncate()) }
+                }))
                 .on_click(cx.listener(move |this,_,_,cx| this.navigate(target.clone(),cx))));
             result.into_any_element()
             }).unwrap_or_else(|_|div().into_any_element())
@@ -2123,7 +2226,7 @@ impl Desk {
         }
         v_flex()
             .flex_none()
-            .w(px(248.))
+            .w(px(rail::MENU))
             .h_full()
             .border_r_1()
             .border_color(c(pal::BORDER))
@@ -2146,6 +2249,7 @@ impl Desk {
     }
 
     fn tabs(&self, list: &[dsl::Filter], active: &str, prefix: &str, filter: bool, cx: &mut Context<Self>) -> AnyElement {
+        let work_tabs = !filter && (self.screen.starts_with("tasks:personal") || self.screen.starts_with("memory"));
         let calendar = prefix == "tab" && list.iter().any(|t| t.id.starts_with("calendar:month"));
         let mut row = h_flex().gap(px(4.)).flex_wrap().when(calendar, |r| r
             .p(px(3.)).rounded(px(20.)).bg(c(pal::CARD)).border_1().border_color(c(pal::BORDER)));
@@ -2173,7 +2277,16 @@ impl Desk {
                         this.navigate(id.clone(), cx);
                     }
                 }));
-            if calendar {
+            if work_tabs {
+                tab = tab.focusable().tab_stop(true)
+                    .role(accesskit::Role::Tab)
+                    .aria_label(s(&t.title)).aria_selected(on)
+                    .focus_visible(|d| d.underline())
+                    .rounded(px(0.)).h(px(36.)).text_size(px(14.)).border_b_2()
+                    .border_color(if on {c(pal::ACCENT)} else {c(pal::BORDER)})
+                    .font_weight(FontWeight::MEDIUM)
+                    .when(on, |t| t.text_color(c(pal::ACCENT)));
+            } else if calendar {
                 tab = tab.rounded(px(16.)).px(px(15.)).when(on, |el| el.bg(c(pal::SURFACE)).font_weight(FontWeight::SEMIBOLD));
             } else if on {
                 tab = tab.bg(c(pal::CARD)).border_1().border_color(c(pal::BORDER)).font_weight(FontWeight::MEDIUM);
@@ -2339,8 +2452,22 @@ impl Desk {
 
     fn ready(&self, doc: &dsl::Document, width: Pixels, cx: &mut Context<Self>) -> AnyElement {
         if self.centre_search.is_none() && !self.dock.embedded
+            && let Some(page)=self.task_editor(doc,width,cx) {return page;}
+        if self.centre_search.is_none() && !self.dock.embedded
+            && let [week,open,done,schedule]=doc.components.as_slice()
+            && week.style=="today-week" && open.style=="today-open"
+            && done.style=="today-done" && schedule.style=="today-schedule" {
+            return self.today_view(doc,width,cx);
+        }
+        if self.centre_search.is_none() && !self.dock.embedded
             && let Some(nav)=calendar::navigation(doc)
             && let Some(screen)=self.planner(doc,nav,width,cx) {return screen;}
+        if let Some(w)=&doc.wiki && doc.screen.starts_with(wiki::GALLERY) && self.centre_search.is_none(){
+            return self.diagram_gallery(doc,w,width,cx);
+        }
+        if let Some(w)=&doc.wiki && !w.current.id.is_empty() && self.centre_search.is_none() {
+            return self.wiki_page(doc,w,width,cx);
+        }
         let heading = if doc.heading.is_empty() { &doc.title } else { &doc.heading };
         let mail = doc.panel_kind == "mail";
         let chat = chat::is_chat(doc);
@@ -2348,12 +2475,19 @@ impl Desk {
         let section = rail::context(doc, &self.screen);
         let panel = !mail && !doc.panel.is_empty();
         let previous = self.calendar_menu.as_deref().and_then(|d| Some((d,calendar::navigation(d)?)));
-        let available = section.is_some() || panel || previous.is_some();
-        let show_menu = available && self.sidebar_visible && !(compact && self.agenda.open);
-        let nav_width = rail::RAIL + if !show_menu {0.} else if previous.is_some() {
+        let workspace = is_workspace(doc) && self.centre_search.is_none() && !self.dock.embedded;
+        let menu = if workspace {
+            rail::workspace_visibility(self.sidebar_visible, width)
+        } else {
+            (section.is_some() || panel || previous.is_some()).then_some(self.sidebar_visible && !(compact && self.agenda.open))
+        };
+        let show_menu = menu.unwrap_or(false);
+        let nav_width = rail::RAIL + if !show_menu {0.} else if workspace {today::MENU} else if previous.is_some() {
             f32::from(self.calendar_sidebar.width(width))
-        } else if panel {248.} else {rail::MENU};
+        } else {rail::MENU};
         let pane_width = width - px(nav_width);
+        let page_heading = !mail && !chat && !self.dock.embedded && self.centre_search.is_none()
+            && doc.active != "calendar" && !doc.active_tab.starts_with("mail-client:");
         let writing=doc.components.iter().find(|c|c.id=="mail-editor");
         let reading=doc.components.iter().find(|c|reader::commands(c));
         let mut toolbar = h_flex().gap(px(if mail{3.}else{8.})).items_center().flex_wrap().max_w_full();
@@ -2364,7 +2498,7 @@ impl Desk {
         if writing.is_some() || self.dock.embedded {toolbar=toolbar.child(self.editor_tools(cx));}
         if let Some(comp)=reading {
             let roomy=width-px(nav_width+if self.agenda.open{agenda::WIDTH}else{0.})>=px(950.);
-            toolbar=toolbar.child(self.reply_bar(comp,roomy,cx)).child(div().flex_1());
+            toolbar=toolbar.child(self.reply_bar(doc,comp,roomy,cx)).child(div().flex_1());
         }
         if self.busy && mail && writing.is_none() && !doc.panel.is_empty() {
             toolbar = toolbar.child(text("Загрузка…", 12., pal::FAINT));
@@ -2384,6 +2518,7 @@ impl Desk {
                 toolbar = toolbar.child(self.chat_controls(doc, cx));
             }
             for (i, a) in doc.toolbar_actions.iter().enumerate() {
+                if self.capture.is_some() && task_capture::add(a) {continue;}
                 if mail_menu::is_new(a) {
                     if !mail && writing.is_none(){ toolbar=toolbar.child(self.compose_button(a,cx)); }
                     continue;
@@ -2415,7 +2550,7 @@ impl Desk {
             }
             if doc.active != "settings" && !self.dock.embedded && self.centre_search.is_none() && has_settings(&doc.screens) {
                 let gear = Button::new("centre-open");
-                let gear = if doc.active == "calendar" || mail || doc.active_tab.starts_with("mail-client:") {
+                let gear = if page_heading || doc.active == "calendar" || mail || doc.active_tab.starts_with("mail-client:") {
                     gear.ghost().icon(Icon::default().path("icons/settings.svg"))
                         .tooltip("Настройки").accessibility_label("Настройки")
                 } else { gear.label("⚙ Настройки") };
@@ -2478,12 +2613,15 @@ impl Desk {
                     this.load(origin.clone(),cx)
                 })).into_any_element());
         }
+        let workspace_tabs = if workspace { self.workspace_tabs(doc,cx) } else { None };
+        let fixed_tabs = workspace_tabs.is_some();
         let header = v_flex().flex_none()
             .when(writing.is_some()||mail,|d|d.bg(c(pal::CARD)).border_b_1().border_color(c(pal::BORDER)))
             .px(px(if mail||writing.is_some(){12.}else{28.}))
             .pt(px(if writing.is_some()||mail{11.}else{18.}))
             .pb(px(10.))
             .gap(px(4.))
+            .when(workspace, |d| d.px(px(32.)).pt(px(22.)).pb(px(14.)).gap(px(12.)))
             .when_some(crumb, |d, cr| d.child(cr))
             .child(
                 h_flex()
@@ -2495,18 +2633,23 @@ impl Desk {
                             .flex_basis(px(if mail {78.}else{190.}))
                             .min_w(px(0.))
                             .gap(px(4.))
-                            .child(text(heading, 20., pal::TEXT).font_weight(FontWeight::SEMIBOLD))
+                            .child(text(heading, if workspace {30.} else if page_heading {26.} else {20.}, pal::TEXT)
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .when(page_heading, |d| d.font_family("Sema Wiki").font_weight(FontWeight::BOLD)))
                             .when(!doc.subheading.is_empty(), |d| d.child(text(&doc.subheading, 12., pal::MUTED))),
                     ))
                     .child(toolbar.when(mail&&reading.is_some()||writing.is_some(),|t|t.w_full())),
-            );
+            ).when(self.capture.is_some() && task_capture::available(&self.screen),|d|d.child(self.capture_view(cx)));
         let html_letter = cfg!(target_os = "macos") && doc.components.iter().any(|c| c.style == "mail-html");
         let mut main = v_flex().flex_1().min_w(px(0.)).h_full()
-            .when(mail && writing.is_none(), |d| d.bg(c(pal::READER))).child(header);
+            .when(mail && writing.is_none(), |d| d.bg(c(pal::READER)))
+            .when(workspace, |d| d.bg(c(pal::CARD)))
+            .when_some(workspace_tabs, |d,tabs| d.child(div().flex_none().px(px(24.)).pt(px(12.)).child(tabs)))
+            .child(header);
         if let Some(mode)=assist_mode && self.assist.open {main=main.child(self.assist_panel(mode,cx));}
         if let Some(nav) = calendar_nav {
             main = main.child(div().px(px(28.)).pb(px(6.)).child(self.calendar_bar(doc, nav, pane_width - px(56.), cx)));
-        } else if !doc.tabs.is_empty() && doc.panel_kind != "mail" && !doc.active_tab.starts_with("mail-client:") {
+        } else if !fixed_tabs && !doc.tabs.is_empty() && doc.panel_kind != "mail" && !doc.active_tab.starts_with("mail-client:") {
             main = main.child(h_flex().px(px(24.)).pb(px(6.)).child(self.tabs(&doc.tabs, &doc.active_tab, "tab", false, cx)));
         }
         if !doc.subtabs.is_empty() {
@@ -2591,11 +2734,15 @@ impl Desk {
                 div().px(px(28.)).py(px(8.)).border_t_1().border_color(c(pal::BORDER)).child(text(&n.text, 12., pal::MUTED)),
             );
         }
+        if self.centre_search.is_some() && panel && width >= px(820.) {
+            return h_flex().size_full().child(self.panel(doc, cx)).child(main).into_any_element();
+        }
         if self.centre_search.is_some() || self.dock.embedded {
             return main.into_any_element();
         }
-        let mut row = h_flex().size_full().child(self.rail(doc, available.then_some(show_menu),compact,cx));
-        if show_menu && let Some((old,nav))=previous && let [mini,sources,snapshot]=nav.children.as_slice() {
+        let mut row = h_flex().size_full().child(self.rail(doc,menu,compact,cx));
+        if show_menu && workspace {row=row.child(self.workspace_navigation(doc,cx));}
+        else if show_menu && let Some((old,nav))=previous && let [mini,sources,snapshot]=nav.children.as_slice() {
             row=row.child(self.planner_menu(old,mini,sources,snapshot,width,cx));
         } else if show_menu && let Some(section) = section {row=row.child(self.sidebar(doc,section,cx));}
         if doc.panel_kind == "mail" {
@@ -2611,8 +2758,8 @@ impl Desk {
             row=row.child(div().h_full().flex_1().min_w(px(0.)).child(split));
             if self.agenda.open {row=row.child(self.agenda_view(cx));}
             return row.into_any_element();
-        } else if show_menu && panel {
-            row = row.child(self.panel(doc, cx));
+        } else if show_menu && panel && !workspace {
+            row = row.child(if let Some(w)=&doc.wiki {self.wiki_tree(doc,w,cx)}else{self.panel(doc, cx)});
         }
         row.child(main).into_any_element()
     }
@@ -2637,6 +2784,7 @@ impl Desk {
     // ── компоненты ─────────────────────────────────────────────────────
 
     fn comp(&self, comp: &dsl::Component, path: String, cx: &mut Context<Self>) -> AnyElement {
+        if comp.style.starts_with("library-") {return self.project_library(comp,path,cx);}
         if comp.style=="work-board" {return self.work_board(comp,path,cx);}
         if comp.style=="mail-parts" {return self.mail_parts(comp,cx);}
         match comp.kind.as_str() {
@@ -2696,6 +2844,8 @@ impl Desk {
                 )
                 .into_any_element(),
             "divider" => div().h(px(1.)).bg(c(pal::BORDER)).into_any_element(),
+            "section" if work_board::is_work_list(comp) => self.work_list(comp, path, cx),
+            "section" if task_list::group(&self.screen, comp) => self.task_group(comp, path, cx),
             "section" if comp.style == "calendar-hours" => self.hours(comp, path, cx),
             "section" if calendar::columns(comp).is_some() => self.date_grid(comp, path, false, cx),
             "section" | "shelf" | "rowgroup" => self.section(comp, path, cx),
@@ -2866,6 +3016,9 @@ impl Desk {
     }
 
     fn row(&self, comp: &dsl::Component, path: String, cx: &mut Context<Self>) -> AnyElement {
+        if task_list::screen(&self.screen) && let Some(item) = self.task_item(comp, &path, cx) {
+            return item;
+        }
         let toggle = comp.actions.iter().find(|a| a.label == "toggle").cloned();
         let goto = comp
             .actions
@@ -3032,15 +3185,32 @@ impl Desk {
         // В боковой панели и в рабочей области рядом с ней поле занимает
         // всю строку. Иначе колонка подписи отнимает у ввода 300 пикселей.
         let event=form=="calendar-event";
+        let task = form == "personal-task";
+        let project = form == "new-project";
+        let add_signal = "personal-task/add-signal";
+        let show_signal = self.more.contains(add_signal) || comp.fields.iter().any(|f|
+            matches!(f.name.as_str(),"signal_time"|"signal_event"|"signal_minutes"|"signal_date") && !f.value.is_empty());
         let rows = event || form_in_rows(&comp.style, self.centre_open, self.centre_search.is_some());
         let show_more = self.more.contains(&form);
         let hidden_field = |f:&dsl::Field| f.more && !(event && matches!(f.name.as_str(),"attendees"|"notify"));
         let hidden = comp.fields.iter().filter(|f| hidden_field(f)).count();
-        let mut col = v_flex().gap(px(12.));
+        let mut col = v_flex().gap(px(if task || project {16.} else {12.}));
         if !comp.title.is_empty() {
             col = col.child(text(&comp.title, 13., pal::TEXT).font_weight(FontWeight::SEMIBOLD));
         }
         for f in comp.fields.iter().filter(|f| !hidden_field(f) || show_more) {
+            if task && f.name.starts_with("signal_") && !show_signal {
+                if f.name == "signal_date" {
+                    col = col.child(h_flex().child(Button::new("task-add-signal").ghost()
+                        .icon(Icon::default().path("icons/bell.svg").size(px(16.)))
+                        .label("Добавить напоминание")
+                        .on_click(cx.listener(move |this,_,_,cx| {
+                            this.more.insert(add_signal.to_owned());
+                            cx.notify();
+                        }))));
+                }
+                continue;
+            }
             if form.starts_with("mail-sync-") && f.name == "minutes"
                 && self.values.get(&Self::field_key(&form, "mode")).map(String::as_str) != Some("timer")
             {
@@ -3072,7 +3242,7 @@ impl Desk {
                 .gap(px(2.))
                 .child(h_flex().items_center().gap(px(7.))
                     .when_some((form=="calendar-colors").then(||planner::color_sample(&f.name)).flatten(),|d,color|d.child(dot(color)))
-                    .child(text(&f.label, 13., pal::TEXT)))
+                    .child(text(&f.label, if task || project {15.} else {13.}, pal::TEXT).when(task || project, |d|d.font_weight(FontWeight::SEMIBOLD))))
                 .when(!f.hint.is_empty(), |d| d.child(text(&f.hint, 12., pal::MUTED)));
             col = col.child(if rows {
                 h_flex()
@@ -3123,12 +3293,16 @@ impl Desk {
             })));
         }
         col = col.child(buttons);
+        if task || project {
+            return col.w_full().max_w(px(840.)).py(px(8.)).into_any_element();
+        }
         div().p(px(if event{18.}else{14.})).rounded(px(if event{12.}else{10.})).bg(c(pal::CARD)).border_1().border_color(c(pal::BORDER)).child(col).into_any_element()
     }
 
     fn control(&self, form: &str, f: &dsl::Field, cx: &mut Context<Self>) -> AnyElement {
         let key = Self::field_key(form, &f.name);
         match f.kind.as_str() {
+            "picker" if form=="new-project" && f.name=="meeting_color" => self.project_color(f,key,cx),
             "picker" if form=="calendar-colors" && f.name=="new_color" => {
                 let mut row=h_flex().flex_wrap().gap(px(5.)).max_w(px(430.));
                 for code in &f.options{
@@ -3166,7 +3340,7 @@ impl Desk {
                     let off = f.disabled.contains(o);
                     let k = key.clone();
                     let val = o.clone();
-                    let mut b = Button::new(eid(format!("f-{key}-{i}"))).small().label(s(label));
+                    let mut b = Button::new(eid(format!("f-{key}-{i}"))).when(!matches!(form,"personal-task"|"new-project"), |b|b.small()).label(s(label));
                     b = if on { b.primary() } else { b.outline() };
                     row = row.child(b.disabled(off).on_click(cx.listener(move |this, _, _, cx| {
                         this.values.insert(k.clone(), val.clone());
@@ -3181,7 +3355,7 @@ impl Desk {
                     let k = format!("{key}.{o}");
                     let on = self.values.get(&k).map(|v| v == "true").unwrap_or(false);
                     let label = f.option_labels.get(i).filter(|l| !l.is_empty()).unwrap_or(o);
-                    let mut b = Button::new(eid(format!("f-{key}-{i}"))).small().label(s(label));
+                    let mut b = Button::new(eid(format!("f-{key}-{i}"))).when(!matches!(form,"personal-task"|"new-project"), |b|b.small()).label(s(label));
                     b = if on { b.primary() } else { b.outline() };
                     row = row.child(b.on_click(cx.listener(move |this, _, _, cx| {
                         let was = this.values.get(&k).map(|v| v == "true").unwrap_or(false);
@@ -3207,7 +3381,7 @@ impl Desk {
                 Some(input) => h_flex()
                     .gap(px(6.))
                     .items_center()
-                    .child(div().flex_1().max_w(px(420.)).child(Input::new(input)))
+                    .child(div().flex_1().when(!matches!(form,"personal-task"|"new-project"),|d|d.max_w(px(420.))).child(Input::new(input)))
                     .when(!f.unit.is_empty(), |d| d.child(text(&f.unit, 12., pal::MUTED)))
                     .into_any_element(),
                 None => text(&f.value, 13., pal::MUTED).into_any_element(),
@@ -3413,6 +3587,11 @@ fn nav_icon(id: &str) -> Option<&'static str> {
 
 // Перемещаем только выданные сервером пункты. Уведомления остаются
 // доступны внизу полосы даже при прокрутке длинного списка ящиков.
+fn is_workspace(doc: &dsl::Document) -> bool {
+    doc.active == "tasks:personal~wiki" || doc.screen == "tasks:personal"
+        || doc.screen.starts_with("tasks:personal~") || doc.screen.starts_with("tasks:personal@")
+}
+
 fn sidebar_order(screens: &[dsl::Screen]) -> (Option<&dsl::Screen>, Vec<&dsl::Screen>) {
     let bell = screens.iter().find(|s| s.id == "notifications");
     let mut list: Vec<_> = screens.iter().filter(|s| s.id != "notifications").collect();
@@ -3484,6 +3663,7 @@ fn contains_screen(scr: &dsl::Screen, id: &str) -> bool {
 
 impl Render for Desk {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.short_nav = window.viewport_size().height < px(710.);
         if self.visible.get() && let Some(screen) = self.memory_load_on_show.take() {
             self.load(screen, cx);
         }
@@ -3530,19 +3710,22 @@ impl Render for Desk {
         };
         let body = if let Some(child) = self.centre.as_ref().filter(|_| self.centre_open) {
             let panel = self.centre_view(child, cx);
-            if window.viewport_size().width < px(if self.doc.as_ref().is_some_and(|doc| !doc.panel.is_empty()) { 1650. } else { 1430. }) {
-                div().size_full().child(panel).into_any_element()
+            if window.viewport_size().width < px(1650.) {
+                // На узком экране меняется рабочая область, навигация остаётся.
+                let mut row = h_flex().size_full();
+                if let Some(doc) = self.doc.as_ref() {
+                    row = row.child(self.rail(doc, None, false, cx));
+                }
+                row.child(div().flex_1().min_w_0().h_full().child(panel)).into_any_element()
             } else {
                 h_flex().size_full().child(div().flex_1().min_w(px(0.)).h_full().child(body))
-                    .child(div().flex_none().w(px(520.)).h_full().child(panel)).into_any_element()
+                    .child(div().flex_none().w(px(768.)).h_full().child(panel)).into_any_element()
             }
         } else {
             body
         };
         let rail_needed = !self.dock.embedded && self.centre_search.is_none()
-            && (self.doc.is_none() || (self.centre_open && window.viewport_size().width < px(
-                if self.doc.as_ref().is_some_and(|doc| !doc.panel.is_empty()) { 1650. } else { 1430. }))
-                || !matches!(self.phase, Phase::Ready));
+            && (self.doc.is_none() || !matches!(self.phase, Phase::Ready));
         let body = if rail_needed {
             h_flex().size_full().child(self.space_only_rail(cx))
                 .child(div().flex_1().min_w_0().h_full().child(body)).into_any_element()

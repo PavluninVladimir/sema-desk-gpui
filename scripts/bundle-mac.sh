@@ -49,6 +49,17 @@ fi
 server_version=$(cat build/server/VERSION)
 
 mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+(
+    cd editors/excalidraw
+    if [ "$arch" != local ] || [ ! -x node_modules/.bin/esbuild ] || [ package-lock.json -nt node_modules/.package-lock.json ]; then
+        npm ci --no-audit --no-fund
+    fi
+    npm run build
+    test -s dist/index.html
+    test -s dist/bpmn/index.html
+    test -s dist/swagger/index.html
+)
+cp -R editors/excalidraw/dist "$app/Contents/Resources/excalidraw"
 cp Brand/SemaDesk.icns "$app/Contents/Resources/"
 cp Brand/fonts/OFL.txt "$app/Contents/Resources/GolosText-license.txt"
 mv "$work/sema-desk" "$work/sema-server" "$app/Contents/MacOS/"

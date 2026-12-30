@@ -29,7 +29,7 @@ impl MailReturn {
     }
 }
 
-fn selected_id(screen: &str) -> Option<&str> {
+pub(super) fn selected_id(screen: &str) -> Option<&str> {
     let (_, rest) = screen
         .strip_prefix("mail-client:received~")?
         .split_once('~')?;

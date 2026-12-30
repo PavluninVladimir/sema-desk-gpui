@@ -214,8 +214,11 @@ impl History {
     }
 }
 
+pub(super) fn at_end(end: usize, count: usize) -> bool {
+    count > 0 && end >= count
+}
+
 impl Desk {
-    // Follow the folder cursor even when no rows match the active filter.
     pub(super) fn older_mail(&mut self, cx: &mut Context<Self>) {
         let Some(doc) = self.doc.as_ref() else { return };
         let Some(client) = self.client.clone() else {
@@ -272,7 +275,6 @@ impl Desk {
                     .detach();
                 } else {
                     this.history.failures = 0;
-                    this.older_mail(cx);
                 }
                 cx.notify();
             });
@@ -284,9 +286,9 @@ impl Desk {
         let status = if self.history.failed {
             "Не удалось загрузить письма. Повторим автоматически".to_owned()
         } else if self.history.loading.is_some() {
-            format!("Загружено {loaded} из {} · Загружаем…", page.total)
+            format!("Показано {loaded} из {} · Открываем следующую страницу…", page.total)
         } else {
-            format!("Загружено {loaded} из {}", page.total)
+            format!("Показано {loaded} из {}", page.total)
         };
         text(
             &status,
@@ -311,7 +313,15 @@ impl Desk {
 mod tests {
     use super::{HashSet, History, append, dsl, reader, visible};
     #[test]
-    fn entire_folder_without_scroll_or_matching_rows() {
+    fn scrolling_only_at_end() {
+        assert!(!super::at_end(0, 0));
+        assert!(!super::at_end(49, 50));
+        assert!(super::at_end(50, 50));
+        assert!(!super::at_end(50, 100));
+    }
+
+    #[test]
+    fn one_page_per_request_preserves_selection() {
         fn page(start: usize) -> dsl::Document {
             let mut d = batch(start);
             d.panel.truncate(1183 - start);

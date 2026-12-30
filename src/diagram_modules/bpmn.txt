@@ -1,0 +1,9 @@
+<definitions xmlns="http://www.omg.org/spec/BPMN/20100524/MODEL" targetNamespace="urn:sema">
+  <process id="Process_1">
+    <startEvent id="Start" name="Начало"/>
+    <task id="Task" name="Действие"/>
+    <endEvent id="End" name="Конец"/>
+    <sequenceFlow id="Flow_1" sourceRef="Start" targetRef="Task"/>
+    <sequenceFlow id="Flow_2" sourceRef="Task" targetRef="End"/>
+  </process>
+</definitions>

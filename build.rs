@@ -10,7 +10,7 @@ fn main() {
             _ => panic!("unsupported macOS architecture"),
         };
         let mut objects = Vec::new();
-        for file in ["alerts", "letter_html"] {
+        for file in ["vault_presence", "alerts", "letter_html", "diagram_window", "vault_events"] {
             println!("cargo:rerun-if-changed=src/{file}.m");
             let object = format!("{dir}/{file}.o");
             assert!(
@@ -33,6 +33,7 @@ fn main() {
             );
             objects.push(object);
         }
+        println!("cargo:rustc-link-lib=framework=LocalAuthentication");
         println!("cargo:rustc-link-lib=framework=WebKit");
         println!("cargo:rustc-link-lib=framework=QuartzCore");
         println!("cargo:rustc-link-lib=framework=AppKit");

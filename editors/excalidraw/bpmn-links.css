@@ -1,0 +1,15 @@
+#processPicker{width:min(500px,92vw);padding:24px;border:1px solid #e3e7ed;border-radius:16px;box-shadow:0 12px 50px #16244126;color:#182132}
+#processPicker::backdrop{background:#12254540}
+#processPicker h2{margin:0 0 18px;font-size:19px}
+#processPicker label,#processPicker p,#processUnavailable{font-size:13px;color:#596679}
+#processPicker select{display:block;width:100%;margin:6px 0 12px;border:1px solid #c9d2dd;border-radius:8px;padding:8px;background:white;font:inherit;color:inherit}
+#processPicker footer{display:flex;justify-content:flex-end;gap:8px;margin-top:22px}
+#processPicker button{font:inherit;border:1px solid #dfe3eb;background:white;border-radius:8px;padding:7px 12px;cursor:pointer}
+#processPicker #processApply{background:#2355cf;color:white;border-color:#2355cf}
+#processPicker button:disabled{opacity:.5;cursor:default}
+#processTools #openProcess{color:#154cce}
+#processTools [hidden]{display:none}
+body.running #call,body.running #openProcess,body.running #processPicker,body.running #backProcess,body.running #processUnavailable{display:none}
+.callJump{white-space:nowrap;cursor:pointer;background:#edf3ff;color:#154cce;border:1px solid #cbd9ff;border-radius:6px;padding:4px 8px;font:500 13px -apple-system,sans-serif}
+.callJump:hover{background:#dae6ff}
+.callJump:disabled{color:#a72917;background:#fff2ef;border-color:#ffcfc6;cursor:default}

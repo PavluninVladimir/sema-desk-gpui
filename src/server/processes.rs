@@ -52,11 +52,41 @@ impl Running {
         let _ = fs::remove_file(&self.pid_path);
     }
 
+    fn lock_vault(&mut self) {
+        use std::io::Write;
+        let Some(child) = self.child.as_mut() else {
+            return;
+        };
+        let Some(pipe) = child.stdin.as_mut() else {
+            return;
+        };
+        #[cfg(unix)]
+        {
+            use std::os::fd::AsRawFd;
+            let fd = pipe.as_raw_fd();
+            // The UI must not wait on a stalled or pre-v3 child. Closing
+            // this descriptor also revokes access in a v3 server.
+            // SAFETY: the live ChildStdin owns fd until this block returns.
+            let ok = unsafe {
+                let flags = libc::fcntl(fd, libc::F_GETFL);
+                flags >= 0 && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) >= 0
+            };
+            if !ok {
+                child.stdin.take();
+                return;
+            }
+        }
+        if pipe.write_all(b"L").is_err() {
+            child.stdin.take();
+        }
+    }
+
     fn terminate(&mut self) {
         if self.exited().unwrap_or(false) {
             return;
         }
         if let Some(child) = self.child.as_mut() {
+            child.stdin.take();
             #[cfg(unix)]
             // SAFETY: дочерний процесс ещё не забран, поэтому его PID не переиспользован.
             unsafe {
@@ -92,6 +122,21 @@ impl Processes {
         }));
         state.children.push(process.clone());
         Ok(process)
+    }
+
+    pub(super) fn lock_vaults(&self) {
+        let children = self
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .children
+            .clone();
+        for process in children {
+            process
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .lock_vault();
+        }
     }
 
     pub(super) fn stop_one(&self, process: Arc<Mutex<Running>>) {
@@ -136,6 +181,41 @@ impl Processes {
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lock_event_reaches_every_owned_pipe() -> Result<()> {
+        use std::process::Stdio;
+        let dir = std::env::temp_dir().join(format!("sema-vault-events-{}", std::process::id()));
+        fs::create_dir_all(&dir)?;
+        let processes = Processes(Mutex::new(State::default()));
+        for name in ["first", "second"] {
+            processes.spawn(
+                Command::new("/bin/cat")
+                    .stdin(Stdio::piped())
+                    .stdout(fs::File::create(dir.join(name))?),
+                dir.join(format!("{name}.pid")),
+            )?;
+        }
+        processes.lock_vaults();
+        processes.lock_vaults();
+        let start = Instant::now();
+        let received = loop {
+            if ["first", "second"]
+                .iter()
+                .all(|n| fs::read(dir.join(n)).is_ok_and(|s| s == b"LL"))
+            {
+                break true;
+            }
+            if start.elapsed() > Duration::from_secs(3) {
+                break false;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        processes.shutdown();
+        fs::remove_dir_all(dir)?;
+        assert!(received);
+        Ok(())
+    }
 
     #[test]
     fn shutdown_reaps_only_owned_processes() -> Result<()> {

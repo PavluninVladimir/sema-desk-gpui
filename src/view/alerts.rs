@@ -4,6 +4,7 @@ const KEY: &str = "nativeAlerts";
 unsafe extern "C" {
     fn desk_alert_permission() -> std::ffi::c_int;
     fn desk_alert_post();
+    fn desk_task_signals(profile: u64, triples: *const i64, count: usize);
 }
 fn request() -> i32 {
     #[cfg(target_os = "macos")]
@@ -19,13 +20,19 @@ fn request() -> i32 {
 }
 #[derive(Default)]
 pub(super) struct Alerts {
+    profile_id: u64,
+    schedule: Option<Vec<[i64; 3]>>,
     enabled: bool,
     asking: bool,
     last: Option<i64>,
 }
 impl Alerts {
     pub(super) fn load(dir: &std::path::Path) -> Self {
+        use std::hash::{Hash, Hasher};
+        let mut hash = std::collections::hash_map::DefaultHasher::new();
+        dir.hash(&mut hash);
         Self {
+            profile_id: hash.finish(),
             enabled: crate::link::read_flag(dir, KEY)
                 .unwrap_or(false),
             ..Self::default()
@@ -59,7 +66,24 @@ impl Alerts {
             self.label(&mut row.children);
         }
     }
+    fn schedule_change(&self, signals: Option<&[[i64; 3]]>) -> Option<Vec<[i64; 3]>> {
+        // Отсутствие снимка не отменяет сигналы. Явное отключение должно
+        // очистить системную очередь даже во время переподключения.
+        let next = if self.enabled { signals? } else { &[] };
+        (self.schedule.as_deref() != Some(next)).then(|| next.to_vec())
+    }
+    fn sync_schedule(&mut self, signals: Option<&[[i64; 3]]>) {
+        let Some(next) = self.schedule_change(signals) else {
+            return;
+        };
+        #[cfg(target_os = "macos")]
+        // SAFETY: каждая запись содержит три i64 подряд. Функция собирает
+        // собственные объекты до возврата и не сохраняет указатель.
+        unsafe { desk_task_signals(self.profile_id, next.as_ptr().cast(), next.len()) }
+        self.schedule = Some(next);
+    }
     pub(super) fn update(&mut self, doc: &mut dsl::Document, visible: bool) {
+        self.sync_schedule(doc.desk_signals.as_deref());
         self.label(&mut doc.components);
         if self.changed(doc.desk_alert) && visible {
             #[cfg(target_os = "macos")]
@@ -117,6 +141,9 @@ impl Desk {
         {
             Ok(()) => {
                 self.alerts.enabled = enabled;
+                self.alerts.sync_schedule(
+                    self.doc.as_ref().and_then(|doc| doc.desk_signals.as_deref()),
+                );
                 if let Some(doc) = self.doc.as_mut().map(Arc::make_mut) {
                     self.alerts.label(&mut doc.components);
                 }
@@ -137,6 +164,24 @@ impl Desk {
 #[cfg(test)]
 mod tests {
     use super::Alerts;
+    #[test]
+    fn disabling_clears_pending_requests_even_without_a_document() {
+        let list = [[7, 1800000000, 1]];
+        let mut alerts = Alerts {
+            enabled: true,
+            schedule: Some(list.to_vec()),
+            ..Default::default()
+        };
+        assert_eq!(alerts.schedule_change(None), None);
+        assert_eq!(alerts.schedule_change(Some(&list)), None);
+        assert_eq!(alerts.schedule_change(Some(&[])), Some(vec![]));
+        alerts.enabled = false;
+        assert_eq!(alerts.schedule_change(None), Some(vec![]));
+        alerts.schedule = Some(vec![]);
+        assert_eq!(alerts.schedule_change(Some(&list)), None);
+        alerts.enabled = true;
+        assert_eq!(alerts.schedule_change(Some(&list)), Some(list.to_vec()));
+    }
     #[test]
     fn no_replay_or_duplicates() {
         let mut a = Alerts {

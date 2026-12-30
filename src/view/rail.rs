@@ -2,7 +2,7 @@
 use super::*;
 
 pub(super) const RAIL: f32 = 52.;
-pub(super) const MENU: f32 = 236.;
+pub(super) const MENU: f32 = today::MENU;
 const KEY: &str = "sidebarVisible";
 
 pub(super) fn initial(dir: &std::path::Path) -> bool {
@@ -27,7 +27,9 @@ fn icon(id: &str) -> &'static str {
 // Ровно один пункт основной полосы определяет контекст. Для списков
 // нескольких ящиков и писем активный адрес может быть глубже дерева.
 pub(super) fn section<'a>(doc: &'a dsl::Document, current: &str) -> Option<&'a dsl::Screen> {
-    let active = if doc.panel_kind == "mail" || doc.active_tab.starts_with("mail-client:") {
+    let active = if is_workspace(doc) && doc.screens.iter().any(|s| s.id == "tasks:personal~wiki") {
+        "tasks:personal~wiki"
+    } else if doc.panel_kind == "mail" || doc.active_tab.starts_with("mail-client:") {
         "inbox"
     } else if doc.active.is_empty() {
         current
@@ -69,7 +71,19 @@ pub(super) fn context<'a>(doc: &'a dsl::Document, current: &str) -> Option<&'a d
     })
 }
 
+pub(super) fn workspace_visibility(preferred: bool, width: Pixels) -> Option<bool> {
+    (width >= px(755.)).then_some(preferred)
+}
+
 impl Desk {
+    pub(super) fn set_sidebar_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+        self.sidebar_visible = visible;
+        if let Err(e) = crate::link::save_value(&self.profile.data, KEY, visible.into()) {
+            self.error = Some(format!("Не удалось сохранить вид меню. {e}"));
+        }
+        cx.notify();
+    }
+
     pub(super) fn rail(
         &self,
         doc: &dsl::Document,
@@ -78,6 +92,7 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let shown = visibility.unwrap_or(false);
+        let short = self.short_nav;
         let hint = if shown {
             "Скрыть боковое меню"
         } else {
@@ -85,27 +100,27 @@ impl Desk {
         };
         let toggle = Button::new("sidebar-toggle")
             .ghost()
+            .size(px(32.))
             .icon(Icon::default().path("icons/menu.svg").size(px(19.)))
             .accessibility_label(hint)
             .tooltip(hint)
             .on_click(cx.listener(move |this, _, _, cx| {
-                this.sidebar_visible = !shown;
                 if !shown && this.agenda.open && compact {
                     this.agenda.close();
                 }
-                if let Err(e) = crate::link::save_value(&this.profile.data, KEY, this.sidebar_visible.into())
-                {
-                    this.error = Some(format!("Не удалось сохранить вид меню. {e}"));
-                }
-                cx.notify()
+                this.set_sidebar_visible(!shown, cx);
             }));
         let (bell, ordered) = sidebar_order(&doc.screens);
         let selected = section(doc, &self.screen);
-        let mut list = v_flex().items_center().gap(px(6.));
-        let mut foot = v_flex().items_center().gap(px(6.)).child(self.theme_picker(cx));
+        let mut list = v_flex().items_center().gap(px(if short {1.} else {6.}));
+        let mut foot = v_flex().flex_none().items_center().gap(px(if short {1.} else {6.})).child(self.theme_picker(cx));
         for scr in ordered.into_iter().chain(bell) {
             let target = scr.id.clone();
-            let active = selected.is_some_and(|s| s.id == target);
+            let active = if self.centre_open {
+                target == "settings"
+            } else {
+                selected.is_some_and(|s| s.id == target)
+            };
             let title = if scr.badge.is_empty() {
                 scr.title.clone()
             } else {
@@ -113,16 +128,27 @@ impl Desk {
             };
             let act = Button::new(eid(format!("rail-{target}")))
                 .ghost()
-                .icon(Icon::default().path(icon(&target)).size(px(18.)))
+                .size(px(if short {30.} else {32.}))
+                .icon(Icon::default().path(icon(&target)).size(px(18.))
+                    .when(active, |i| i.text_color(c(pal::ACCENT))))
                 .tooltip(s(&title))
                 .accessibility_label(s(&title))
                 .selected(active)
-                .on_click(cx.listener(move |this, _, _, cx| this.navigate(target.clone(), cx)));
+                .on_click(cx.listener(move |this, _, win, cx| {
+                    if this.centre_open {
+                        this.hide_centre(win, cx);
+                        if target == "settings" || target == this.screen {
+                            return;
+                        }
+                    }
+                    this.navigate(target.clone(), cx)
+                }));
             let item = v_flex()
+                .flex_none()
                 .items_center()
                 .child(act)
-                .when(scr.id == "notifications" && !scr.badge.is_empty(), |el| {
-                    el.child(text(&scr.badge, 11., pal::ACCENT))
+                .when(scr.id == "notifications", |el| {
+                    el.child(text(&scr.badge, 11., pal::ACCENT).h(px(15.)).max_w(px(44.)).truncate())
                 });
             if matches!(scr.id.as_str(), "settings" | "notifications") {
                 foot = foot.child(item)
@@ -137,9 +163,9 @@ impl Desk {
             .bg(c(pal::MENU))
             .border_r_1()
             .border_color(c(pal::BORDER))
-            .py(px(12.))
+            .py(px(if short {5.} else {12.}))
             .items_center()
-            .gap(px(12.))
+            .gap(px(if short {4.} else {12.}))
             .when_some(self.space_button(cx), |rail, button| rail.child(button))
             .child(if visibility.is_some() {
                 toggle.into_any_element()
@@ -172,6 +198,21 @@ mod tests {
     }
     fn leaf(id: &str) -> dsl::Screen {
         screen(id, vec![])
+    }
+    #[test]
+    fn workspace_keeps_its_anchor_and_saved_visibility() {
+        for screen in ["tasks:personal", "tasks:personal~hub:board", "tasks:personal~wiki:view:abc"] {
+            let doc = dsl::Document {
+                screen: screen.into(),
+                screens: vec![leaf("tasks:personal~wiki"), leaf("inbox")],
+                ..Default::default()
+            };
+            assert_eq!(section(&doc, screen).unwrap().id, "tasks:personal~wiki");
+        }
+        for saved in [true, false] {
+            assert_eq!(super::workspace_visibility(saved, super::px(754.)), None);
+            assert_eq!(super::workspace_visibility(saved, super::px(755.)), Some(saved));
+        }
     }
     #[test]
     fn only_the_active_branch_supplies_links() {

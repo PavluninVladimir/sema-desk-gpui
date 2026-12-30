@@ -30,6 +30,19 @@ pub fn shutdown() {
     SERVERS.shutdown();
 }
 
+pub extern "C" fn lock_vaults() {
+    SERVERS.lock_vaults();
+}
+
+#[cfg(target_os = "macos")]
+pub fn observe_vault_events() {
+    unsafe extern "C" {
+        fn sema_watch_vault_events(lock: extern "C" fn());
+    }
+    // SAFETY: Cocoa retains this static callback for the app lifetime.
+    unsafe { sema_watch_vault_events(lock_vaults) };
+}
+
 pub struct Embedded {
     process: Option<Arc<Mutex<Running>>>,
     profile_lock: Option<fs::File>,
@@ -255,6 +268,7 @@ fn launch(bin: &Path, data: &Path, key: &str, at: Endpoint) -> std::result::Resu
     let log = OpenOptions::new().create(true).append(true).open(&log_path)?;
     let mut cmd = command(bin, data, key)?;
     cmd.env("SEMA_LISTEN", at.listen()).env("SEMA_DESK_TOKEN", &token)
+        .env("SEMA_DESK_VAULT_PIPE", "1").stdin(Stdio::piped())
         .stdout(log.try_clone()?).stderr(log);
     #[cfg(unix)]
     unsafe {

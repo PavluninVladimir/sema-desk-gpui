@@ -13,6 +13,7 @@ mod phrase;
 mod server;
 mod spaces;
 mod update;
+mod diagram_modules;
 mod view;
 
 use gpui_kit::*;
@@ -73,21 +74,27 @@ fn main() {
     watch_signals();
     gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(|cx: &mut App| {
         gpui_kit::init(cx);
+        #[cfg(target_os = "macos")]
+        server::observe_vault_events();
         if let Err(err) = cx.text_system().add_fonts(vec![std::borrow::Cow::Borrowed(
             include_bytes!("../Brand/fonts/GolosText.ttf").as_slice(),
         )]) {
             eprintln!("Golos Text: {err}");
+        }
+        // Изолированное семейство редактора. Thin используется только для маркеров.
+        if let Err(err) = cx.text_system().add_fonts(vec![
+            std::borrow::Cow::Borrowed(include_bytes!("../Brand/fonts/SemaWiki-Regular.ttf").as_slice()),
+            std::borrow::Cow::Borrowed(include_bytes!("../Brand/fonts/SemaWiki-Bold.ttf").as_slice()),
+            std::borrow::Cow::Borrowed(include_bytes!("../Brand/fonts/SemaWiki-Thin.ttf").as_slice()),
+        ]) {
+            eprintln!("Sema Wiki: {err}");
         }
         gpui_kit::component::set_locale("ru");
         cx.on_app_quit(|_| {
             server::shutdown();
             async {}
         }).detach();
-        cx.on_action(|_: &Quit, cx: &mut App| {
-            if view::return_from_transfer(cx) {
-                cx.quit();
-            }
-        });
+        cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
         bind_space_keys(cx);
         cx.on_action(|_: &About, cx: &mut App| view::about(cx));
         cx.on_action(|_: &OpenSettings, cx: &mut App| view::open_settings(cx));

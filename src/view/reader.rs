@@ -20,6 +20,7 @@ pub(super) fn icon(a: &dsl::Action) -> Option<&'static str> {
         "mail-client:reply" | "mail-client:live-reply" => Some("icons/reply.svg"),
         "mail-client:all" | "mail-client:live-all" => Some("icons/reply-all.svg"),
         "mail-client:forward" | "mail-client:live-forward" => Some("icons/forward.svg"),
+        "mail-client:project" => Some("icons/folder.svg"),
         "calendar:from-mail" => Some("icons/calendar-plus.svg"),
         _ => None,
     }
@@ -59,9 +60,23 @@ pub(super) fn ordered<'a>(
     }
     rows
 }
+fn project_link(doc: &dsl::Document) -> Option<dsl::Action> {
+    if !doc.mail_projects {
+        return None;
+    }
+    let id = mail_return::selected_id(&doc.active_panel)?;
+    Some(dsl::Action {
+        action: "$goto".into(),
+        target: format!("mail-client:project~{id}"),
+        label: "Связать с проектом".into(),
+        ..Default::default()
+    })
+}
+
 impl Desk {
     pub(super) fn reply_bar(
         &self,
+        doc: &dsl::Document,
         comp: &dsl::Component,
         roomy: bool,
         cx: &mut Context<Self>,
@@ -72,7 +87,8 @@ impl Desk {
             .gap(px(if roomy { 6. } else { 2. }))
             .flex_wrap()
             .max_w_full();
-        for (i, a) in comp.actions.iter().enumerate() {
+        let link = project_link(doc);
+        for (i, a) in comp.actions.iter().chain(link.iter()).enumerate() {
             let Some(path) = icon(a) else { continue };
             let act = a.clone();
             if i != 0 && matches!(path, "icons/calendar-plus.svg" | "icons/archive.svg") {
@@ -106,6 +122,18 @@ impl Desk {
 mod tests {
     use super::{HashSet, dsl, ordered};
     #[test]
+    fn projects_require_enabled_local_message() {
+        let mut doc = dsl::Document::default();
+        doc.active_panel = "mail-client:received~50~37~team@example.org".into();
+        assert!(super::project_link(&doc).is_none());
+        doc.mail_projects = true;
+        let action = super::project_link(&doc).unwrap();
+        assert_eq!(action.target, "mail-client:project~37");
+        assert!(super::icon(&action).is_some());
+        doc.active_panel = "mail-client:letter~37".into();
+        assert!(super::project_link(&doc).is_none());
+    }
+    #[test]
     fn toolbar_icons_are_bundled() {
         use gpui_kit::AssetSource;
         let assets = gpui_kit::assets::AllAssets;
@@ -115,6 +143,7 @@ mod tests {
             "icons/reply-all.svg",
             "icons/forward.svg",
             "icons/calendar-plus.svg",
+            "icons/folder.svg",
             "icons/archive.svg",
             "icons/mail-open.svg",
             "icons/star.svg",
@@ -447,6 +476,15 @@ impl Desk {
                         cx.notify()
                     })),
             );
+        }
+        if doc.mail_projects {
+            let action = dsl::Action {
+                action: "$goto".into(),
+                target: "mail-client:unlinked~0".into(),
+                label: "Без проекта".into(),
+                ..Default::default()
+            };
+            tabs = tabs.child(self.button(&action, "mail-without-project".into(), true, cx));
         }
         tabs.into_any_element()
     }

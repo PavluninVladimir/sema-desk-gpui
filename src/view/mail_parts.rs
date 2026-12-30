@@ -80,7 +80,7 @@ impl Desk {
         .detach();
     }
 
-    fn save_mail_part(&mut self, action: dsl::Action, label: String, cx: &mut Context<Self>) {
+    pub(super) fn save_mail_part(&mut self, action: dsl::Action, label: String, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else {
             return;
         };
@@ -193,36 +193,45 @@ impl Desk {
                     continue;
                 }
                 let tip = format!("Сохранить {} {}", name, row.caption);
+                let label = format!("Сохранить {}", name);
+                let (row_action, row_name) = (a.clone(), name.clone());
                 files = files.child(
                     h_flex()
                         .id(eid(format!("{}-{i}", cpt.id)))
-                        .items_center()
-                        .gap(px(6.))
-                        .max_w_full()
-                        .px(px(9.))
-                        .py(px(6.))
-                        .rounded_md()
-                        .border_1()
-                        .border_color(c(pal::BORDER))
-                        .bg(c(pal::CARD))
+                        .w_full()
                         .cursor_pointer()
-                        .hover(|d| d.bg(c(pal::ACCENT_BG)))
-                        .child(Icon::default().path("icons/paperclip.svg").size(px(14.)))
-                        .child(
-                            div()
-                                .max_w(px(218.))
-                                .min_w(px(0.))
-                                .child(text(&name, 13., pal::TEXT).truncate()),
-                        )
-                        .when(!row.caption.is_empty(), |el| {
-                            el.child(text(&row.caption, 11., pal::MUTED))
-                        })
-                        .tooltip(move |win, cx| {
-                            gpui_kit::component::tooltip::Tooltip::new(s(&tip)).build(win, cx)
-                        })
+                        .hover(|el| el.bg(c(pal::ACCENT_BG)))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.save_mail_part(a.clone(), name.clone(), cx)
-                        })),
+                            this.save_mail_part(row_action.clone(), row_name.clone(), cx)
+                        }))
+                        .min_w_0()
+                        .items_center()
+                        .gap(px(12.))
+                        .py(px(8.))
+                        .border_b_1()
+                        .border_color(c(pal::SUBTLE))
+                        .child(super::project_library::mark(&name))
+                        .child(
+                            v_flex()
+                                .min_w_0()
+                                .flex_1()
+                                .gap(px(3.))
+                                .child(text(&name, 14., pal::TEXT).font_weight(FontWeight::MEDIUM).truncate())
+                                .when(!row.caption.is_empty(), |el| {
+                                    el.child(text(&row.caption, 12., pal::MUTED).truncate())
+                                }),
+                        )
+                        .child(
+                            Button::new(eid(format!("{}-save-{i}", cpt.id)))
+                                .ghost()
+                                .label("↓")
+                                .tooltip(s(&tip))
+                                .accessibility_label(s(&label))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.save_mail_part(a.clone(), name.clone(), cx)
+                                })),
+                        ),
                 );
             }
             col = col.child(files)

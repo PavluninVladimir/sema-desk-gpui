@@ -17,10 +17,24 @@ impl Signature {
         serde_json::from_str(raw).unwrap_or_default()
     }
     pub(super) fn preview(&self) -> Option<AnyElement> {
+        self.preview_at(48.)
+    }
+    pub(super) fn preview_at(&self, height_limit: f32) -> Option<AnyElement> {
         if self.logo.is_empty() {
             return None;
         }
         let bytes = STANDARD.decode(&self.logo).ok()?;
+        let (width, height) = image::ImageReader::new(std::io::Cursor::new(&bytes))
+            .with_guessed_format()
+            .ok()?
+            .into_dimensions()
+            .ok()?;
+        if width == 0 || height == 0 {
+            return None;
+        }
+        let scale = (150.0 / width as f32)
+            .min(height_limit / height as f32)
+            .min(1.0);
         let kind = if bytes.starts_with(b"\x89PNG") {
             ImageFormat::Png
         } else {
@@ -29,8 +43,9 @@ impl Signature {
         Some(
             img(Arc::new(Image::from_bytes(kind, bytes)))
                 .object_fit(ObjectFit::Contain)
-                .w(px(150.))
-                .h(px(48.))
+                .w(px(width as f32 * scale))
+                .h(px(height as f32 * scale))
+                .flex_none()
                 .into_any_element(),
         )
     }
@@ -155,6 +170,7 @@ impl Desk {
             ];
             self.init_letter(
                 &dsl::Component {
+                    id: "signature-editor".into(),
                     fields,
                     ..Default::default()
                 },
@@ -322,21 +338,30 @@ impl Desk {
         };
         let mut card = panel(v_flex()).p(px(8.)).gap(px(6.)).child(list).child(bar);
         if let Some(sig) = b.items.get(b.selected) {
-            let mut logos = h_flex().items_center().gap(px(8.)).px(px(8.)).child(
-                Button::new("sig-logo")
-                    .small()
-                    .ghost()
-                    .icon(Icon::default().path("icons/paperclip.svg"))
-                    .label(if sig.logo.is_empty() {
-                        "Добавить логотип"
-                    } else {
-                        "Заменить логотип"
-                    })
-                    .disabled(self.busy)
-                    .on_click(cx.listener(|this, _, _, cx| this.choose_logo(cx))),
-            );
-            if let Some(logo) = sig.preview() {
-                logos = logos.child(logo).child(
+            let mut actions = h_flex()
+                .w_full()
+                .flex_wrap()
+                .items_center()
+                .gap(px(4.))
+                .px(px(17.))
+                .pt(px(6.))
+                .border_t_1()
+                .border_color(c(pal::SUBTLE))
+                .child(
+                    Button::new("sig-logo")
+                        .small()
+                        .ghost()
+                        .icon(Icon::default().path("icons/paperclip.svg"))
+                        .label(if sig.logo.is_empty() {
+                            "Добавить логотип"
+                        } else {
+                            "Заменить логотип"
+                        })
+                        .disabled(self.busy)
+                        .on_click(cx.listener(|this, _, _, cx| this.choose_logo(cx))),
+                );
+            if !sig.logo.is_empty() {
+                actions = actions.child(
                     Button::new("sig-clear-logo")
                         .ghost()
                         .small()
@@ -355,13 +380,23 @@ impl Desk {
             card = card
                 .child(
                     v_flex()
-                        .h(px(207.))
+                        .w_full()
                         .flex_none()
                         .border_t_1()
                         .border_color(c(pal::BORDER))
-                        .child(self.letter_form(&dsl::Component::default(), cx)),
+                        .child(self.letter_form(comp, cx)),
                 )
-                .child(logos);
+                .when_some(sig.preview(), |d, logo| {
+                    d.child(
+                        h_flex()
+                            .w_full()
+                            .flex_none()
+                            .px(px(26.))
+                            .pb(px(8.))
+                            .child(logo),
+                    )
+                })
+                .child(actions);
         }
         root = root
             .child(card)

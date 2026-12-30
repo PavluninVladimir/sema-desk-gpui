@@ -10,7 +10,9 @@ use std::io::Read;
 use std::time::Duration;
 
 mod agenda;
-pub(crate) mod transfer;
+pub(crate) mod task_capture;
+#[cfg(test)]
+mod transfer;
 pub use agenda::{
     AgendaCalendar, AgendaDay, AgendaKind, AgendaSettings, Processing, ReserveRoute, Visibility,
 };
@@ -173,6 +175,23 @@ impl Client {
     ) -> Result<Document> {
         anyhow::ensure!(req.action == "attach_file" && req.target.parse::<i64>().is_ok_and(|id| id > 0),
             "Файл можно прикрепить только в открытом чате");
+        let id = self.upload_binary(&req.screen, name, data, size)?;
+        req.params.insert("value".into(), id.to_string());
+        self.action(&req).context("Файл загружен, сервер не подтвердил его добавление в чат")
+    }
+
+    pub fn upload_project_document(&self, screen: &str, name: &str, data: impl Read, size: u64) -> Result<Document> {
+        anyhow::ensure!(screen.starts_with("tasks:personal~hub:files") && screen.contains('@'), "Откройте документы проекта");
+        let id = self.upload_binary(screen, name, data, size)?;
+        self.action(&ActionRequest {
+            action: "knowledge_project_file".into(),
+            target: id.to_string(),
+            screen: screen.into(),
+            ..Default::default()
+        }).context("Оригинал в хранилище. Не удалось добавить его в проект")
+    }
+
+    fn upload_binary(&self, origin: &str, name: &str, data: impl Read, size: u64) -> Result<i64> {
         let mut nonce = [0; 16];
         getrandom::fill(&mut nonce).map_err(|error| anyhow!("Не удалось подготовить загрузку: {error}"))?;
         let boundary = format!("sema-desk-{:032x}", u128::from_ne_bytes(nonce));
@@ -181,7 +200,7 @@ impl Client {
             "--{boundary}\r\nContent-Disposition: form-data; name=\"name\"\r\n\r\n{name}\r\n\
              --{boundary}\r\nContent-Disposition: form-data; name=\"origin\"\r\n\r\n{}\r\n\
              --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"upload\"\r\n\r\n",
-            req.screen,
+            origin,
         );
         let tail = format!("\r\n--{boundary}--\r\n");
         let length = size.checked_add((head.len() + tail.len()) as u64)
@@ -201,8 +220,7 @@ impl Client {
         struct Upload { id: i64 }
         let upload: Upload = response.body_mut().with_config().limit(4096).read_json()?;
         anyhow::ensure!(upload.id > 0, "Хранилище не вернуло номер файла");
-        req.params.insert("value".into(), upload.id.to_string());
-        self.action(&req).context("Файл загружен, сервер не подтвердил его добавление в чат")
+        Ok(upload.id)
     }
 
     fn send_action(&self, req: &impl Serialize) -> Result<Document> {
@@ -496,6 +514,8 @@ mod tests {
                 ("403 Forbidden", "загрузка выключена"),
                 ("200 OK", r#"{"id":43}"#),
                 ("500 Internal Server Error", "сбой добавления"),
+                ("200 OK", r#"{"id":44}"#),
+                ("200 OK", r#"{"screen":"tasks:personal~hub:files@sample"}"#),
             ] {
                 let (mut socket, _) = listener.accept().unwrap();
                 socket.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
@@ -537,7 +557,16 @@ mod tests {
         assert!(refusal.to_string().contains("загрузка выключена"));
         let failure = client.attach_chat_file(req, "план.txt", file.as_slice(), file.len() as u64).unwrap_err();
         assert!(failure.to_string().contains("сервер не подтвердил его добавление в чат"));
+        let project = "tasks:personal~hub:files@sample";
+        assert!(client.upload_project_document("files", "план.pdf", RefusedFile, 2).is_err());
+        assert_eq!(client.upload_project_document(project, "план.pdf", file.as_slice(), file.len() as u64).unwrap().screen, project);
         let req = server.join().unwrap();
+        assert!(req[5].0.starts_with("POST /api/files "));
+        assert!(String::from_utf8_lossy(&req[5].1).contains("план.pdf"));
+        let link: serde_json::Value = serde_json::from_slice(&req[6].1).unwrap();
+        assert_eq!(link["action"], "knowledge_project_file");
+        assert_eq!(link["screen"], project);
+        assert_eq!(link["target"], "44");
         assert!(req[0].0.starts_with("POST /api/files "));
         assert!(req[0].0.to_lowercase().contains("authorization: bearer synthetic-attachment"));
         let (head, data) = req[0].1.split_at(req[0].1.windows(file.len()).position(|window| window == file).unwrap());

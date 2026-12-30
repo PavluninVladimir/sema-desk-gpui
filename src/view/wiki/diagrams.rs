@@ -1,0 +1,591 @@
+// Локальный структурный просмотр. Схема остаётся обычным фрагментом Markdown.
+// Данные из файла не исполняются и не используются как URL.
+use super::*;
+mod draft;
+mod draw_app;
+mod graph;
+
+pub(super) use draft::Draft;
+
+use std::ops::Range;
+
+pub(super) use crate::diagram_modules::Kind;
+use crate::diagram_modules::Launch;
+#[derive(Clone, Debug)]
+pub(super) struct Block {
+    pub kind: Kind,
+    pub range: Range<usize>,
+    pub code: Range<usize>,
+}
+pub(super) fn blocks(body: &str) -> Vec<Block> {
+    let offset = properties::end(body);
+    let Ok(markdown::mdast::Node::Root(tree)) =
+        markdown::to_mdast(&body[offset..], &markdown::ParseOptions::gfm())
+    else {
+        return vec![];
+    };
+    tree.children
+        .iter()
+        .filter_map(|node| {
+            let markdown::mdast::Node::Code(code) = node else {
+                return None;
+            };
+            let lang = code.lang.as_ref()?.to_ascii_lowercase();
+            let kind = Kind::resolve(&lang)?;
+            let pos = code.position.as_ref()?;
+            let range = offset + pos.start.offset..offset + pos.end.offset;
+            let raw = body.get(range.clone())?;
+            let start = range.start + raw.find('\n')? + 1;
+            let end = raw
+                .rfind('\n')
+                .filter(|&i| {
+                    raw[i + 1..].trim_start().starts_with(
+                        ["`", "~"]
+                            .into_iter()
+                            .find(|v| raw.starts_with(v))
+                            .unwrap_or("`"),
+                    )
+                })
+                .map_or(range.end, |i| range.start + i);
+            Some(Block {
+                kind,
+                code: start..end.max(start),
+                range,
+            })
+        })
+        .collect()
+}
+
+#[derive(Default, Debug)]
+struct Diagram {
+    positions: std::collections::HashMap<String, (f32, f32)>,
+    terminals: HashSet<String>,
+    gateways: HashSet<String>,
+    nodes: Vec<(String, String)>,
+    links: Vec<(String, String, String)>,
+}
+impl Diagram {
+    fn node(&mut self, id: &str, label: &str) {
+        if id.is_empty() {
+            return;
+        }
+        if let Some((_, old)) = self.nodes.iter_mut().find(|(k, _)| k == id) {
+            if !label.is_empty() {
+                *old = label.into()
+            }
+        } else if self.nodes.len() < 65 {
+            self.nodes
+                .push((id.into(), if label.is_empty() { id } else { label }.into()))
+        }
+    }
+    fn edge(&mut self, a: &str, b: &str, label: &str) {
+        if !a.is_empty() && !b.is_empty() && self.links.len() < 97 {
+            self.links.push((a.into(), b.into(), label.into()))
+        }
+    }
+    fn title(&self, id: &str) -> Option<&str> {
+        self.nodes
+            .iter()
+            .find(|(k, _)| k == id)
+            .map(|(_, v)| v.as_str())
+    }
+    fn parse(kind: Kind, code: &str) -> Option<Self> {
+        if code.len() > 512 * 1024 {
+            return None;
+        }
+        let mut d = Self::default();
+        match kind {
+            Kind::Mermaid => d.flow(code)?,
+            Kind::Sketch => d.sketch(code)?,
+            Kind::Draw => d.xml(&draw_app::expanded(code).ok()?, kind)?,
+            Kind::Bpmn => d.xml(code, kind)?,
+            Kind::Swagger => {
+                let spec: serde_json::Value = serde_yaml_ng::from_str(code).ok()?;
+                for (path, item) in spec.get("paths")?.as_object()? {
+                    for method in [
+                        "get", "post", "put", "patch", "delete", "options", "head", "trace",
+                    ] {
+                        if item[method].is_object() {
+                            let label = format!("{} {}", method.to_ascii_uppercase(), path);
+                            d.node(&label, &label);
+                        }
+                    }
+                }
+            }
+            _ => return None,
+        }
+        if d.nodes.is_empty()
+            || d.nodes.len() > 64
+            || d.links.len() > 96
+            || d.links
+                .iter()
+                .any(|(a, b, _)| d.title(a).is_none() || d.title(b).is_none())
+        {
+            return None;
+        }
+        Some(d)
+    }
+    fn flow(&mut self, code: &str) -> Option<()> {
+        let mut lines = code
+            .split(['\n', ';'])
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.starts_with("%%"));
+        let first = lines.next()?.split_whitespace().next()?;
+        if !matches!(first, "flowchart" | "graph") {
+            return None;
+        }
+        static NODE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+            regex::Regex::new(r"^([\w-]+)(?:\[(.*)\]|\((.*)\)|\{(.*)\})?$").unwrap()
+        });
+        for line in lines {
+            let mut previous = None;
+            for token in line.split("-->") {
+                let token = token.trim();
+                let (label, token) = if let Some(rest) = token.strip_prefix('|') {
+                    rest.split_once('|')?
+                } else {
+                    ("", token)
+                };
+                let caps = NODE.captures(token.trim())?;
+                let id = caps.get(1)?.as_str();
+                if caps.get(4).is_some() {
+                    self.gateways.insert(id.into());
+                }
+                let name = (2..=4)
+                    .find_map(|i| caps.get(i))
+                    .map(|m| m.as_str().trim_matches('"'))
+                    .unwrap_or("");
+                self.node(id, name);
+                if let Some(a) = previous {
+                    self.edge(a, id, label)
+                }
+                previous = Some(id);
+            }
+        }
+        Some(())
+    }
+    fn xml(&mut self, code: &str, kind: Kind) -> Option<()> {
+        let doc = roxmltree::Document::parse_with_options(
+            code,
+            roxmltree::ParsingOptions {
+                nodes_limit: 25000,
+                ..Default::default()
+            },
+        )
+        .ok()?;
+        for n in doc.descendants().filter(|n| n.is_element()) {
+            let attr = |k: &str| n.attribute(k).unwrap_or("");
+            let tag = n.tag_name().name();
+            if kind == Kind::Bpmn {
+                if tag.ends_with("Gateway") {
+                    self.gateways.insert(attr("id").into());
+                }
+                if matches!(tag, "startEvent" | "endEvent") {
+                    self.terminals.insert(attr("id").into());
+                }
+                match tag {
+                    "sequenceFlow" | "messageFlow" => {
+                        self.edge(attr("sourceRef"), attr("targetRef"), attr("name"))
+                    }
+                    "task"
+                    | "subProcess"
+                    | "callActivity"
+                    | "intermediateCatchEvent"
+                    | "intermediateThrowEvent"
+                    | "startEvent"
+                    | "endEvent"
+                    | "boundaryEvent" => self.node(attr("id"), attr("name")),
+                    v if v.ends_with("Task") || v.ends_with("Gateway") => {
+                        self.node(attr("id"), attr("name"))
+                    }
+                    _ => {}
+                }
+            } else if tag == "mxCell" {
+                if attr("vertex") == "1" {
+                    self.node(attr("id"), attr("value"));
+                    if let Some(g) = n.children().find(|c| {
+                        c.has_tag_name("mxGeometry") && c.attribute("relative") != Some("1")
+                    }) {
+                        let num = |key| {
+                            g.attribute(key)
+                                .unwrap_or("0")
+                                .parse::<f32>()
+                                .unwrap_or(f32::NAN)
+                        };
+                        self.positions.insert(
+                            attr("id").into(),
+                            (num("x") + num("width") / 2., num("y") + num("height") / 2.),
+                        );
+                    }
+                }
+                if attr("edge") == "1" {
+                    self.edge(attr("source"), attr("target"), attr("value"))
+                }
+            }
+        }
+        Some(())
+    }
+    fn sketch(&mut self, code: &str) -> Option<()> {
+        let raw: serde_json::Value = serde_json::from_str(code).ok()?;
+        let elements = raw["elements"].as_array()?;
+        for el in elements.iter().filter(|e| e["isDeleted"] != true) {
+            let id = el["id"].as_str()?;
+            if el["containerId"].is_null()
+                && let (Some(x), Some(y)) = (el["x"].as_f64(), el["y"].as_f64())
+            {
+                self.positions.insert(
+                    id.to_owned(),
+                    (
+                        (x + el["width"].as_f64().unwrap_or(0.) / 2.) as f32,
+                        (y + el["height"].as_f64().unwrap_or(0.) / 2.) as f32,
+                    ),
+                );
+            }
+            match el["type"].as_str()? {
+                "text" => self.node(
+                    el["containerId"].as_str().unwrap_or(id),
+                    el["text"].as_str()?,
+                ),
+                "arrow" | "line" => self.edge(
+                    el["startBinding"]["elementId"].as_str()?,
+                    el["endBinding"]["elementId"].as_str()?,
+                    "",
+                ),
+                "rectangle" | "ellipse" | "diamond" => self.node(id, ""),
+                _ => return None,
+            }
+        }
+        Some(())
+    }
+}
+
+// Берём по одному смежному абзацу, не отправляя скрытые свойства и соседние схемы.
+fn nearby<'a>(body: &'a str, block: &Block) -> Vec<&'a str> {
+    let left = body[properties::end(body)..block.range.start]
+        .trim_end()
+        .rsplit("\n\n")
+        .next()
+        .unwrap_or("");
+    let right = body[block.range.end..]
+        .trim_start()
+        .split("\n\n")
+        .next()
+        .unwrap_or("");
+    [left, right]
+        .into_iter()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.contains("```") && !s.contains("~~~"))
+        .collect()
+}
+fn insertion(body: &str, at: usize, kind: Kind) -> Option<(String, Range<usize>)> {
+    if at < properties::end(body) || !body.is_char_boundary(at) {
+        return None;
+    }
+    let before = if at == 0 || body[..at].ends_with('\n') {
+        ""
+    } else {
+        "\n"
+    };
+    let head = format!("{before}```{}\n", kind.language());
+    let start = at + head.len();
+    let code = kind.template();
+    Some((format!("{head}{code}\n```\n"), start..start + code.len()))
+}
+impl Desk {
+    pub(super) fn edit_canvases(&self, existing: Vec<Block>, cx: &mut Context<Self>) -> AnyElement {
+        use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+        if existing.len() == 1 {
+            let target = existing[0].clone();
+            return Button::new("edit-canvas")
+                .small()
+                .outline()
+                .label(format!("Изменить {}", target.kind.label()))
+                .on_click(
+                    cx.listener(move |this, _, win, cx| {
+                        this.start_diagram(target.clone(), win, cx)
+                    }),
+                )
+                .into_any_element();
+        }
+        let owner = cx.weak_entity();
+        let screen = self.screen.clone();
+        Button::new("edit-canvases")
+            .small()
+            .outline()
+            .label("Изменить схему ▾")
+            .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
+                for (i, b) in existing.iter().enumerate() {
+                    let owner = owner.clone();
+                    let screen = screen.clone();
+                    let target = b.clone();
+                    menu = menu.item(
+                        PopupMenuItem::new(format!("{}. {}", i + 1, b.kind.label())).on_click(
+                            move |_, win, cx| {
+                                let _ = owner.update(cx, |this, cx| {
+                                    if this.screen == screen {
+                                        this.start_diagram(target.clone(), win, cx)
+                                    }
+                                });
+                            },
+                        ),
+                    );
+                }
+                menu
+            })
+            .into_any_element()
+    }
+    pub(super) fn insert_diagram(&self, cx: &mut Context<Self>) -> AnyElement {
+        use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
+        let owner = cx.weak_entity();
+        let screen = self.screen.clone();
+        Button::new("insert-diagram")
+            .small()
+            .ghost()
+            .label("+ Схема  ▾")
+            .tooltip("Добавить схему у курсора")
+            .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
+                for kind in Kind::ALL {
+                    let owner = owner.clone();
+                    let screen = screen.clone();
+                    menu = menu.item(PopupMenuItem::new(kind.label()).on_click(
+                        move |_, win, cx| {
+                            let _ = owner.update(cx, |this, cx| {
+                                if this.screen != screen || this.wiki.reading {
+                                    return;
+                                }
+                                let Some(e) =
+                                    this.wiki.editor.as_ref().filter(|e| e.recovery.is_none())
+                                else {
+                                    return;
+                                };
+                                if kind.visual() {
+                                    let field = e.body.read(cx);
+                                    let body = field.value().to_string();
+                                    let at = field.selected_range().end;
+                                    let at = blocks(&body)
+                                        .into_iter()
+                                        .find(|b| b.range.contains(&at))
+                                        .map_or(at, |b| b.range.end);
+                                    if insertion(&body, at, kind).is_none() {
+                                        this.error =
+                                            Some("Поместите курсор в текст под свойствами.".into());
+                                        cx.notify();
+                                        return;
+                                    }
+                                    this.open_canvas(
+                                        Block {
+                                            kind,
+                                            range: at..at,
+                                            code: at..at,
+                                        },
+                                        kind.template().into(),
+                                        Some(body),
+                                        win,
+                                        cx,
+                                    );
+                                    return;
+                                }
+                                let changed = e.body.update(cx, |b, cx| {
+                                    let at = b.selected_range().end;
+                                    let body = b.value();
+                                    let at = blocks(&body)
+                                        .into_iter()
+                                        .find(|b| b.range.contains(&at))
+                                        .map_or(at, |b| b.range.end);
+                                    let Some((source, range)) = insertion(&body, at, kind) else {
+                                        return false;
+                                    };
+                                    b.set_selections(vec![(at..at, false)], cx);
+                                    b.replace(source, win, cx);
+                                    b.set_selections(vec![(range, false)], cx);
+                                    b.focus(win, cx);
+                                    true
+                                });
+                                if changed {
+                                    this.wiki_changed(cx)
+                                } else {
+                                    this.error =
+                                        Some("Поместите курсор в текст под свойствами.".into());
+                                    cx.notify()
+                                }
+                            });
+                        },
+                    ));
+                }
+                menu
+            })
+            .into_any_element()
+    }
+    pub(super) fn diagram_card(
+        &self,
+        page: &WikiPage,
+        block: &Block,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let start = block.range.start;
+        let code = &page.body[block.code.clone()];
+        let data = Diagram::parse(block.kind, code);
+        let source = self.wiki.show_code.contains(&start);
+        let id = page.id.clone();
+        let version = page.version;
+        let pos = block.code.start;
+        let target = block.clone();
+        let mut head = h_flex()
+            .flex_wrap()
+            .gap(px(6.))
+            .child(text(block.kind.label(), 14., pal::ACCENT).font_weight(FontWeight::SEMIBOLD))
+            .child(text(
+                if source {
+                    "Исходник"
+                } else if data.is_some() {
+                    "Структура"
+                } else {
+                    "Нет предпросмотра"
+                },
+                13.,
+                pal::MUTED,
+            ))
+            .child(div().flex_1());
+        {
+            head = head.child(
+                Button::new(eid(format!("code-{start}")))
+                    .small()
+                    .ghost()
+                    .label(if source { "Схема" } else { "Код" })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if !this.wiki.show_code.remove(&start) {
+                            this.wiki.show_code.insert(start);
+                        }
+                        cx.notify()
+                    })),
+            );
+        }
+        let prose = nearby(&page.body, block);
+        if !prose.is_empty() {
+            let comparison = format!(
+                "Текст:\n{}\n\nСхема {}:\n{}",
+                prose.join("\n\n"),
+                block.kind.label(),
+                code
+            );
+            head = head.child(
+                Button::new(eid(format!("compare-{start}")))
+                    .small()
+                    .ghost()
+                    .label("Сверить с текстом")
+                    .tooltip("Локальная сверка схемы с соседними абзацами")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.request_wiki_advice(false, comparison.clone(), cx)
+                    })),
+            );
+        }
+        let code_for_review = code.to_owned();
+        head = head
+            .child(
+                Button::new(eid(format!("advice-{start}")))
+                    .small()
+                    .ghost()
+                    .label("Проверить")
+                    .tooltip("Аналитик схем · только локальная модель")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.request_wiki_advice(true, code_for_review.clone(), cx)
+                    })),
+            )
+            .child(
+                Button::new(eid(format!("edit-diagram-{start}")))
+                    .small()
+                    .outline()
+                    .label(match block.kind {
+                        Kind::Bpmn => "Изменить процесс",
+                        Kind::Draw => "Открыть в draw.io",
+                        Kind::Sketch => "Открыть в Excalidraw",
+                        Kind::Swagger => "Открыть Swagger",
+                        _ => "Изменить схему",
+                    })
+                    .on_click(cx.listener(move |this, _, win, cx| {
+                        if this.wiki.editor.is_some() {
+                            this.start_diagram(target.clone(), win, cx)
+                        } else {
+                            this.wiki.code_target = Some((id.clone(), version, pos));
+                            this.navigate(format!("{ROOT}:edit:{id}"), cx)
+                        }
+                    })),
+            );
+        let mut card = v_flex()
+            .w_full()
+            .min_w_0()
+            .gap(px(12.))
+            .p(px(14.))
+            .rounded_lg()
+            .border_1()
+            .border_color(c(pal::BORDER))
+            .child(head);
+        if let Some(d) = data.filter(|_| !source) {
+            card = card.child(self.graph_view(&d, start, cx));
+        } else {
+            if !source {
+                card = card.child(text(
+                    "Для этой схемы нет упрощённого просмотра. Проверьте формат и связи узлов.",
+                    13.,
+                    pal::MUTED,
+                ));
+                return card.into_any_element();
+            }
+            card = card.child(
+                div()
+                    .id(eid(format!("raw-{start}")))
+                    .max_h(px(260.))
+                    .overflow_scroll()
+                    .child(text(code, 14., pal::TEXT).font_family("monospace")),
+            );
+        }
+        card.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Diagram, Kind, blocks, insertion};
+    #[test]
+    fn all_starters_roundtrip_as_editable_blocks() {
+        for kind in Kind::ALL {
+            let original = "---\ntags: [план]\n---\n# Карта\n";
+            let (insert, range) = insertion(original, original.len(), kind).unwrap();
+            let body = format!("{original}{insert}Текст после");
+            let found = blocks(&body);
+            assert_eq!(found.len(), 1);
+            assert_eq!(found[0].kind, kind);
+            assert_eq!(found[0].code, range);
+            assert_eq!(&body[range], kind.template());
+            assert!(Diagram::parse(kind, kind.template()).is_some());
+            assert!(body[found[0].range.end..].contains("Текст после"));
+            assert!(insertion(original, 1, kind).is_none());
+        }
+    }
+    #[test]
+    fn flow_branches_keep_labels_and_cycles() {
+        let d = Diagram::parse(
+            Kind::Mermaid,
+            "flowchart LR\nA[Проверка] -->|Да| B[Готово]\nA -->|Нет| A",
+        )
+        .unwrap();
+        assert_eq!(d.title("A"), Some("Проверка"));
+        assert_eq!(d.links.len(), 2);
+        assert_eq!(d.links[1].2, "Нет");
+    }
+    #[test]
+    fn comparison_only_includes_adjacent_text() {
+        let body = "---\ntags: [проект]\n---\nДальше\n\nДо\n~~~mermaid\nflowchart LR\nА-->Б\n~~~\nПосле\n\nДальше";
+        assert_eq!(super::nearby(body, &blocks(body)[0]), ["До", "После"]);
+    }
+    #[test]
+    fn unsupported_sources_stay_as_code() {
+        assert!(Diagram::parse(Kind::Bpmn, "<bad").is_none());
+        assert!(Diagram::parse(Kind::Draw, "<mxfile><diagram>?</diagram></mxfile>").is_none());
+        assert!(Diagram::parse(Kind::Mermaid, "sequenceDiagram\nA->>B: Кто?").is_none());
+        assert!(
+            Diagram::parse(Kind::Sketch, r#"{"elements":[{"type":"image","id":"a"}]}"#).is_none()
+        );
+        assert!(blocks("```md\n~~~mermaid\nflowchart LR\n~~~\n```").is_empty());
+    }
+}

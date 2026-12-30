@@ -36,6 +36,13 @@ pub(super) fn navigation(doc: &dsl::Document) -> Option<&dsl::Component> {
         .find(|c| c.style == "calendar-nav" && c.actions.len() >= 3 && c.kind == "button")
 }
 
+// Use the same source colours in hour and month cells. A project can override
+// the edge without losing the source contrast of the text and background.
+fn event_palette(event: &dsl::Component) -> (u32, u32, u32) {
+    let (fill, ink, edge) = super::planner::colors(&event.role);
+    (fill, ink, super::planner::color_sample(&event.badge).unwrap_or(edge))
+}
+
 impl Desk {
     fn calendar_icon(
         &self,
@@ -340,7 +347,7 @@ impl Desk {
                 .child(text(
                     &grid.columns[i],
                     12.,
-                    if i > 4 { pal::WARN } else { pal::MUTED },
+                    if today { pal::ACCENT } else { pal::MUTED },
                 ))
                 .child(
                     div()
@@ -435,21 +442,18 @@ impl Desk {
                         }));
                 }
                 for (j, event) in slot.children.iter().enumerate() {
+                    let (fill, ink, edge) = event_palette(event);
                     let mut block = v_flex()
                         .id(eid(format!("{key}.e{j}")))
                         .min_w(px(0.))
                         .py(px(3.))
                         .px(px(6.))
                         .rounded(px(5.))
-                        .bg(c(pal::ACCENT_BG))
+                        .bg(c(fill))
                         .border_l_2()
-                        .border_color(c(pal::ACCENT))
-                        .child(text(&event.text, 11., pal::ACCENT).truncate())
-                        .child(
-                            text(&event.title, 13., pal::TEXT)
-                                .font_weight(FontWeight::MEDIUM)
-                                .truncate(),
-                        );
+                        .border_color(rgb(edge))
+                        .child(text(&event.title, 13., ink).font_weight(FontWeight::SEMIBOLD).truncate())
+                        .child(text(&event.text, 12., ink).truncate());
                     if let Some(action) = event.actions.first().cloned() {
                         let hint = format!("{} · {}", event.text, event.title);
                         block = block
@@ -528,10 +532,10 @@ impl Desk {
             table = table.child(self.button(a, format!("{path}.month"), true, cx));
         }
         let mut headings = h_flex().w_full().py(px(6.));
-        for (i, col) in grid.columns.iter().enumerate() {
+        for col in &grid.columns {
             headings = headings.child(
                 div().flex_1().text_center().child(
-                    text(col, 12., if i > 4 { pal::WARN } else { pal::MUTED })
+                    text(col, 12., pal::MUTED)
                         .font_weight(FontWeight::MEDIUM),
                 ),
             );
@@ -620,9 +624,10 @@ impl Desk {
                         );
                     }
                     for (j, event) in day.children.iter().enumerate() {
-                        let (fill, ink, _) = super::planner::colors(&event.role);
+                        let (fill, ink, edge) = event_palette(event);
                         let mut block = v_flex()
                             .id(eid(format!("{key}.e{j}")))
+                            .border_l_2().border_color(rgb(edge))
                             .mx(px(3.))
                             .mb(px(4.))
                             .px(px(5.))
@@ -631,11 +636,11 @@ impl Desk {
                             .rounded(px(5.))
                             .min_w(px(0.))
                             .child(
-                                text(&event.text, 11., ink)
-                                    .font_weight(FontWeight::MEDIUM)
+                                text(&event.title, 12., ink)
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .truncate(),
                             )
-                            .child(text(&event.title, 12., pal::TEXT).truncate());
+                            .child(text(&event.text, 11., ink).truncate());
                         if let Some(action) = event.actions.first().cloned() {
                             let name = format!("{} · {}", event.text, event.title);
                             let item = event.clone();
@@ -645,7 +650,7 @@ impl Desk {
                                 .hover(|d| d.bg(c(pal::SURFACE)))
                                 .tooltip(move |win, cx| Tooltip::new(name.clone()).build(win, cx))
                                 .on_click(cx.listener(move |this, _, win, cx| {
-                                    if action.target.starts_with("calendar:event~") && !mini {
+                                    if action.target.starts_with("calendar:event~") && !mini && item.style!="project-meeting" {
                                         this.select_meeting(item.clone(), date.clone(), cx)
                                     } else {
                                         this.run(action.clone(), HashMap::new(), false, win, cx)
@@ -679,6 +684,17 @@ impl Desk {
 #[cfg(test)]
 mod tests {
     use super::{columns, dsl, px, year_columns};
+
+    #[test]
+    fn hour_and_month_cells_retain_source_and_project() {
+        let mut event = dsl::Component { role: "ews:work".into(), ..Default::default() };
+        let (bg, fg, edge) = super::event_palette(&event);
+        assert_ne!((bg, fg, edge), super::planner::colors(""));
+        event.badge = "#bc21f2".into();
+        assert_eq!(super::event_palette(&event), (bg, fg, 0xbc21f2));
+        event.badge = "not-a-color".into();
+        assert_eq!(super::event_palette(&event), (bg, fg, edge));
+    }
 
     #[test]
     fn old_server_days_are_cells_even_without_a_type_or_an_action() {

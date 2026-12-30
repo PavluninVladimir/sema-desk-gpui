@@ -54,7 +54,7 @@ fn open_file(path: &Path) -> anyhow::Result<(String, File, u64)> {
 
 impl Desk {
     pub(super) fn chat_controls(&self, doc: &dsl::Document, cx: &mut Context<Self>) -> AnyElement {
-        let mut row = h_flex().flex_wrap().gap(px(8.)).min_w_0();
+        let mut row = h_flex().flex_wrap().items_center().gap(px(8.)).min_w_0().max_w_full();
         for (index, select) in doc.header_selects.iter().enumerate() {
             let mut select = select.clone();
             if select.label.is_empty() {
@@ -87,6 +87,7 @@ impl Desk {
                 .accessibility_label("Ещё действия")
                 .disabled(self.busy)
                 .dropdown_menu_with_anchor(Anchor::TopRight, move |mut menu, _, _| {
+                    menu = menu.max_w(px(360.)).max_h(px(320.)).scrollable(true);
                     for action in &actions {
                         let owner = owner.clone();
                         let screen = screen.clone();

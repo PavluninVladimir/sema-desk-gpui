@@ -52,6 +52,11 @@ pub(in crate::view) fn event_menu(
     let desk = cx.weak_entity();
     let group = item.subtitle == "series";
     let delete = delete_menu_action(item, &id).cloned();
+    let project = item
+        .props
+        .iter()
+        .find(|p| p.label == "Проект")
+        .map(|p| p.value.clone());
     block
         .context_menu(move |mut menu, _, cx| {
             let Some(entity) = desk.upgrade() else {
@@ -72,6 +77,21 @@ pub(in crate::view) fn event_menu(
                         .find(|a| a.target.starts_with("calendar:colors~"))
                 })
                 .cloned();
+            if let Some(label) = &project {
+                let owner = desk.clone();
+                let screen = format!("calendar:links~{id}");
+                menu = menu.item(
+                    PopupMenuItem::new(format!("Проект и задачи · {label}")).on_click(
+                        move |_, _, cx| {
+                            let _ = owner.update(cx, |d, cx| {
+                                if !d.busy && d.pending.is_none() {
+                                    d.navigate(screen.clone(), cx)
+                                }
+                            });
+                        },
+                    ),
+                );
+            }
             if let Some(action) = delete.clone() {
                 let owner = desk.clone();
                 let version = stamp.clone();
@@ -181,6 +201,7 @@ pub(super) struct MeetingDrag {
     title: String,
     stamp: String,
     day: String,
+    deadlines: bool,
     series: bool,
     notify: bool,
     start: i32,
@@ -216,6 +237,7 @@ impl MeetingDrag {
             title: e.title.clone(),
             stamp: e.id.clone(),
             day: day.into(),
+            deadlines: e.fields.iter().any(|f| f.name.starts_with("shift_")),
             series: e.level == "series",
             notify: e.meta == "notify",
             start,
@@ -258,6 +280,7 @@ impl MeetingDrag {
         let Some(series) = self.scope(day, a, b) else {
             return;
         };
+        let choose_tasks = self.deadlines && day != self.day;
         let message = format!("Изменить время встречи «{}»?", self.title);
         let mut detail = format!(
             "Было    {}   {}–{}\nСтанет   {}   {}–{}",
@@ -274,10 +297,17 @@ impl MeetingDrag {
         if self.notify {
             detail.push_str("\nУчастники получат уведомление об изменении.")
         }
+        if choose_tasks {
+            detail.push_str("\nДалее выберите сроки связанных задач.");
+        }
         let answers: &'static [&'static str] = if series {
             &["Отмена", "Только эту встречу", "Всю серию"]
         } else {
-            &["Отмена", "Изменить встречу"]
+            if choose_tasks {
+                &["Отмена", "Выбрать задачи"]
+            } else {
+                &["Отмена", "Изменить встречу"]
+            }
         };
         let weak = cx.weak_entity();
         let target = self.target.clone();
@@ -299,6 +329,10 @@ impl MeetingDrag {
                 };
                 let _ = weak.update(cx, |desk, cx| {
                     if desk.busy {
+                        return;
+                    }
+                    if choose_tasks {
+                        desk.navigate(format!("calendar:shift~{target}~{stamp}~{start}~{end}"), cx);
                         return;
                     }
                     let params = HashMap::from([

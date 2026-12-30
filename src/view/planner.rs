@@ -56,14 +56,14 @@ pub(super) fn colors(source: &str) -> (u32, u32, u32) {
     }
 }
 #[derive(Debug, PartialEq)]
-struct Slot {
-    index: usize,
-    start: i32,
-    stop: i32,
-    lane: usize,
-    lanes: usize,
+pub(super) struct Slot {
+    pub(super) index: usize,
+    pub(super) start: i32,
+    pub(super) stop: i32,
+    pub(super) lane: usize,
+    pub(super) lanes: usize,
 }
-fn layout(rows: &[dsl::Component]) -> Vec<Slot> {
+pub(super) fn layout(rows: &[dsl::Component]) -> Vec<Slot> {
     let mut slots: Vec<_> = rows
         .iter()
         .enumerate()
@@ -994,7 +994,13 @@ impl Desk {
                 px(0.)
             };
         let detail = self.schedule_state.has_details();
-        let side = detail || (available >= px(850.) && !self.full_agenda);
+        // При двух встречах в одном часу у каждой должна остаться читаемая подпись.
+        let min_width = if grid.style == "calendar-hours" && grid.children.len() >= 5 {
+            1100.
+        } else {
+            850.
+        };
+        let side = detail || (available >= px(min_width) && !self.full_agenda);
         let mut main = v_flex().flex_1().min_w(px(0.)).h_full().bg(c(pal::CARD));
         if let Some(origin) = self.agenda.origin.clone() {
             main = main.child(
