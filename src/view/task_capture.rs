@@ -12,7 +12,31 @@ pub(super) struct Capture {
     error: Option<String>,
     saving: bool,
 }
-pub(super) struct Draft(String, Preview);
+pub(super) struct Draft(String, Preview, Option<String>);
+
+impl Capture {
+    pub(super) fn unsaved_text(&self, cx: &App) -> Option<String> {
+        let text = self.input.read(cx).value().to_string();
+        (!text.is_empty()).then_some(text)
+    }
+}
+impl Draft {
+    pub(super) fn linked(target: String, title: String, project: String, details: String) -> Self {
+        Self(
+            target,
+            Preview {
+                title,
+                project,
+                ..Default::default()
+            },
+            Some(details),
+        )
+    }
+
+    pub(super) fn unsaved_title(&self) -> String {
+        self.1.title.clone()
+    }
+}
 
 pub(super) fn available(screen: &str) -> bool {
     let base = screen.split('@').next().unwrap_or_default();
@@ -32,7 +56,7 @@ pub(super) fn add(a: &dsl::Action) -> bool {
         && a.label == "Добавить задачу"
 }
 pub(super) fn prepare(draft: &mut Option<Draft>, screen: &str, doc: &mut dsl::Document) {
-    let Some(Draft(target, preview)) = draft.take() else {
+    let Some(Draft(target, preview, details)) = draft.take() else {
         return;
     };
     if screen != target {
@@ -42,16 +66,21 @@ pub(super) fn prepare(draft: &mut Option<Draft>, screen: &str, doc: &mut dsl::Do
         return;
     };
     for f in &mut form.fields {
+        if details.is_some() && !matches!(f.name.as_str(), "title" | "project" | "details") {
+            continue;
+        }
         match f.name.as_str() {
             "title" => f.value = preview.title.clone(),
             "details" => {
-                f.value = preview
-                    .tags
-                    .iter()
-                    .flatten()
-                    .map(|t| format!("#{t}"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
+                f.value = details.clone().unwrap_or_else(|| {
+                    preview
+                        .tags
+                        .iter()
+                        .flatten()
+                        .map(|t| format!("#{t}"))
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                })
             }
             "due" => f.value = preview.due.clone(),
             "signal_time" => f.value = preview.time.clone(),
@@ -302,7 +331,7 @@ impl Desk {
                     .on_click(cx.listener(|d, _, _, cx| {
                         let Some(q) = d.capture.take() else { return };
                         if let Some(p) = q.preview {
-                            d.capture_draft = Some(Draft(q.original.clone(), p))
+                            d.capture_draft = Some(Draft(q.original.clone(), p, None))
                         }
                         d.navigate(q.original, cx);
                     })),
@@ -390,6 +419,7 @@ mod tests {
                 tags: Some(vec!["релиз".into()]),
                 ..Default::default()
             },
+            None,
         ));
         prepare(&mut draft, target, &mut doc);
         assert!(draft.is_none());

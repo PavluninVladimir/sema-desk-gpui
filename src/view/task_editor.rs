@@ -364,6 +364,15 @@ impl Desk {
                 .min_w_0()
                 .truncate(),
             );
+        if let Some(task) = doc.screen.strip_prefix("tasks:personal~edit:").and_then(|path| path.split(['@', '~']).next())
+            .filter(|id| id.starts_with("openspec-"))
+        {
+            let task = task.to_owned();
+            head = head.child(Button::new("task-linked-openspec").ghost().label("Замысел")
+                .on_click(cx.listener(move |desk, _, _, cx| {
+                    desk.open_openspec_for_task(task.clone(), cx);
+                })));
+        }
         let mut items: Vec<_> = doc
             .components
             .iter()

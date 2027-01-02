@@ -182,6 +182,8 @@ impl Connection {
             token: token.to_owned(),
             agent: ureq::Agent::from(conf.build()),
             tz: source.tz.clone(),
+            profile_peer: "local".into(),
+            secret_scope: None,
         };
         Self::identify(source, target)
     }

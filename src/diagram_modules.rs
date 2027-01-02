@@ -24,7 +24,7 @@ macro_rules! modules {
 modules! {
     Mermaid: "Mermaid", &["mermaid"], Launch::Text, "flowchart LR\n    A[Начало] --> B[Действие] --> C[Конец]";
     Bpmn: "BPMN 2.0", &["bpmn"], Launch::Local("bpmn/index.html"), include_str!("diagram_modules/bpmn.txt");
-    Draw: "draw.io", &["drawio","draw.io"], Launch::Draw, include_str!("diagram_modules/drawio.txt");
+    Draw: "Схема Сёмы", &["sema","drawio","draw.io"], Launch::Draw, r#"{"version":1,"id":"template","blocks":[],"links":[]}"#;
     Sketch: "Excalidraw", &["excalidraw"], Launch::Local("index.html"), include_str!("diagram_modules/excalidraw.txt");
     Swagger: "Swagger", &["swagger","openapi"], Launch::Local("swagger/index.html"), r#"{
   "openapi": "3.0.3",

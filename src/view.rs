@@ -17,6 +17,10 @@ mod attachments;
 mod chat;
 mod files_search;
 mod memory_graph;
+mod code;
+mod openspec;
+pub(crate) mod local_waiting;
+mod project_fields;
 mod assistance;
 mod calendar;
 mod planner;
@@ -25,6 +29,10 @@ mod task_list;
 mod task_editor;
 mod task_capture;
 mod workspace_tabs;
+mod local_secrets;
+mod project_secret_editor;
+mod profile_navigation;
+mod pi_catalog;
 mod work_board;
 mod calendar_sidebar;
 mod calendar_sync;
@@ -52,7 +60,7 @@ mod selection;
 mod mark_read;
 mod dock;
 mod workspace;
-pub use workspace::{Workspace, current_data, select_space};
+pub use workspace::{open_menu_waiting, Workspace, current_data, quit, select_space};
 use crate::api::{ActionRequest, Client, Fetched};
 use crate::dsl;
 use crate::link::{Endpoint, Link};
@@ -181,6 +189,7 @@ enum Phase {
 }
 
 enum Pending {
+    McpProjectPassword { root: std::path::PathBuf, scope: crate::api::LocalSecrets, title: String },
     Confirm { action: dsl::Action, params: HashMap<String, String> },
     Prompt { action: dsl::Action, params: HashMap<String, String>, input: Entity<InputState> },
 }
@@ -196,6 +205,9 @@ fn confirmed_screen_change<'a>(
 }
 
 pub struct Desk {
+    code: code::Code,
+    openspec: openspec::OpenSpec,
+    pending_waiting: Option<u16>,
     profile: Profile,
     visible: Rc<Cell<bool>>,
     recovery: Option<Entity<InputState>>,
@@ -210,6 +222,7 @@ pub struct Desk {
     request_generation: u64,
     memory_load_on_show: Option<String>,
     draft_notice: Option<String>,
+    profile_drafts: Vec<String>,
     screen: String,
     filter: String,
     busy: bool,
@@ -220,6 +233,7 @@ pub struct Desk {
     sections: HashMap<String, bool>,
     /// Формы, у которых показаны редкие поля («Ещё N полей»).
     more: HashSet<String>,
+    extras: Option<Vec<project_fields::Row>>,
     inputs: HashMap<String, Entity<InputState>>,
     areas: HashMap<String, Entity<TextareaState>>,
     letter: Option<letter::Letter>,
@@ -283,10 +297,13 @@ pub struct Desk {
     watching: bool,
     /// Связь со встроенным Сёмой в этом запуске — подпись внизу меню.
     link_label: String,
+    local_secrets_panel: Option<local_secrets::Panel>,
+    project_secret_display: project_secret_editor::Display,
     centre: Option<Entity<Desk>>,
     centre_open: bool,
     centre_requested: bool,
     centre_focus: FocusHandle,
+    space_panel: bool,
     centre_search: Option<Entity<InputState>>,
     centre_term: String,
 }
@@ -556,6 +573,7 @@ impl Desk {
             request_generation: 0,
             memory_load_on_show: None,
             draft_notice: None,
+            profile_drafts: Vec::new(),
             screen: String::new(),
             filter: String::new(),
             busy: false,
@@ -564,6 +582,7 @@ impl Desk {
             pending: None,
             sections: HashMap::new(),
             more: HashSet::new(),
+            extras: None,
             inputs: HashMap::new(),
             areas: HashMap::new(),
             letter: None,
@@ -618,10 +637,16 @@ impl Desk {
             update_failed: None,
             watching: false,
             link_label: String::new(),
+            local_secrets_panel: None,
+            project_secret_display: Default::default(),
             centre: None,
+            code: code::Code::from_space(&dir),
+            openspec: openspec::OpenSpec::default(),
+            pending_waiting: None,
             centre_open: false,
             centre_requested: false,
             centre_focus: cx.focus_handle(),
+            space_panel: false,
             centre_search: None,
             centre_term: String::new(),
         }
@@ -643,7 +668,8 @@ impl Desk {
                 self.phase = Phase::Ready;
                 // SEMA_DESK_SCREEN — открыть при запуске экран по адресу
                 // (для разработки и проверок), иначе — тот, что выберет Сёма.
-                let first = std::env::var("SEMA_DESK_SCREEN").unwrap_or_default();
+                let first = self.waiting_start_screen(cx)
+                    .unwrap_or_else(|| std::env::var("SEMA_DESK_SCREEN").unwrap_or_default());
                 self.navigate(first, cx);
                 if let Some(note) = note { self.info = Some(note); }
                 if let Some(updater) = cx.try_global::<UpdateHandle>().map(|h| h.0.clone()) {
@@ -774,10 +800,12 @@ impl Desk {
     // ── переходы и действия ────────────────────────────────────────────
 
     fn forget_screen_state(&mut self) {
+        self.project_secret_display.clear();
+        self.project_secret_display.note_hidden = false;
         self.wiki = Default::default();
         self.proposed_invitation=None;
         self.assist.clear();
-        self.inputs.clear();
+        self.inputs.clear(); self.extras = None;
         self.areas.clear();
         self.letter=None;self.signatures=None;
         self.more.retain(|key|!key.starts_with("mail-editor/") && !key.starts_with("mail-parts-"));
@@ -791,6 +819,139 @@ impl Desk {
         self.info = None;
         self.draft_notice = None;
         self.etag = None;
+    }
+
+    fn observe_profile(&mut self, peer: &str, cx: &mut Context<Self>) {
+        if self.client.as_ref().is_some_and(|client| client.profile_peer() != peer) {
+            self.reset_profile(&crate::api::ProfileReset(peer.into()).into(), cx);
+        }
+    }
+
+    fn preserve_profile_input(&mut self, cx: &App) {
+        fn collect(desk: &Desk, comps: &[dsl::Component], path: &str, values: &mut Vec<String>, cx: &App) {
+            for (i, comp) in comps.iter().enumerate() {
+                let path = format!("{path}.{i}");
+                if comp.kind == "form" {
+                    let form = form_key(comp, &path);
+                    for field in &comp.fields {
+                        if matches!(field.kind.as_str(), "secure" | "secure_multiline") { continue; }
+                        let key = Desk::field_key(&form, &field.name);
+                        let value = if form == "mail-editor" && field.name == "body" {
+                            desk.letter.as_ref().map(|letter| letter.values(cx).0)
+                        } else {
+                            desk.inputs.get(&key).map(|input| input.read(cx).value().to_string())
+                                .or_else(|| desk.areas.get(&key).map(|input| input.read(cx).value().to_string()))
+                        };
+                        if let Some(value) = value.filter(|value| !value.is_empty() && *value != field.value) {
+                            values.push(format!("{}
+{}", field.label, value));
+                        }
+                    }
+                }
+                collect(desk, &comp.children, &path, values, cx);
+            }
+        }
+        let mut values = Vec::new();
+        if let Some(doc) = &self.doc {
+            collect(self, &doc.components, "c", &mut values, cx);
+        }
+        for input in [&self.composer, &self.quick_input].into_iter().flatten() {
+            let value = input.read(cx).value().to_string();
+            if !value.is_empty() { values.push(value); }
+        }
+        if let Some(text) = self.capture.as_ref().and_then(|capture| capture.unsaved_text(cx)) {
+            values.push(text);
+        }
+        if let Some(text) = self.capture_draft.as_ref().map(|draft| draft.unsaved_title()) {
+            values.push(text);
+        }
+        if let Some(text) = self.preserve_profile_wiki(cx) {
+            values.push(text);
+        }
+        if !values.is_empty() {
+            self.profile_drafts.push(values.join("
+
+"));
+        }
+    }
+
+    fn reset_profile(&mut self, error: &anyhow::Error, cx: &mut Context<Self>) -> bool {
+        self.reset_profile_at(error, None, cx)
+    }
+
+    fn reset_profile_at(&mut self, error: &anyhow::Error, destination: Option<&str>, cx: &mut Context<Self>) -> bool {
+        let Some(reset) = error.downcast_ref::<crate::api::ProfileReset>() else {
+            return false;
+        };
+        if self.client.as_ref().is_some_and(|client| client.secret_scope().is_some()) {
+            self.forget_screen_state();
+            self.doc = None;
+            self.busy = false;
+            self.error = Some("Профиль изменился. Откройте локальное хранилище заново.".into());
+            cx.notify();
+            return true;
+        }
+        self.local_secrets_panel = None;
+        // Даже если сервер отключился во время первого перехода из Вики, открываем
+        // местную память и не оставляем в окне документ предыдущего профиля.
+        let destination = destination.unwrap_or(&self.screen);
+        let memory = destination.split([':', '~', '@']).next() == Some("memory");
+        let notifications = destination == local_waiting::SCREEN;
+        self.preserve_profile_input(cx);
+        let Some(client) = self.client.as_mut() else { return false };
+        client.set_profile_peer(&reset.0);
+        self.forget_screen_state();
+        self.doc = None;
+        self.mail_html = Default::default();
+        self.history = Default::default();
+        self.sender = Default::default();
+        self.agenda = Default::default();
+        self.centre = None;
+        self.centre_open = false;
+        self.centre_requested = false;
+        self.memory_load_on_show = None;
+        self.read_request = None;
+        self.marking_read.clear();
+        self.expanded_threads.clear();
+        self.mail_return = Default::default();
+        self.mail_query.clear();
+        self.mail_search = None;
+        self.wiki_query.clear();
+        self.wiki_search = None;
+        self.wiki_return = None;
+        self.files_search = Default::default();
+        self.schedule_state = Default::default();
+        self.replies.clear();
+        self.today = Default::default();
+        self.mail_filter = reader::Filter::All;
+        self.invitation_tab = None;
+        self.hidden_calendars.clear();
+        self.closed_mailboxes.clear();
+        self.full_agenda = false;
+        if !self.space_panel && !self.dock.embedded {
+            self.alerts.reset_profile();
+        }
+        self.capture = None;
+        self.capture_draft = None;
+        self.calendar_menu = None;
+        self.quick_pending = None;
+        self.quick_input = None;
+        self.sections.clear();
+        self.screen.clear();
+        self.filter.clear();
+        #[cfg(target_os = "macos")]
+        html_letter::hide(cx);
+        let screen = if self.space_panel {
+            "settings:agents~space-profile"
+        } else if memory {
+            "memory"
+        } else if notifications {
+            local_waiting::SCREEN
+        } else {
+            ""
+        };
+        self.load(screen.into(), cx);
+        true
     }
 
     fn can_preview_mail(&self) -> bool {
@@ -815,7 +976,9 @@ impl Desk {
         cx: &mut Context<Self>,
     ) {
         let Some(client) = self.client.clone() else { return };
-        let memory = self.doc.as_ref().is_some_and(|doc| doc.active_panel == "memory");
+        self.close_local_secrets(cx);
+        let memory = client.profile_peer() == "local"
+            && self.doc.as_ref().is_some_and(|doc| doc.active_panel == "memory");
         if self.centre.is_none() {
             let input = cx.new(|cx| InputState::new(window, cx).placeholder("Поиск по настройкам"));
             let child = cx.new(|cx| {
@@ -887,7 +1050,8 @@ impl Desk {
                     target.update(cx, |desk, cx| desk.navigate("settings".into(), cx));
                 })));
         }
-        if self.doc.as_ref().is_some_and(|doc| doc.active_panel == "memory")
+        if self.client.as_ref().is_some_and(|client| client.profile_peer() == "local")
+            && self.doc.as_ref().is_some_and(|doc| doc.active_panel == "memory")
             && !in_catalog && !child.screen.starts_with("settings:memory")
         {
             let target = panel.clone();
@@ -962,6 +1126,25 @@ impl Desk {
     }
 
     fn navigate(&mut self, screen: String, cx: &mut Context<Self>) {
+        if !self.can_navigate(&screen) {
+            if self.client.as_ref().and_then(Client::secret_scope).is_none() {
+                if screen.starts_with("settings:") && !self.busy {
+                    self.error = None;
+                    self.load("settings".into(), cx);
+                    return;
+                }
+                self.error = Some("Управление профилем передано на сервер. Откройте настройки сервера в браузере.".into());
+                cx.notify();
+            }
+            return;
+        }
+        self.close_local_secrets(cx);
+        if screen == openspec::ALL {
+            self.open_openspec(true, cx);
+            return;
+        }
+        self.openspec.open = false;
+        self.code.open = false;
         if self.wiki_before_navigation(&screen,cx) {return;}
         if !screen.starts_with("tasks:personal~wiki:new"){self.wiki.new_canvas=None;}
         if self.start_letter(&screen,cx){return;}
@@ -1010,6 +1193,10 @@ impl Desk {
 
     fn load(&mut self, screen: String, cx: &mut Context<Self>) {
         let Some(client) = self.client.clone() else { return };
+        self.project_secret_display.clear();
+        if self.screen != screen && self.screen.starts_with("tasks:personal~hub:secrets:edit:") {
+            self.project_secret_display.note_hidden = true;
+        }
         self.request_generation += 1;
         let generation = self.request_generation;
         self.busy = true;
@@ -1021,6 +1208,8 @@ impl Desk {
         cx.spawn(async move |this, cx| {
             let res = task.await;
             let _ = this.update(cx, |this, cx| {
+                if this.request_generation == generation
+                    && res.as_ref().is_err_and(|e| this.reset_profile_at(e, Some(&screen), cx)) { return; }
                 if this.request_generation != generation { return; }
                 this.busy = false;
                 let memory = screen.split([':', '~', '@']).next() == Some("memory")
@@ -1051,7 +1240,12 @@ impl Desk {
                     Ok(Fetched::Same) => {}
                     Err(e) => {
                         this.wiki.cancel_process_transition();
-                        this.error = Some(format!("{e:#}"));
+                        this.error = Some(if this.doc.is_none()
+                            && matches!(this.client.as_ref().and_then(Client::secret_scope), Some(crate::api::LocalSecrets::Project(_))) {
+                            "Не удалось открыть проект с этим ID на этом Mac. Привязка доступна только для соответствующего локального проекта.".into()
+                        } else {
+                            format!("{e:#}")
+                        });
                     }
                 }
                 cx.notify();
@@ -1062,6 +1256,16 @@ impl Desk {
 
     fn apply(&mut self, mut doc: dsl::Document, asked: String) {
         let built = if doc.screen.is_empty() { asked } else { doc.screen.clone() };
+        if self.space_panel {
+            doc.panel.clear();
+            doc.components.retain(|c| c.kind!="crumb" || c.actions.iter().any(|a|a.target.starts_with("settings:agents")));
+            if built=="settings:models~control" {
+                doc.subtabs.clear();
+                doc.tabs.clear();
+                doc.heading="Вызов моделей".into();
+                doc.components.retain(|c|c.id=="model-control");
+            }
+        }
         self.files_search.visit(if doc.active == files_search::SCREEN { &built } else { "" });
         if std::env::var("SEMA_DESK_DEBUG").is_ok() {
             eprintln!("экран: спросил {built:?}, active {:?}, screen {:?}", doc.active, doc.screen);
@@ -1080,10 +1284,11 @@ impl Desk {
         task_capture::prepare(&mut self.capture_draft,&built,&mut doc);
         task_editor::prepare_text_fields(&mut doc);
         if built != self.screen {
+            self.project_secret_display.note_hidden = false;
             self.capture=None;
             self.wiki.leave_page();
             self.assist.clear();
-            self.inputs.clear();
+            self.inputs.clear(); self.extras = None;
             self.areas.clear();
             self.letter=None;self.signatures=None;
             self.more.retain(|key|!key.starts_with("mail-editor/") && !key.starts_with("mail-parts-"));
@@ -1121,7 +1326,20 @@ impl Desk {
                 Ok(job) => job,
                 Err(_) => break,
             };
-            let Some((client, screen, filter, query, etag, generation)) = job else { continue };
+            let Some((client, screen, filter, query, etag, generation)) = job else {
+                // Проверяем профиль и в редакторах, когда обычный опрос экрана приостановлен.
+                let Ok(Some((client, generation))) = this.read_with(cx, |d, _| {
+                    (d.visible.get() && !d.space_panel && matches!(d.phase, Phase::Ready))
+                        .then(|| d.client.clone().map(|client| (client, d.request_generation)))
+                        .flatten()
+                }) else { continue };
+                if let Ok(peer) = cx.background_executor().spawn(async move { client.active_profile_peer() }).await {
+                    let _ = this.update(cx, |d, cx| {
+                        if d.request_generation == generation { d.observe_profile(&peer, cx); }
+                    });
+                }
+                continue;
+            };
             let asked = screen.clone();
             let res = cx
                 .background_executor()
@@ -1133,14 +1351,30 @@ impl Desk {
                     if !this.visible.get() || this.busy || this.pending.is_some() || this.screen != asked || generation != this.request_generation {
                         return;
                     }
+                    if res.as_ref().is_err_and(|e| this.reset_profile(e, cx)) { return; }
                     this.refresh_day(cx);
-                    if res.is_err() && (asked.starts_with("tasks:personal~hub:incoming:")
+                    if res.is_err() && asked == "memory"
+                        && this.client.as_ref().is_some_and(|client| client.profile_peer() != "local") {
+                        if let Some(doc) = this.doc.as_mut() {
+                            let doc = Arc::make_mut(doc);
+                            doc.components.clear();
+                            doc.filters.clear();
+                        }
+                        this.etag = None;
+                        this.error = Some("Не удалось проверить доступ к памяти на сервере.".into());
+                        cx.notify();
+                    } else if res.is_err() && (asked.starts_with("tasks:personal~hub:incoming:")
                         || asked.starts_with("tasks:personal~hub:shared")) {
                         this.doc = None;
                         this.etag = None;
                         this.error = Some("Источник недоступен. Не удалось проверить доступ.".into());
                         cx.notify();
                     } else if let Ok(Fetched::Changed(doc, tag)) = res {
+                        if asked == "memory"
+                            && this.error.as_deref() == Some("Не удалось проверить доступ к памяти на сервере.")
+                        {
+                            this.error = None;
+                        }
                         this.sync_screen(doc, tag, asked, cx);
                         cx.notify();
                     }
@@ -1339,7 +1573,9 @@ impl Desk {
 
     fn sync_screen(&mut self, mut doc: dsl::Document, tag: Option<String>, asked: String, cx: &mut Context<Self>) {
         self.draft_notice = None;
-        if self.screen == asked && (doc.screen.is_empty() || doc.screen == asked) {
+        if self.client.as_ref().and_then(Client::secret_scope).is_none()
+            && self.screen == asked && (doc.screen.is_empty() || doc.screen == asked)
+        {
             if let Some(old) = &self.doc {
                 let (reset, notice) = crate::draft::sync(&old.components, &mut doc.components, |key| {
                     self.inputs.get(key).map(|input| input.read(cx).value().to_string())
@@ -1371,6 +1607,11 @@ impl Desk {
                 let result = cx.background_executor().spawn(async move {
                     client.screen_query(&screen, &filter, &query, tag.as_deref())
                 }).await;
+                if let Err(error) = &result {
+                    let _ = this.update(cx, |d, cx| {
+                        if d.request_generation == generation { d.reset_profile(error, cx); }
+                    });
+                }
                 if let Ok(Fetched::Changed(doc, tag)) = result {
                     let _ = this.update(cx, |d,cx| {
                         if d.request_generation == generation && d.screen == asked && d.pictures_loading() && !d.busy {
@@ -1404,6 +1645,11 @@ impl Desk {
         cx: &mut Context<Self>,
     ) {
         self.info = None;
+        if self.client.as_ref().and_then(Client::secret_scope)
+            .is_some_and(|scope| !scope.allows_action_on(&self.screen, &a.action, &a.target))
+        {
+            return;
+        }
         if task_capture::available(&self.screen) && task_capture::add(&a) {self.begin_capture(&a,window,cx);return;}
         if !confirmed && !a.confirm.is_empty() {
             self.pending = Some(Pending::Confirm { action: a, params });
@@ -1419,7 +1665,7 @@ impl Desk {
             return;
         }
         match a.action.as_str() {
-            "desk_calendar_delete" => {
+            "desk_calendar_delete" | "desk_wiki_delete" | "space_reset_permissions" | "space_pair_device" | "space_profile_select" | "space_full_profile_enable" | "space_full_profile_disable" | "profile_mail_gmail" => {
                 if confirmed && !a.confirm.is_empty() {
                     let mut params = params;
                     params.insert("confirmed".into(), "true".into());
@@ -1430,6 +1676,8 @@ impl Desk {
             "$mcp_open" if confirmed => self.accept_mcp(a.target, cx),
             "$desk_alerts" | "$push" => self.change_alerts(cx),
             "$close-letter" if self.dock.embedded => {self.dock.closed=true;cx.notify();},
+            crate::api::PROJECT_SECRET_REVEAL | crate::api::PROJECT_SECRET_EDIT_VALUE
+                if confirmed && !a.confirm.is_empty() => self.access_project_secret(a, window, cx),
             "$vault_copy" if confirmed && !a.confirm.is_empty()
                 && self.screen.starts_with("vault@") && a.target.starts_with(&format!("{}:", &self.screen[6..])) => {
                 let Some(client) = self.client.clone() else { return };
@@ -1473,6 +1721,13 @@ impl Desk {
                     });
                 }).detach();
             }
+            "$pi_catalog" if confirmed && !a.confirm.is_empty() && self.screen=="settings" && self.client.as_ref().is_some_and(|c| c.profile_peer()!="local") => {
+                if let Some(data)=pi_catalog::export(){
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(data));
+                    self.info=Some("Список моделей скопирован без ключей. На сервере откройте «Pi и Codex» и вставьте список.".into());
+                }else{self.error=Some("В models.json нет подходящих провайдеров Pi для переноса.".into());}
+                cx.notify();
+            }
             "$goto" => self.navigate(a.target, cx),
             "$open" if a.target.starts_with("/api/") => self.open_in_browser(a.target, cx),
             "$open" => open_path(&a.target),
@@ -1498,6 +1753,10 @@ impl Desk {
             filter: self.filter.clone(),
             params,
         };
+        self.project_secret_display.clear();
+        if self.screen.starts_with("tasks:personal~hub:secrets:edit:") {
+            self.project_secret_display.note_hidden = true;
+        }
         self.request_generation += 1;
         let generation = self.request_generation;
         self.busy = true;
@@ -1511,7 +1770,8 @@ impl Desk {
             else if req.params.get("delivery").is_some_and(|s|s=="local") {"Отметка сохранена только в вашем календаре."}
             else {"Ответ отправлен организатору."}
         });
-        let draft = req.params.keys().any(|k| k.starts_with("_rev.")).then(|| req.params.clone());
+        let protected_project_write = client.secret_scope().is_some() && matches!(req.action.as_str(), "knowledge_project_secret_create" | "knowledge_project_secret_update");
+        let draft = (client.secret_scope().is_none() && req.params.keys().any(|k| k.starts_with("_rev."))).then(|| req.params.clone());
         let files = if matches!(req.action.as_str(), "mail_draft_save" | "mail_draft_send") {
             self.attachments.clone()
         } else { Vec::new() };
@@ -1522,6 +1782,7 @@ impl Desk {
             let res = task.await;
             let _ = this.update(cx, |this, cx| {
                 if this.request_generation != generation { return; }
+                if res.as_ref().is_err_and(|e| this.reset_profile(e, cx)) { return; }
                 this.busy = false;
                 match res {
                     Ok(mut doc) => {
@@ -1540,7 +1801,7 @@ impl Desk {
                                 }
                             }
                         } else {
-                            this.inputs.clear();
+                            this.inputs.clear(); this.extras = None;
                             this.areas.clear();
                             this.letter=None;this.signatures=None;
                             this.more.retain(|key|!key.starts_with("mail-editor/") && !key.starts_with("mail-parts-"));
@@ -1562,6 +1823,9 @@ impl Desk {
                         if let Some(msg) = invitation_notice {this.info=Some(msg.into());}
                         this.refresh_sender(cx);
                         this.await_images(generation, cx);
+                    }
+                    Err(_) if protected_project_write => {
+                        this.error = Some("Не удалось сохранить запись. Проверьте поля и дату. Если запись недавно изменили, откройте её заново.".into());
                     }
                     Err(e) => {
                         let retry = draft.as_ref().and_then(|params| e.downcast_ref::<crate::draft::Conflict>()?.retry(params));
@@ -1655,6 +1919,10 @@ impl Desk {
                     if form=="signature-editor"{desk.init_signatures(comp,window,cx);}
                     if form=="mail-editor"{desk.init_letter(comp,window,cx);}
                     for f in &comp.fields {
+                        if form=="new-project" && f.kind=="project_fields" {
+                            desk.init_extras(&f.value,window,cx);
+                            continue;
+                        }
                         if form=="mail-editor" && matches!(f.name.as_str(),"body"|"format"){continue;}
                         let key = Desk::field_key(&form, &f.name);
                         if f.kind == "date" && (f.value.is_empty() || f.value.parse::<jiff::civil::Date>().is_ok()) {
@@ -1669,6 +1937,10 @@ impl Desk {
                                     desk.inputs.insert(k, e);
                                 }
                             }
+                        } else if f.kind == "secure_multiline" {
+                            desk.areas.entry(key).or_insert_with(|| cx.new(|cx| {
+                                TextareaState::new(window, cx).auto_grow(5, 14)
+                            }));
                         } else if f.kind == "textarea" {
                             if form=="personal-task" && matches!(f.name.as_str(),"title"|"comment"|"checks"|"details") {
                                 desk.areas.entry(key).or_insert_with(|| {
@@ -1730,6 +2002,9 @@ impl Desk {
             let key = Self::field_key(form, &f.name);
             let input = |k: &str| self.inputs.get(k).map(|e| e.read(cx).value().to_string()).unwrap_or_default();
             match f.kind.as_str() {
+                "project_fields" if form=="new-project" => {
+                    if let Some(json) = self.extra_values(cx) { params.insert(f.name.clone(),json); }
+                }
                 "timespan" => {
                     params.insert(format!("{}_from", f.name), input(&format!("{key}_from")));
                     params.insert(format!("{}_to", f.name), input(&format!("{key}_to")));
@@ -1743,6 +2018,11 @@ impl Desk {
                 "toggle" => {
                     let on = matches!(self.values.get(&key).map(String::as_str), Some("true" | "on" | "1"));
                     params.insert(f.name.clone(), on.to_string());
+                }
+                "hidden" => { params.insert(f.name.clone(), f.value.clone()); }
+                "secure_multiline" => {
+                    let value = self.areas.get(&key).map(|a| a.read(cx).value().to_string()).unwrap_or_default();
+                    params.insert(f.name.clone(), value);
                 }
                 "textarea" => {
                     let value = self.areas.get(&key).map(|a| a.read(cx).value().to_string()).unwrap_or_else(|| f.value.clone());
@@ -1814,6 +2094,9 @@ fn dot(color: u32) -> Div {
 
 impl Desk {
     fn button(&self, a: &dsl::Action, id: String, small: bool, cx: &mut Context<Self>) -> AnyElement {
+        if a.action == crate::api::PROJECT_SECRET_REVEAL {
+            return self.project_secret_reveal_button(a, id, cx);
+        }
         let act = a.clone();
         let mut b = Button::new(eid(id)).label(s(if a.label.is_empty() { "Открыть" } else { &a.label }));
         if a.target.starts_with("tasks:personal~manage@") && let Some(color)=planner::color_sample(&a.value) {
@@ -1912,6 +2195,12 @@ impl Desk {
         out: &mut Vec<AnyElement>,
         cx: &mut Context<Self>,
     ) {
+        if !self.can_navigate(&scr.id) {
+            for child in &scr.children {
+                self.nav_item(child, active, depth, out, cx);
+            }
+            return;
+        }
         // Подсветку решает сервер (`active`): пока Сёма не настроен, на
         // любой адрес он отвечает мастером первого запуска, и подсвечивать
         // спрошенный раздел было бы неправдой.
@@ -2188,6 +2477,9 @@ impl Desk {
                 );
                 continue;
             }
+            if !self.can_navigate(&it.id) {
+                continue;
+            }
             if !it.group.is_empty() && it.group != group {
                 group = it.group.clone();
                 items.push(
@@ -2249,12 +2541,18 @@ impl Desk {
     }
 
     fn tabs(&self, list: &[dsl::Filter], active: &str, prefix: &str, filter: bool, cx: &mut Context<Self>) -> AnyElement {
+        let prefix_is_workspace=prefix=="workspace-tab";
         let work_tabs = !filter && (self.screen.starts_with("tasks:personal") || self.screen.starts_with("memory"));
         let calendar = prefix == "tab" && list.iter().any(|t| t.id.starts_with("calendar:month"));
         let mut row = h_flex().gap(px(4.)).flex_wrap().when(calendar, |r| r
             .p(px(3.)).rounded(px(20.)).bg(c(pal::CARD)).border_1().border_color(c(pal::BORDER)));
         for (i, t) in list.iter().enumerate() {
-            let on = t.id == active || (!filter && t.id == self.screen);
+            let native = prefix_is_workspace
+                && matches!(t.id.as_str(), openspec::PROJECT_TAB | workspace_tabs::PASSWORDS_TAB | "local:project-code");
+            if !filter && !native && !self.can_navigate(&t.id) {
+                continue;
+            }
+            let on = t.id == active || (!active.starts_with("local:project-") && !filter && t.id == self.screen);
             let id = t.id.clone();
             let mut tab = h_flex()
                 .id(eid(format!("{prefix}-{i}")))
@@ -2268,8 +2566,23 @@ impl Desk {
                 .text_color(c(if on { pal::TEXT } else { pal::MUTED }))
                 .hover(|st| st.bg(c(pal::SURFACE)))
                 .child(s(&t.title))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if filter {
+                .on_click(cx.listener(move |this, _, win, cx| {
+                    if prefix_is_workspace && id == workspace_tabs::PASSWORDS_TAB {
+                        if let Some(scope) = this.current_project_passwords_scope()
+                            && !this.local_project_secrets_visible(&scope)
+                        {
+                            this.open_local_secrets(scope, win, cx);
+                        }
+                    } else if prefix_is_workspace && id == openspec::PROJECT_TAB {
+                        if !this.openspec.open || this.openspec.all_projects {
+                            this.open_openspec(false, cx);
+                        }
+                    } else if prefix_is_workspace && id == "local:project-code" {
+                        if !this.code.open {
+                            let path=this.code.linked_paths(&this.screen).into_iter().next();
+                            this.open_project_code(path,false,win,cx);
+                        }
+                    } else if filter {
                         this.filter = id.clone();
                         let screen = this.screen.clone();
                         this.load(screen, cx);
@@ -2350,6 +2663,20 @@ impl Desk {
             );
         }
         match &self.pending {
+            Some(Pending::McpProjectPassword { title, .. }) => {
+                let question = format!("Запрос MCP. Открыть форму создания пароля для проекта «{title}»?");
+                out.push(h_flex().gap(px(12.)).items_center().p(px(12.)).rounded(px(8.))
+                    .bg(c(pal::CARD)).border_1().border_color(c(pal::BORDER))
+                    .child(div().flex_1().min_w_0().child(text(&question, 13., pal::TEXT)))
+                    .child(Button::new("mcp-project-cancel").outline().small().label("Отмена")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.pending = None;
+                            cx.notify();
+                        })))
+                    .child(Button::new("mcp-project-open").primary().small().label("Открыть форму")
+                        .on_click(cx.listener(|this, _, win, cx| this.accept_mcp_project_password(win, cx))))
+                    .into_any_element());
+            }
             Some(Pending::Confirm { action, params }) => {
                 let a = action.clone();
                 let p = params.clone();
@@ -2418,6 +2745,31 @@ impl Desk {
             }
             None => {}
         }
+        if !self.profile_drafts.is_empty() {
+            out.push(h_flex().gap(px(12.)).items_center().p(px(12.)).rounded(px(8.)).bg(c(level_bg("info")))
+                .child(text("После смены подключения остался черновик.", 13., pal::TEXT).flex_1())
+                .child(Button::new("copy-profile-drafts").outline().small().label("Скопировать текст")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        cx.write_to_clipboard(gpui::ClipboardItem::new_string(this.profile_drafts.join("
+
+")));
+                    })))
+                                    .child(Button::new("discard-profile-drafts").ghost().small().label("Удалить черновик")
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        let desk = cx.entity().downgrade();
+                        ask(cx, PromptLevel::Warning, "Удалить несохранённый текст?".into(),
+                            "Удалится текст черновика после смены подключения.".into(),
+                            &["Удалить черновик", "Отмена"], move |choice, cx| {
+                                if choice == 0 {
+                                    let _ = desk.update(cx, |this, cx| {
+                                        this.profile_drafts.clear();
+                                        cx.notify();
+                                    });
+                                }
+                            });
+                    })))
+                .into_any_element());
+        }
         if let Some(message) = &self.draft_notice {
             out.push(div().p(px(12.)).rounded(px(8.)).bg(c(level_bg("info")))
                 .child(text(message, 13., pal::TEXT)).into_any_element());
@@ -2451,6 +2803,8 @@ impl Desk {
     }
 
     fn ready(&self, doc: &dsl::Document, width: Pixels, cx: &mut Context<Self>) -> AnyElement {
+        if self.openspec.open {return self.openspec_view(doc,width,cx);}
+        if self.code.open {return self.code_view(doc,width,cx);}
         if self.centre_search.is_none() && !self.dock.embedded
             && let Some(page)=self.task_editor(doc,width,cx) {return page;}
         if self.centre_search.is_none() && !self.dock.embedded
@@ -2462,6 +2816,8 @@ impl Desk {
         if self.centre_search.is_none() && !self.dock.embedded
             && let Some(nav)=calendar::navigation(doc)
             && let Some(screen)=self.planner(doc,nav,width,cx) {return screen;}
+        if self.centre_search.is_none() && !self.dock.embedded
+            && let Some(history)=self.wiki_history(doc,width,cx) {return history;}
         if let Some(w)=&doc.wiki && doc.screen.starts_with(wiki::GALLERY) && self.centre_search.is_none(){
             return self.diagram_gallery(doc,w,width,cx);
         }
@@ -2475,7 +2831,8 @@ impl Desk {
         let section = rail::context(doc, &self.screen);
         let panel = !mail && !doc.panel.is_empty();
         let previous = self.calendar_menu.as_deref().and_then(|d| Some((d,calendar::navigation(d)?)));
-        let workspace = is_workspace(doc) && self.centre_search.is_none() && !self.dock.embedded;
+        let local_secrets = self.client.as_ref().and_then(Client::secret_scope).is_some();
+        let workspace = !local_secrets && is_workspace(doc) && self.centre_search.is_none() && !self.dock.embedded;
         let menu = if workspace {
             rail::workspace_visibility(self.sidebar_visible, width)
         } else {
@@ -2491,6 +2848,9 @@ impl Desk {
         let writing=doc.components.iter().find(|c|c.id=="mail-editor");
         let reading=doc.components.iter().find(|c|reader::commands(c));
         let mut toolbar = h_flex().gap(px(if mail{3.}else{8.})).items_center().flex_wrap().max_w_full();
+        if let Some(button) = self.project_local_secret_button(cx) {
+            toolbar = toolbar.child(button);
+        }
         if writing.is_some() {
             let title=if heading.is_empty(){"Новое письмо"}else{heading};
             toolbar=toolbar.child(text(title,20.,pal::TEXT).font_weight(FontWeight::SEMIBOLD).min_w(px(0.)).truncate().flex_1());
@@ -2518,6 +2878,7 @@ impl Desk {
                 toolbar = toolbar.child(self.chat_controls(doc, cx));
             }
             for (i, a) in doc.toolbar_actions.iter().enumerate() {
+                if a.action == "$goto" && !self.can_navigate(&a.target) {continue;}
                 if self.capture.is_some() && task_capture::add(a) {continue;}
                 if mail_menu::is_new(a) {
                     if !mail && writing.is_none(){ toolbar=toolbar.child(self.compose_button(a,cx)); }
@@ -2576,6 +2937,7 @@ impl Desk {
         let letter_head=mail&&writing.is_none()&&doc.components.iter().any(|c|matches!(c.style.as_str(),"mail-body"|"mail-html"));
         let mut crumb: Option<AnyElement> = None;
         let mut comps: Vec<AnyElement> = Vec::new();
+        if let Some(settings) = self.repo_settings(&doc.screen, cx) { comps.push(settings); }
         let mut skip=0;
         if letter_head {
             let (summary,consumed)=self.mail_heading(doc,cx);
@@ -2737,7 +3099,7 @@ impl Desk {
         if self.centre_search.is_some() && panel && width >= px(820.) {
             return h_flex().size_full().child(self.panel(doc, cx)).child(main).into_any_element();
         }
-        if self.centre_search.is_some() || self.dock.embedded {
+        if local_secrets || self.centre_search.is_some() || self.dock.embedded {
             return main.into_any_element();
         }
         let mut row = h_flex().size_full().child(self.rail(doc,menu,compact,cx));
@@ -3055,7 +3417,10 @@ impl Desk {
             body = body.child(text(name, 13., pal::TEXT).font_weight(FontWeight::MEDIUM));
         }
         if !comp.title.is_empty() && !comp.subtitle.is_empty() {
-            body = body.child(text(&comp.subtitle, 12., pal::MUTED));
+            let shown = buttons.iter().any(|a| a.action == crate::api::PROJECT_SECRET_REVEAL
+                && self.project_secret_display.shows(&a.target));
+            let subtitle = if shown { "Показано временно" } else { &comp.subtitle };
+            body = body.child(text(subtitle, 12., pal::MUTED));
         }
         if !comp.caption.is_empty() {
             body = body.child(text(&comp.caption, 12., pal::MUTED));
@@ -3198,7 +3563,7 @@ impl Desk {
         if !comp.title.is_empty() {
             col = col.child(text(&comp.title, 13., pal::TEXT).font_weight(FontWeight::SEMIBOLD));
         }
-        for f in comp.fields.iter().filter(|f| !hidden_field(f) || show_more) {
+        for f in comp.fields.iter().filter(|f| f.kind != "hidden" && (!hidden_field(f) || show_more)) {
             if task && f.name.starts_with("signal_") && !show_signal {
                 if f.name == "signal_date" {
                     col = col.child(h_flex().child(Button::new("task-add-signal").ghost()
@@ -3288,7 +3653,12 @@ impl Desk {
                 b = b.danger();
             }
             buttons = buttons.child(b.disabled(self.busy).on_click(cx.listener(move |this, _, window, cx| {
-                let params = this.collect(&f, &fields, cx);
+                let params = if matches!(submit.action.as_str(),
+                    "$goto" | crate::api::PROJECT_SECRET_REVEAL | crate::api::PROJECT_SECRET_EDIT_VALUE) {
+                    HashMap::new()
+                } else {
+                    this.collect(&f, &fields, cx)
+                };
                 this.run(submit.clone(), params, false, window, cx)
             })));
         }
@@ -3302,6 +3672,7 @@ impl Desk {
     fn control(&self, form: &str, f: &dsl::Field, cx: &mut Context<Self>) -> AnyElement {
         let key = Self::field_key(form, &f.name);
         match f.kind.as_str() {
+            "project_fields" if form=="new-project" => self.extra_editor(cx),
             "picker" if form=="new-project" && f.name=="meeting_color" => self.project_color(f,key,cx),
             "picker" if form=="calendar-colors" && f.name=="new_color" => {
                 let mut row=h_flex().flex_wrap().gap(px(5.)).max_w(px(430.));
@@ -3373,6 +3744,14 @@ impl Desk {
                 }
                 row.into_any_element()
             }
+            "secure_multiline" if self.project_secret_display.note_hidden => {
+                text("Текст скрыт. Откройте текущее значение, чтобы продолжить редактирование.", 13., pal::MUTED)
+                    .into_any_element()
+            }
+            "secure_multiline" => match self.areas.get(&key) {
+                Some(input) => div().w_full().child(Textarea::new(input)).into_any_element(),
+                None => div().into_any_element(),
+            },
             "textarea" => match self.areas.get(&key) {
                 Some(input) => div().w_full().child(Textarea::new(input)).into_any_element(),
                 None => text(&f.value,13.,pal::TEXT).into_any_element(),
@@ -3664,6 +4043,10 @@ fn contains_screen(scr: &dsl::Screen, id: &str) -> bool {
 impl Render for Desk {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.short_nav = window.viewport_size().height < px(710.);
+        if let Some(pane) = self.local_secrets_pane(window.viewport_size().width, cx) {
+            return div().id("desk-workspace").relative().size_full().bg(c(pal::BG)).text_color(c(pal::TEXT)).child(pane);
+        }
+        self.animate_code(window);
         if self.visible.get() && let Some(screen) = self.memory_load_on_show.take() {
             self.load(screen, cx);
         }
@@ -3671,6 +4054,13 @@ impl Render for Desk {
             self.show_centre(window, cx);
         }
         self.ensure_inputs(window, cx);
+        self.ensure_openspec_input(window, cx);
+        let draw_menu = self.draw_menu_overlay(window, cx);
+        let diagram_action = self.diagram_action_overlay(cx);
+        if matches!(self.phase, Phase::Ready) && let Some(diagram) = self.fullscreen_draw(window, cx) {
+            return div().id("desk-workspace").relative().size_full().bg(c(pal::BG)).text_color(c(pal::TEXT))
+                .child(diagram).children(diagram_action).children(draw_menu);
+        }
         let body = match &self.phase {
             Phase::Starting(msg) => v_flex()
                 .size_full()
@@ -3725,18 +4115,19 @@ impl Render for Desk {
             body
         };
         let rail_needed = !self.dock.embedded && self.centre_search.is_none()
+            && self.client.as_ref().and_then(Client::secret_scope).is_none()
             && (self.doc.is_none() || !matches!(self.phase, Phase::Ready));
         let body = if rail_needed {
             h_flex().size_full().child(self.space_only_rail(cx))
                 .child(div().flex_1().min_w_0().h_full().child(body)).into_any_element()
         } else { body };
-        let workspace=!self.centre_open && !self.dock.embedded && self.centre_search.is_none()
+        let workspace=!self.openspec.open && !self.code.open && !self.centre_open && !self.dock.embedded && self.centre_search.is_none()
             && self.doc.as_ref().is_some_and(|doc|doc.panel_kind=="mail" || calendar::navigation(doc).is_some());
         if workspace && window.focused(cx).is_none(){window.focus(&self.workspace_focus,cx);}
-        div().id("desk-workspace").size_full().bg(c(pal::BG)).text_color(c(pal::TEXT))
+        div().id("desk-workspace").relative().size_full().bg(c(pal::BG)).text_color(c(pal::TEXT))
             .when(workspace || self.dock.embedded || self.doc.as_ref().is_some_and(|d|d.active=="calendar"),|d|d.font_family("Golos Text"))
             .when(workspace,|d|d.track_focus(&self.workspace_focus)
-                .on_key_down(cx.listener(Self::workspace_key))).child(body)
+                .on_key_down(cx.listener(Self::workspace_key))).child(body).children(diagram_action).children(draw_menu)
 
     }
 }

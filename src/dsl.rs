@@ -29,6 +29,7 @@ where
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Document {
+    pub space_exchange: Option<SpaceExchange>,
     pub wiki: Option<WikiWorkspace>,
     pub desk_alert: i64,
     pub desk_signals: Option<Vec<[i64; 3]>>,
@@ -421,4 +422,15 @@ pub struct DiagramEntry {
     pub project:String,
     pub language:String,
     pub offset:usize,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct SpaceExchange {
+    pub profile_status: String,
+    pub profile_peer: String,
+    pub profile_selected: bool,
+    pub listen: String,
+    pub paired: bool,
+    pub connected: bool,
 }

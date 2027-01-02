@@ -7,11 +7,29 @@ pub(super) enum Decision {
 
 #[cfg(target_os = "macos")]
 pub(super) fn confirm(title: &str, target: &str) -> Decision {
+    confirm_reason(reason(title, target, Purpose::Copy))
+}
+
+#[cfg(target_os = "macos")]
+pub(super) fn confirm_project_field(title: &str, target: &str, editing: bool) -> Decision {
+    confirm_reason(reason(
+        title,
+        target,
+        if editing {
+            Purpose::Edit
+        } else {
+            Purpose::Reveal
+        },
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn confirm_reason(reason: Option<String>) -> Decision {
     use std::ffi::{CString, c_char};
     unsafe extern "C" {
         fn sema_confirm_vault_copy(reason: *const c_char) -> i32;
     }
-    let Some(reason) = reason(title, target).and_then(|text| CString::new(text).ok()) else {
+    let Some(reason) = reason.and_then(|text| CString::new(text).ok()) else {
         return Decision::Unavailable;
     };
     // The string stays alive through the synchronous native call on this worker.
@@ -23,9 +41,17 @@ pub(super) fn confirm(title: &str, target: &str) -> Decision {
 }
 
 #[cfg(any(test, target_os = "macos"))]
-fn reason(title: &str, target: &str) -> Option<String> {
-    let (id, field) = target.split_once(':')?;
+enum Purpose {
+    Copy,
+    Reveal,
+    Edit,
+}
+
+#[cfg(any(test, target_os = "macos"))]
+fn reason(title: &str, target: &str, purpose: Purpose) -> Option<String> {
+    let (id, field) = target.rsplit_once(':')?;
     if id.is_empty()
+        || matches!(purpose, Purpose::Copy) && id.contains(':')
         || title.trim().is_empty()
         || title
             .chars()
@@ -47,9 +73,15 @@ fn reason(title: &str, target: &str) -> Option<String> {
         "body" => "Текст заметки",
         _ => return None,
     };
-    Some(format!(
-        "Скопировать поле «{label}» из записи «{title}» в системный буфер обмена. Значение смогут прочитать другие приложения."
-    ))
+    Some(match purpose {
+        Purpose::Copy => format!(
+            "Скопировать поле «{label}» из записи «{title}» в системный буфер обмена. Значение смогут прочитать другие приложения."
+        ),
+        Purpose::Reveal => format!("Показать поле «{label}» в локальной записи «{title}»."),
+        Purpose::Edit => {
+            format!("Открыть поле «{label}» записи «{title}» для редактирования на этом Mac.")
+        }
+    })
 }
 
 #[cfg(test)]
@@ -57,11 +89,24 @@ mod tests {
     use super::*;
     #[test]
     fn copy_reason_binds_field_and_rejects_unknown_targets() {
-        let prompt = reason("Тестовая запись", "fixture:password").unwrap();
+        let prompt = reason("Тестовая запись", "fixture:password", Purpose::Copy).unwrap();
         assert!(prompt.contains("Пароль") && prompt.contains("Тестовая запись"));
         for target in ["fixture", ":login", "fixture:key", "fixture:login:password"] {
-            assert!(reason("Тест", target).is_none());
+            assert!(reason("Тест", target, Purpose::Copy).is_none());
         }
-        assert!(reason("Тест\nПодмена", "fixture:login").is_none());
+        assert!(reason("Тест\nПодмена", "fixture:login", Purpose::Copy).is_none());
+    }
+    #[test]
+    fn native_prompts_distinguish_revealing_from_editing() {
+        assert!(
+            reason("Заметка", "_fixture:body", Purpose::Reveal)
+                .unwrap()
+                .starts_with("Показать")
+        );
+        assert!(
+            reason("Заметка", "_fixture:body", Purpose::Edit)
+                .unwrap()
+                .contains("редактирования")
+        );
     }
 }

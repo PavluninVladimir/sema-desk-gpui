@@ -73,6 +73,11 @@ cat > "$app/Contents/Info.plist" <<PLIST
 	<key>CFBundleDisplayName</key><string>Сёма</string>
 	<key>CFBundleExecutable</key><string>sema-desk</string>
 	<key>CFBundlePackageType</key><string>APPL</string>
+	<key>CFBundleURLTypes</key>
+	<array><dict>
+		<key>CFBundleURLName</key><string>$bundle_id.waiting</string>
+		<key>CFBundleURLSchemes</key><array><string>sema-desk</string></array>
+	</dict></array>
 	<key>CFBundleIconFile</key><string>SemaDesk.icns</string>
 	<key>CFBundleShortVersionString</key><string>$version</string>
 	<key>CFBundleVersion</key><string>$version</string>

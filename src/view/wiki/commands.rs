@@ -30,6 +30,7 @@ fn continuation(line: &str) -> Option<(usize, String)> {
 impl Desk {
     pub(super) fn toggle_wiki_read(&mut self, win: &mut Window, cx: &mut Context<Self>) {
         if let Some(e) = &self.wiki.editor {
+            self.wiki.snippet = None;
             self.wiki.reading = !self.wiki.reading;
             if !self.wiki.reading {
                 e.body.update(cx, |b, cx| b.focus(win, cx))
@@ -51,6 +52,15 @@ impl Desk {
         }
         let key = ev.keystroke.key.as_str();
         let mods = ev.keystroke.modifiers;
+        if self.wiki.snippet.is_some() {
+            if key == "escape" || (key == "enter" && (mods.platform || mods.control)) {
+                self.wiki.snippet = None;
+                cx.notify();
+                win.prevent_default();
+                cx.stop_propagation();
+            }
+            return;
+        }
         if matches!(key, "up" | "down" | "enter" | "escape")
             && !mods.platform
             && !mods.control
@@ -71,6 +81,24 @@ impl Desk {
             win.prevent_default();
             cx.stop_propagation();
             cx.notify();
+            return;
+        }
+        if key == "escape" && self.wiki.extras {
+            self.wiki.extras = false;
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        if (mods.platform || mods.control)
+            && !mods.shift
+            && !mods.alt
+            && key == "e"
+            && self.wiki.editor.is_none()
+            && let Some(page) = self.doc.as_ref().and_then(|d| d.wiki.as_ref())
+        {
+            self.navigate(format!("{ROOT}:edit:{}", page.current.id), cx);
+            win.prevent_default();
+            cx.stop_propagation();
             return;
         }
         if key == "escape" && self.wiki.focus_mode {

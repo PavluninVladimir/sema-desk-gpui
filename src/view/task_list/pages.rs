@@ -1,4 +1,4 @@
-//! Только обзор Wiki. Поиск, чтение и редактор работают независимо.
+//! Список страниц Вики.
 use super::*;
 
 pub(super) fn screen(id: &str) -> bool {
@@ -6,14 +6,19 @@ pub(super) fn screen(id: &str) -> bool {
 }
 
 pub(super) fn open(row: &dsl::Component) -> Option<&dsl::Action> {
-    let [a] = row.actions.as_slice() else {
+    let [a, rest @ ..] = row.actions.as_slice() else {
         return None;
     };
-    (row.kind == "row"
+    let mut additional = rest.iter().chain(&row.menu);
+    let known = additional
+        .next()
+        .is_none_or(|delete| delete.action == "desk_wiki_delete" && !delete.confirm.is_empty());
+    (known
+        && additional.next().is_none()
+        && row.kind == "row"
         && !row.name().is_empty()
         && a.action == "$goto"
         && a.target.starts_with("tasks:personal~wiki:view:")
-        && row.menu.is_empty()
         && row.selects.is_empty()
         && row.toggle.is_empty()
         && row.badges.is_empty()
@@ -24,13 +29,26 @@ pub(super) fn open(row: &dsl::Component) -> Option<&dsl::Action> {
     .then_some(a)
 }
 
-// В списке сервер уже свернул переносы строк в пробелы. Очищаем только
-// отдельные маркеры заголовков, сохраняя #тег, ссылки и знаки в словах.
 fn preview(text: &str) -> String {
-    text.split_whitespace()
+    // Сервер сворачивает переносы до передачи списка. Маркеры заголовков
+    // могут оказаться в середине строки, а конец выделения — после обрезки.
+    let cleaned = text
+        .split_whitespace()
         .filter(|v| !(v.len() <= 6 && v.bytes().all(|b| b == b'#')))
         .collect::<Vec<_>>()
-        .join(" ")
+        .join(" ");
+    let plain = markdown::to_mdast(&cleaned, &markdown::ParseOptions::gfm())
+        .map_or_else(|_| cleaned.clone(), |node| node.to_string());
+    plain.replace("**", "")
+}
+
+fn delete_action(row: &dsl::Component, page: Option<&dsl::WikiPage>) -> Option<dsl::Action> {
+    row.actions
+        .iter()
+        .chain(&row.menu)
+        .find(|a| a.action == "desk_wiki_delete" && !a.confirm.is_empty())
+        .cloned()
+        .or_else(|| page.filter(|p| p.version > 0).map(wiki::delete_page_action))
 }
 pub(super) fn heading(label: &str) -> &str {
     match label.rsplit_once(" · ") {
@@ -71,27 +89,19 @@ impl Desk {
         };
         let snippet = preview(&row.caption);
         let (project, updated) = row.meta.rsplit_once(" · ").unwrap_or((&row.meta, ""));
-        let mut heading = h_flex()
-            .w_full()
+        let mut body = v_flex()
+            .flex_1()
             .min_w_0()
-            .items_start()
-            .gap(px(12.))
+            .overflow_hidden()
+            .gap(px(5.))
             .child(
                 text(title, 16., pal::TEXT)
                     .font_weight(FontWeight::SEMIBOLD)
                     .line_height(px(22.))
-                    .flex_1()
-                    .min_w_0(),
+                    .w_full()
+                    .min_w_0()
+                    .truncate(),
             );
-        if !updated.is_empty() {
-            heading = heading.child(
-                text(updated, 13., pal::MUTED)
-                    .line_height(px(22.))
-                    .max_w(relative(0.42))
-                    .text_right(),
-            );
-        }
-        let mut body = v_flex().flex_1().min_w_0().gap(px(5.)).child(heading);
         if !snippet.is_empty() {
             body = body.child(
                 text(&snippet, 14., pal::MUTED)
@@ -124,7 +134,8 @@ impl Desk {
                     .child(
                         text(project, 13., pal::MUTED)
                             .min_w_0()
-                            .line_height(px(18.)),
+                            .line_height(px(18.))
+                            .truncate(),
                     ),
             );
         }
@@ -139,17 +150,15 @@ impl Desk {
                 .text_color(c(pal::MUTED))
                 .into_any_element()
         };
-        let row = h_flex()
+        let link = h_flex()
             .id(eid(format!("wiki-page-{path}")))
-            .w_full()
+            .flex_1()
             .min_w_0()
-            .flex_none()
+            .overflow_hidden()
             .items_start()
             .gap(px(8.))
             .py(px(12.))
             .when(nested, |d| d.pl(px(18.)))
-            .border_b_1()
-            .border_color(c(pal::BORDER))
             .child(
                 div()
                     .w(px(30.))
@@ -161,6 +170,14 @@ impl Desk {
                     .child(marker),
             )
             .child(body)
+            .child(
+                text(updated, 13., pal::MUTED)
+                    .w(px(130.))
+                    .flex_none()
+                    .line_height(px(22.))
+                    .text_right()
+                    .truncate(),
+            )
             .when(!self.busy, |d| {
                 d.cursor_pointer()
                     .focusable()
@@ -174,18 +191,49 @@ impl Desk {
                         snippet
                     )))
                     .focus_visible(|d| d.bg(c(pal::ACCENT_BG)))
-                    .hover(|d| d.bg(c(pal::ACCENT_BG).opacity(0.6)))
                     .on_click(cx.listener(move |this, _, win, cx| {
                         this.run(action.clone(), HashMap::new(), false, win, cx)
                     }))
             });
-        Some(row.into_any_element())
+        let delete = delete_action(row, page);
+        let unavailable = delete.is_none();
+        Some(
+            h_flex()
+                .w_full()
+                .min_w_0()
+                .flex_none()
+                .items_start()
+                .gap(px(8.))
+                .border_b_1()
+                .border_color(c(pal::BORDER))
+                .id(eid(format!("wiki-item-{path}")))
+                .role(accesskit::Role::ListItem)
+                .when(!self.busy, |d| {
+                    d.hover(|d| d.bg(c(pal::ACCENT_BG).opacity(0.6)))
+                })
+                .child(link)
+                .child(
+                    div()
+                        .w(px(32.))
+                        .flex_none()
+                        .mt(px(7.))
+                        .flex()
+                        .justify_center()
+                        .child(self.wiki_delete_control(
+                            format!("wiki-delete-{path}"),
+                            delete.unwrap_or_default(),
+                            unavailable,
+                            cx,
+                        )),
+                )
+                .into_any_element(),
+        )
     }
 }
 #[cfg(test)]
 mod tests {
-    use super::{heading, open, preview, screen};
-    use crate::dsl::{Action, Component};
+    use super::{delete_action, heading, open, preview, screen};
+    use crate::dsl::{Action, Component, WikiPage};
     #[test]
     fn wiki_list_only_cleans_markdown_markers() {
         assert_eq!(
@@ -199,6 +247,14 @@ mod tests {
         assert_eq!(
             preview("Ссылка https://example.org/#раздел"),
             "Ссылка https://example.org/#раздел"
+        );
+        assert_eq!(
+            preview("**Правила** и *примеры* [ссылка](https://example.org)"),
+            "Правила и примеры ссылка"
+        );
+        assert_eq!(
+            preview("Введение **обрезанный текст…"),
+            "Введение обрезанный текст…"
         );
         assert_eq!(heading("Страницы · 12"), "Страницы");
         assert_eq!(heading("Страницы · Проект"), "Страницы · Проект");
@@ -223,7 +279,32 @@ mod tests {
             open(&row).unwrap().target,
             "tasks:personal~wiki:view:ABC@DEF"
         );
-        row.actions.push(Action::default());
+        row.actions.push(Action {
+            action: "desk_wiki_delete".into(),
+            confirm: "Удалить страницу?".into(),
+            ..Default::default()
+        });
+        assert!(open(&row).is_some());
+        row.menu.push(row.actions.pop().unwrap());
+        assert!(open(&row).is_some());
+        assert!(delete_action(&row, None).is_some());
+        row.menu[0].confirm.clear();
         assert!(open(&row).is_none());
+    }
+
+    #[test]
+    fn wiki_list_uses_page_version_when_server_omits_delete_action() {
+        let row = Component::default();
+        let mut page = WikiPage {
+            id: "ABC".into(),
+            title: "План".into(),
+            ..Default::default()
+        };
+        assert!(delete_action(&row, Some(&page)).is_none());
+        page.version = 2;
+        let action = delete_action(&row, Some(&page)).unwrap();
+        assert_eq!(action.action, "desk_wiki_delete");
+        assert_eq!(action.target, "2~ABC");
+        assert!(action.confirm.contains("План"));
     }
 }

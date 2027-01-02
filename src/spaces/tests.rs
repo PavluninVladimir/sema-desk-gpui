@@ -27,7 +27,11 @@ fn legacy_profile_preserves_its_data_and_key() -> Result<()> {
         fs::read_to_string(local.data.join("sema.db"))?,
         "Прежние данные"
     );
-    assert_eq!(home.rename(LOCAL, "Личное")?.spaces[0].name, "Личное");
+    assert_eq!(home.update_space(LOCAL, "Личное", Color::Blue)?.spaces[0].name, "Личное");
+    let list = home.read()?;
+    assert_eq!(list.current, LOCAL);
+    assert_eq!(list.spaces[0].color, Color::Blue);
+    assert_eq!(home.profile(LOCAL).data, local.data);
     Ok(())
 }
 
@@ -43,7 +47,7 @@ fn corruption_is_reported_and_survives_reload_and_edits() -> Result<()> {
     ] {
         fs::write(&registry, corrupt)?;
         assert!(home.open().is_err());
-        assert!(home.rename(LOCAL, "Личное").is_err());
+        assert!(home.update_space(LOCAL, "Личное", Color::Blue).is_err());
         assert_eq!(fs::read_to_string(&registry)?, corrupt);
     }
     Ok(())

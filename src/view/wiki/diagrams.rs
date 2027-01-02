@@ -3,7 +3,16 @@
 use super::*;
 mod draft;
 mod draw_app;
+pub(crate) mod draw_edit;
+mod draw_menu;
+mod draw_view;
+pub(super) use draw_menu::DrawMenu;
+mod fullscreen;
 mod graph;
+pub(super) mod legacy;
+pub(super) mod native;
+mod notation;
+pub(super) use fullscreen::Fullscreen;
 
 pub(super) use draft::Draft;
 
@@ -261,7 +270,9 @@ impl Diagram {
 
 // Берём по одному смежному абзацу, не отправляя скрытые свойства и соседние схемы.
 fn nearby<'a>(body: &'a str, block: &Block) -> Vec<&'a str> {
-    let left = body[properties::end(body)..block.range.start]
+    let left = body
+        .get(diagram_objects::body_start(body)..block.range.start)
+        .unwrap_or("")
         .trim_end()
         .rsplit("\n\n")
         .next()
@@ -291,7 +302,213 @@ fn insertion(body: &str, at: usize, kind: Kind) -> Option<(String, Range<usize>)
     let code = kind.template();
     Some((format!("{head}{code}\n```\n"), start..start + code.len()))
 }
+fn legacy_block(body: &str, block: &Block) -> bool {
+    if block.kind != Kind::Draw {
+        return false;
+    }
+    let raw = &body[block.code.clone()];
+    let header = &body[block.range.start..block.code.start];
+    !native::is_native(raw)
+        || !header
+            .trim_start()
+            .trim_start_matches(['`', '~'])
+            .split_whitespace()
+            .next()
+            .is_some_and(|language| language.eq_ignore_ascii_case("sema"))
+}
+
+fn legacy_markdown_ranges(body: &str) -> Vec<Range<usize>> {
+    use markdown::mdast::Node;
+
+    fn collect(node: &Node, offset: usize, ranges: &mut Vec<Range<usize>>) {
+        if let Node::Code(code) = node
+            && let Some(language) = code.lang.as_ref().map(|lang| lang.to_ascii_lowercase())
+            && Kind::resolve(&language) == Some(Kind::Draw)
+            && (language != "sema" || !native::is_native(&code.value))
+            && let Some(position) = &code.position
+        {
+            ranges.push(offset + position.start.offset..offset + position.end.offset);
+        }
+        if let Some(children) = node.children() {
+            for child in children {
+                collect(child, offset, ranges);
+            }
+        }
+    }
+
+    if !body.contains("```") && !body.contains("~~~") {
+        return Vec::new();
+    }
+    let lower = body.to_ascii_lowercase();
+    if !lower.contains("drawio")
+        && !lower.contains("draw.io")
+        && !(lower.contains("sema") && lower.contains("<mx"))
+    {
+        return Vec::new();
+    }
+    let offset = properties::end(body);
+    let mut ranges = Vec::new();
+    if let Ok(tree) = markdown::to_mdast(&body[offset..], &markdown::ParseOptions::gfm()) {
+        collect(&tree, offset, &mut ranges);
+    }
+    ranges
+}
+
+pub(super) fn has_legacy_blocks(body: &str) -> bool {
+    !legacy_markdown_ranges(body).is_empty()
+}
+
+pub(super) fn hide_legacy_markup(body: &str) -> std::borrow::Cow<'_, str> {
+    let ranges = legacy_markdown_ranges(body);
+    if ranges.is_empty() {
+        return body.into();
+    }
+    let mut preview = body.to_owned();
+    for range in ranges.into_iter().rev() {
+        preview.replace_range(
+            range,
+            "Схема Сёмы · встроенное чтение этого блока недоступно.",
+        );
+    }
+    preview.into()
+}
+
+pub(super) fn portable_markdown(body: &str) -> Result<Option<String>, String> {
+    if !has_legacy_blocks(body) {
+        return Ok(None);
+    }
+    let mut next = None;
+    for block in blocks(body)
+        .into_iter()
+        .rev()
+        .filter(|block| legacy_block(body, block))
+    {
+        let raw = &body[block.code.clone()];
+        let code = native_diagram_source(raw)?;
+        native::read(&code)?;
+        let current = next.as_deref().unwrap_or(body);
+        next = Some(
+            draw_edit::replace_diagram(current, &block, raw, &code)
+                .ok_or("Не удалось безопасно заменить границы блока схемы.")?,
+        );
+    }
+    if has_legacy_blocks(next.as_deref().unwrap_or(body)) {
+        return Err("Не удалось безопасно преобразовать вложенную схему. Переместите схему на отдельную страницу.".into());
+    }
+    Ok(next)
+}
+
+pub(super) fn has_notation_source(raw: &str) -> bool {
+    native::notation_source(raw).is_some()
+}
+
+pub(super) fn native_diagram_source(raw: &str) -> Result<String, String> {
+    if native::is_native(raw) {
+        Ok(raw.to_owned())
+    } else {
+        legacy::convert(raw)
+    }
+}
+
+fn diagram_source(kind: Kind, raw: &str) -> Result<String, String> {
+    if kind == Kind::Draw {
+        native_diagram_source(raw)
+    } else {
+        Ok(raw.to_owned())
+    }
+}
+
+pub(super) fn native_proposal_cells(raw: &str) -> Result<Option<Vec<serde_json::Value>>, String> {
+    if !native::is_native(raw) {
+        return Ok(None);
+    }
+    let source = native::read(raw)?;
+    let blocks = source.blocks.iter().map(|block| serde_json::json!({
+        "id": block.id, "kind": "vertex", "label": block.text.chars().take(400).collect::<String>(),
+        "x": block.x, "y": block.y,
+    }));
+    let links = source.links.iter().map(|link| {
+        serde_json::json!({
+            "id": link.id, "kind": "edge", "label": link.text.chars().take(400).collect::<String>(),
+            "source": link.from.as_deref().unwrap_or(""),
+            "target": link.to.as_deref().unwrap_or(""),
+        })
+    });
+    Ok(Some(blocks.chain(links).collect()))
+}
+
+pub(super) fn expanded_legacy_diagram(raw: &str) -> Result<String, String> {
+    draw_app::expanded(raw)
+}
+
+fn unique_draw_id(page: &WikiPage, id: &str) -> bool {
+    blocks(&page.body)
+        .into_iter()
+        .filter(|block| block.kind == Kind::Draw)
+        .filter(|block| {
+            draw_view::DrawView::parse(&page.body[block.code.clone()])
+                .and_then(|view| view.page_id)
+                .as_deref()
+                == Some(id)
+        })
+        .count()
+        == 1
+}
+
 impl Desk {
+    pub(in crate::view::wiki) fn proposed_draw_preview(
+        &self,
+        xml: &str,
+        key: usize,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let view = draw_view::DrawView::parse(xml)?;
+        Some(draw_view::preview(
+            view,
+            key,
+            None,
+            0.75,
+            None,
+            cx,
+            |_, _, _, _| {},
+        ))
+    }
+
+    fn draw_zoom(&self, key: usize, scale: i32, cx: &mut Context<Self>) -> AnyElement {
+        let mut tools = h_flex()
+            .flex_wrap()
+            .justify_end()
+            .items_center()
+            .gap(px(4.));
+        for (delta, label) in [
+            (-10, "−".into()),
+            (0, format!("{scale} %")),
+            (10, "+".into()),
+        ] {
+            tools = tools.child(
+                Button::new(eid(format!("draw-scale-{key}-{delta}")))
+                    .small()
+                    .ghost()
+                    .label(label)
+                    .when(delta == 0, |button| {
+                        button.tooltip("Сбросить масштаб до 100 %")
+                    })
+                    .on_click(cx.listener(move |desk, _, _, cx| {
+                        desk.wiki.zoom.insert(
+                            key,
+                            if delta == 0 {
+                                100
+                            } else {
+                                (scale + delta).clamp(35, 180)
+                            },
+                        );
+                        cx.notify();
+                    })),
+            );
+        }
+        tools.into_any_element()
+    }
+
     pub(super) fn edit_canvases(&self, existing: Vec<Block>, cx: &mut Context<Self>) -> AnyElement {
         use gpui_kit::component::menu::{DropdownMenu, PopupMenuItem};
         if existing.len() == 1 {
@@ -299,7 +516,7 @@ impl Desk {
             return Button::new("edit-canvas")
                 .small()
                 .outline()
-                .label(format!("Изменить {}", target.kind.label()))
+                .label("Изменить схему")
                 .on_click(
                     cx.listener(move |this, _, win, cx| {
                         this.start_diagram(target.clone(), win, cx)
@@ -344,7 +561,7 @@ impl Desk {
             .label("+ Схема  ▾")
             .tooltip("Добавить схему у курсора")
             .dropdown_menu_with_anchor(Anchor::TopLeft, move |mut menu, _, _| {
-                for kind in Kind::ALL {
+                for kind in [Kind::Draw, Kind::Bpmn] {
                     let owner = owner.clone();
                     let screen = screen.clone();
                     menu = menu.item(PopupMenuItem::new(kind.label()).on_click(
@@ -372,17 +589,34 @@ impl Desk {
                                         cx.notify();
                                         return;
                                     }
-                                    this.open_canvas(
-                                        Block {
-                                            kind,
-                                            range: at..at,
-                                            code: at..at,
-                                        },
-                                        kind.template().into(),
-                                        Some(body),
-                                        win,
-                                        cx,
-                                    );
+                                    let block = Block {
+                                        kind,
+                                        range: at..at,
+                                        code: at..at,
+                                    };
+                                    if kind == Kind::Draw {
+                                        match draw_edit::starter() {
+                                            Ok(raw) => this.start_native_diagram(
+                                                block,
+                                                raw,
+                                                Some(body),
+                                                win,
+                                                cx,
+                                            ),
+                                            Err(error) => {
+                                                this.error = Some(error);
+                                                cx.notify();
+                                            }
+                                        }
+                                    } else {
+                                        this.open_canvas(
+                                            block,
+                                            kind.template().into(),
+                                            Some(body),
+                                            win,
+                                            cx,
+                                        );
+                                    }
                                     return;
                                 }
                                 let changed = e.body.update(cx, |b, cx| {
@@ -424,7 +658,13 @@ impl Desk {
     ) -> AnyElement {
         let start = block.range.start;
         let code = &page.body[block.code.clone()];
-        let data = Diagram::parse(block.kind, code);
+        let draw = (block.kind == Kind::Draw)
+            .then(|| draw_view::DrawView::parse(code))
+            .flatten();
+        let data = draw
+            .is_none()
+            .then(|| Diagram::parse(block.kind, code))
+            .flatten();
         let source = self.wiki.show_code.contains(&start);
         let id = page.id.clone();
         let version = page.version;
@@ -437,6 +677,8 @@ impl Desk {
             .child(text(
                 if source {
                     "Исходник"
+                } else if draw.is_some() {
+                    "Холст"
                 } else if data.is_some() {
                     "Структура"
                 } else {
@@ -461,13 +703,10 @@ impl Desk {
             );
         }
         let prose = nearby(&page.body, block);
+        let kind = block.kind;
         if !prose.is_empty() {
-            let comparison = format!(
-                "Текст:\n{}\n\nСхема {}:\n{}",
-                prose.join("\n\n"),
-                block.kind.label(),
-                code
-            );
+            let prose = prose.join("\n\n");
+            let code = code.to_owned();
             head = head.child(
                 Button::new(eid(format!("compare-{start}")))
                     .small()
@@ -475,7 +714,17 @@ impl Desk {
                     .label("Сверить с текстом")
                     .tooltip("Локальная сверка схемы с соседними абзацами")
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.request_wiki_advice(false, comparison.clone(), cx)
+                        match diagram_source(kind, &code) {
+                            Ok(source) => this.request_wiki_advice(
+                                false,
+                                format!("Текст:\n{}\n\nСхема {}:\n{}", prose, kind.label(), source),
+                                cx,
+                            ),
+                            Err(error) => {
+                                this.error = Some(error);
+                                cx.notify();
+                            }
+                        }
                     })),
             );
         }
@@ -488,7 +737,13 @@ impl Desk {
                     .label("Проверить")
                     .tooltip("Аналитик схем · только локальная модель")
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.request_wiki_advice(true, code_for_review.clone(), cx)
+                        match diagram_source(kind, &code_for_review) {
+                            Ok(source) => this.request_wiki_advice(true, source, cx),
+                            Err(error) => {
+                                this.error = Some(error);
+                                cx.notify();
+                            }
+                        }
                     })),
             )
             .child(
@@ -497,7 +752,7 @@ impl Desk {
                     .outline()
                     .label(match block.kind {
                         Kind::Bpmn => "Изменить процесс",
-                        Kind::Draw => "Открыть в draw.io",
+                        Kind::Draw => "Изменить схему",
                         Kind::Sketch => "Открыть в Excalidraw",
                         Kind::Swagger => "Открыть Swagger",
                         _ => "Изменить схему",
@@ -515,12 +770,74 @@ impl Desk {
             .w_full()
             .min_w_0()
             .gap(px(12.))
-            .p(px(14.))
+            .p(px(if block.kind == Kind::Draw { 6. } else { 14. }))
             .rounded_lg()
             .border_1()
             .border_color(c(pal::BORDER))
             .child(head);
-        if let Some(d) = data.filter(|_| !source) {
+        if let Some(draw) = draw.filter(|_| !source) {
+            let persistent_key = draw
+                .page_id
+                .as_deref()
+                .filter(|id| unique_draw_id(page, id))
+                .map(str::to_owned);
+            let menu = persistent_key
+                .as_deref()
+                .filter(|_| self.wiki.editor.is_none() && page.version > 0 && !self.busy)
+                .map(|id| draw_menu::Target::new(page, id));
+            let diagram_key = persistent_key
+                .clone()
+                .unwrap_or_else(|| format!("preview-{start}"));
+            let selected = self.selected_diagram_object(&diagram_key);
+            let scale = self.wiki.zoom.get(&start).copied().unwrap_or(100);
+            let object = draw
+                .objects
+                .iter()
+                .find(|object| Some(object.id.as_str()) == selected)
+                .cloned();
+            card = card
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_end()
+                        .flex_wrap()
+                        .gap(px(4.))
+                        .child(self.draw_zoom(start, scale, cx))
+                        .child(self.draw_fullscreen_button(
+                            eid(format!("draw-full-open-{start}")),
+                            draw.clone(),
+                            selected,
+                            menu.clone(),
+                            cx,
+                        )),
+                )
+                .child(draw_view::preview(
+                    draw,
+                    start,
+                    selected,
+                    scale as f32 / 100.,
+                    menu,
+                    cx,
+                    move |desk, object, _, cx| {
+                        if let Some(object) = object {
+                            desk.select_diagram_object(diagram_key.clone(), object.into(), cx);
+                        }
+                    },
+                ));
+            if let Some(diagram_key) = persistent_key.as_deref() {
+                card = card.child(self.diagram_discussion_panel(page, block, diagram_key, cx));
+                if let Some(object) = object {
+                    card = card.child(self.diagram_object_panel(
+                        page,
+                        block,
+                        diagram_key,
+                        &object.id,
+                        &object.label,
+                        cx,
+                    ));
+                }
+            }
+        } else if let Some(d) = data.filter(|_| !source) {
             card = card.child(self.graph_view(&d, start, cx));
         } else {
             if !source {
@@ -536,7 +853,19 @@ impl Desk {
                     .id(eid(format!("raw-{start}")))
                     .max_h(px(260.))
                     .overflow_scroll()
-                    .child(text(code, 14., pal::TEXT).font_family("monospace")),
+                    .child(match diagram_source(block.kind, code) {
+                        Ok(source) => {
+                            let shown = if block.kind == Kind::Draw {
+                                native::notation_source(&source)
+                                    .or_else(|| draw_edit::readable_code(&source))
+                                    .unwrap_or(source)
+                            } else {
+                                source
+                            };
+                            text(&shown, 14., pal::TEXT).font_family("monospace")
+                        }
+                        Err(error) => text(&error, 14., pal::ALERT),
+                    }),
             );
         }
         card.into_any_element()
@@ -546,6 +875,37 @@ impl Desk {
 #[cfg(test)]
 mod tests {
     use super::{Diagram, Kind, blocks, insertion};
+    #[test]
+    fn portable_markdown_converts_only_complete_supported_diagrams() {
+        let xml = r#"<mxfile><diagram id="stable"><mxGraphModel><root>
+          <mxCell id="0"/><mxCell id="1" parent="0"/>
+          <mxCell id="a" parent="1" vertex="1" value="Сохранённая подпись">
+            <mxGeometry width="150" height="50" as="geometry"/>
+          </mxCell>
+        </root></mxGraphModel></diagram></mxfile>"#;
+        let old = format!("До\n\n~~~~drawio\n{xml}\n~~~~\n\nПосле");
+        let copy = super::portable_markdown(&old).unwrap().unwrap();
+        assert!(copy.starts_with("До\n\n~~~~sema\n"));
+        assert!(copy.ends_with("\n~~~~\n\nПосле"));
+        assert!(copy.contains("Сохранённая подпись"));
+        assert!(!copy.contains("<mx"));
+        assert!(old.contains("<mx"));
+        assert!(super::portable_markdown(&copy).unwrap().is_none());
+        let invalid = format!("{old}\n\n```drawio\n<invalid/>\n```");
+        assert!(super::portable_markdown(&invalid).is_err());
+    }
+
+    #[test]
+    fn nested_legacy_source_is_private_and_never_partially_exported() {
+        let nested = "> ~~~draw.io\n> <mxGraphModel/>\n> ~~~";
+        assert!(super::has_legacy_blocks(nested));
+        assert!(super::portable_markdown(nested).is_err());
+        let preview = super::hide_legacy_markup(nested);
+        assert!(preview.contains("Схема Сёмы"));
+        assert!(!preview.contains("draw.io"));
+        assert!(!preview.contains("<mx"));
+    }
+
     #[test]
     fn all_starters_roundtrip_as_editable_blocks() {
         for kind in Kind::ALL {
@@ -557,7 +917,11 @@ mod tests {
             assert_eq!(found[0].kind, kind);
             assert_eq!(found[0].code, range);
             assert_eq!(&body[range], kind.template());
-            assert!(Diagram::parse(kind, kind.template()).is_some());
+            if kind == Kind::Draw {
+                assert!(super::draw_view::DrawView::parse(kind.template()).is_some());
+            } else {
+                assert!(Diagram::parse(kind, kind.template()).is_some());
+            }
             assert!(body[found[0].range.end..].contains("Текст после"));
             assert!(insertion(original, 1, kind).is_none());
         }

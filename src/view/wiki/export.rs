@@ -68,6 +68,14 @@ fn write_new(path: &Path, body: &str) -> io::Result<()> {
 
 impl Desk {
     pub(super) fn export_wiki(&mut self, page: WikiPage, cx: &mut Context<Self>) {
+        let body = match super::diagrams::portable_markdown(&page.body) {
+            Ok(body) => body.unwrap_or(page.body),
+            Err(error) => {
+                self.error = Some(format!("Не удалось сохранить копию. {error}"));
+                cx.notify();
+                return;
+            }
+        };
         let dir = dirs::document_dir()
             .or_else(dirs::home_dir)
             .unwrap_or_default();
@@ -76,7 +84,7 @@ impl Desk {
             let result = match dialog.await {
                 Ok(Ok(None)) => return,
                 Ok(Ok(path)) => cx.background_executor().spawn(async move {
-                    save_copy(path,&page.body)
+                    save_copy(path,&body)
                 }).await,
                 _ => Err(io::ErrorKind::Other.into()),
             };

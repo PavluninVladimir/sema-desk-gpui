@@ -101,6 +101,66 @@ void *desk_letter_new(void) {
     config.defaultWebpagePreferences.allowsContentJavaScript = NO;
     config.preferences.javaScriptCanOpenWindowsAutomatically = NO;
     config.preferences.fraudulentWebsiteWarningEnabled = NO;
+    // Inspect only the sanitised DOM in an isolated client world. Never interpolate
+    // sender text. Read geometry in batches before applying any layout changes.
+    // Re-measure after swapping inline images or resizing the reading pane.
+    NSString *fitLetter =
+        @"(() => {\n"
+        @"  function fitLetter() {\n"
+        @"    if (!document.body) return;\n"
+        @"    // Undo earlier changes before measuring a wider pane.\n"
+        @"    for (const el of document.querySelectorAll('[data-fit-row],[data-fit-width]')) {\n"
+        @"      el.removeAttribute('data-fit-row');\n"
+        @"      el.removeAttribute('data-fit-width');\n"
+        @"    }\n"
+        @"    // A repaired inner table may still be constrained by an outer column.\n"
+        @"    for (let pass = 0; pass < 3; pass++) {\n"
+        @"      const rows = new Set(), blocks = new Set();\n"
+        @"      for (const el of document.querySelectorAll('td,th,span,p,a,div')) {\n"
+        @"        if (el.hasAttribute('data-desk-alt')) continue;\n"
+        @"        const box = el.getBoundingClientRect();\n"
+        @"        if (!box.width || box.width > 110 || box.height < 25) continue;\n"
+        @"        const size = parseFloat(getComputedStyle(el).fontSize);\n"
+        @"        if (size < 8 || box.width >= size * 2.7 || box.height < size * 2.4) continue;\n"
+        @"        const text = [...el.childNodes].filter(n => n.nodeType === 3).map(n => n.textContent).join('').trim();\n"
+        @"        if (text.length < 4) continue;\n"
+        @"        for (let parent = el; parent && parent !== document.body; parent = parent.parentElement) {\n"
+        @"          if (parent.tagName === 'TR' && parent.children.length > 1 && !parent.hasAttribute('data-fit-row')) {\n"
+        @"            rows.add(parent);\n"
+        @"            break;\n"
+        @"          }\n"
+        @"          if (['TABLE','DIV','A'].includes(parent.tagName)) blocks.add(parent);\n"
+        @"        }\n"
+        @"      }\n"
+        @"      if (!rows.size && !blocks.size) break;\n"
+        @"      for (const row of rows) row.setAttribute('data-fit-row', '');\n"
+        @"      for (const block of blocks) block.setAttribute('data-fit-width', '');\n"
+        @"    }\n"
+        @"  }\n"
+        @"  function prepareLetter()\n"
+        @"  {\n"
+        @"    const cramped = [];\n"
+        @"    for (const el of document.querySelectorAll('td,p,span,div,strong,b,a,h1,h2,h3')) {\n"
+        @"      if (![...el.childNodes].some(n => n.nodeType === 3 && n.textContent.trim().length > 3)) continue;\n"
+        @"      const style = getComputedStyle(el), size = parseFloat(style.fontSize);\n"
+        @"      if (size >= 10 && parseFloat(style.lineHeight) < size) cramped.push(el);\n"
+        @"    }\n"
+        @"    for (const el of cramped) el.style.setProperty('line-height', '1.25', 'important');\n"
+        @"    fitLetter();\n"
+        @"  }\n"
+        @"  prepareLetter();\n"
+        @"  let width = innerWidth;\n"
+        @"  addEventListener('resize', () => {\n"
+        @"    if (width === innerWidth) return;\n"
+        @"    width = innerWidth;\n"
+        @"    fitLetter();\n"
+        @"  });\n"
+        @"  new MutationObserver(prepareLetter).observe(document.body, {childList:true});\n"
+        @"})();\n";
+    WKUserScript *layout = [[WKUserScript alloc] initWithSource:fitLetter
+        injectionTime:WKUserScriptInjectionTimeAtDocumentEnd forMainFrameOnly:YES
+        inContentWorld:WKContentWorld.defaultClientWorld];
+    [config.userContentController addUserScript:layout];
     DeskLetterView *web = [[DeskLetterView alloc] initWithFrame:NSMakeRect(0,0,320,240) configuration:config];
     web.navigationDelegate = web;
     web.wantsLayer = YES;
@@ -160,6 +220,18 @@ void desk_letter_load(void *ptr, const uint8_t *bytes, size_t count) {
         @"p{margin:0 0 .85em}p:last-child{margin-bottom:0}h1,h2,h3,h4{line-height:1.24;margin:.6em 0 .42em}"
         @"a[href]{color:#1f51c7;text-decoration:underline;cursor:pointer}pre{white-space:pre-wrap}"
         @"blockquote{border-left:3px solid #dfe4ea;margin:1em 0;padding-left:1em;color:#484d57}"
+        // Keep fixed mailing wrappers, spacer paragraphs and buttons within the reading pane.
+        @"div[style*=\"width:\"][style*=\"px;\"]:has(>table){width:auto!important}"
+        @"td[style*=\"display:block\"]>a[style*=\"display:block\"][style*=\"padding:\"]{min-width:min(8em,75vw)}"
+        @"@media(max-width:620px){[data-desk-alt]{max-width:min(16vw,8em)!important}}"
+        @"[data-fit-width]{width:100%!important;max-width:100%!important}"
+        @"tr[data-fit-row]{display:flex!important;flex-wrap:wrap!important;align-items:center}"
+        @"tr[data-fit-row]>td,tr[data-fit-row]>th{display:block!important;flex:1 1 auto;width:auto!important;max-width:100%!important;min-width:min(7em,100%)}"
+        @"p[style*=\"font-size:1px\"][style*=\"width:\"]{width:auto!important}"
+        @"body [data-desk-alt]{white-space:nowrap!important;overflow:hidden!important;text-overflow:ellipsis!important;line-height:1.3!important;max-height:1.4em!important}"
+        @"a:has(>table[style*=\"width:100%\"]){display:block!important;max-width:100%!important}"
+        @"a>table[style*=\"width:100%\"][style*=\"padding:\"]{box-sizing:border-box!important;table-layout:fixed!important}"
+        @"@media(max-width:620px){tr:has(>th+th):has(>th>table)>th{display:block!important;width:100%!important}}"
         @"body>:first-child{margin-top:0}</style></head><body>";
     web.revision++;
     web.loadState = 0;

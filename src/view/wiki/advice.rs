@@ -191,7 +191,7 @@ impl Desk {
         Button::new("wiki-advice")
             .small()
             .ghost()
-            .label("✦ Сёма  ▾")
+            .icon(Icon::default().path("icons/bot.svg"))
             .tooltip("Помощь с текстом · ⌘/Ctrl J")
             .on_click(cx.listener(|this, _, _, cx| this.toggle_wiki_advice(cx)))
     }

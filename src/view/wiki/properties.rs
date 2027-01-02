@@ -75,6 +75,14 @@ fn wiki_folds(body: &str) -> Vec<FoldRange> {
             offset = b.range.start;
         }
     }
+    // В обычном режиме длинный адрес картинки можно свернуть под
+    // разделяющей пустой строкой, не пряча соседние абзацы и разметку.
+    if body[n..].contains("](data:image/") {
+        ranges.extend(
+            embedded_images::editor_images(body, n).map(|(row, _)| FoldRange::new(row, row + 2)),
+        );
+        ranges.sort_by_key(|r| r.start_line);
+    }
     ranges
 }
 pub(super) fn fold(b: &mut EditorState, source: bool, cx: &mut Context<EditorState>) {
@@ -976,6 +984,21 @@ mod presentation_tests {
 
 #[cfg(test)]
 mod canvas_folds {
+    #[test]
+    fn image_fold_only_hides_the_data_line() {
+        let image = "![Пример](data:image/jpeg;base64,/9j/4AAQ)";
+        let body = format!("---\ntags: a\n---\nДо\n\n{image}\nПосле\n\n```text\n\n{image}\n```");
+        let ranges = super::wiki_folds(&body);
+        assert_eq!(
+            ranges
+                .iter()
+                .map(|r| (r.start_line, r.end_line))
+                .collect::<Vec<_>>(),
+            vec![(0, 3), (4, 6)]
+        );
+        assert!(super::wiki_folds(&format!("Текст\n{image}")).is_empty());
+    }
+
     #[test]
     fn only_visual_blocks_collapse_and_preserve_next_paragraph() {
         let body = "---\ntags: a\n---\nРусский\n```bpmn\n<definitions/>\n```\nЗдесь\n~~~excalidraw\n{}\n~~~\nТекст\n```mermaid\ngraph LR\n```";

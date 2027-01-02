@@ -1,12 +1,8 @@
 use super::*;
 
-pub(super) struct Canvas {
+pub(in crate::view::wiki::diagrams) struct Canvas {
     before_insert: Option<String>,
-    tool: Tool,
-}
-enum Tool {
-    Draw(draw_app::DrawApp),
-    Embedded(native::Session),
+    session: native::Session,
 }
 
 #[cfg(target_os = "macos")]
@@ -143,7 +139,7 @@ fn patch(
     code: &str,
 ) -> Result<(Range<usize>, String), &'static str> {
     let conflict = "Документ изменился или схема пересекает границу блока. Правки не применены.";
-    let size = "Вместе со схемой страница превышает 128 КБ. Уменьшите схему.";
+    let size = "Код схемы превышает 128 КиБ.";
     let code = code.trim_end_matches(['\r', '\n']);
     if code.len() > 128 * 1024 {
         return Err(size);
@@ -175,9 +171,6 @@ fn patch(
         }
         let (mut text, range) = insertion(body, at, block.kind).ok_or(conflict)?;
         text.replace_range(range.start - at..range.end - at, code);
-        if body.len() + text.len() > 128 * 1024 {
-            return Err(size);
-        }
         let mut next = body.to_owned();
         next.insert_str(at, &text);
         if !blocks(&next).iter().any(|b| {
@@ -191,9 +184,6 @@ fn patch(
     } else {
         if !valid(body, block, original, code) {
             return Err(conflict);
-        }
-        if body.len() - block.code.len() + code.len() > 128 * 1024 {
-            return Err(size);
         }
         Ok((block.code.clone(), code.into()))
     }
@@ -247,17 +237,12 @@ impl Desk {
                 }
             }
         }
-        let tool = match block.kind.launch {
-            Launch::Draw => draw_app::open(&original).map(Tool::Draw),
+        let session = match block.kind.launch {
             Launch::Local(entry) => {
                 let catalog = serde_json::Value::Array(processes).to_string();
                 match self.wiki.process_window.take() {
                     Some(Draft {
-                        input:
-                            Surface::Visual(Canvas {
-                                tool: Tool::Embedded(session),
-                                ..
-                            }),
+                        input: Surface::Visual(Canvas { session, .. }),
                         ..
                     }) if block.kind == Kind::Bpmn => session.switch(&original, limit, &catalog),
                     _ => {
@@ -265,7 +250,6 @@ impl Desk {
                     }
                 }
             }
-            .map(Tool::Embedded)
             .ok_or_else(|| {
                 format!(
                     "Не удалось открыть {}. Нужна сборка Desk для Mac со встроенным редактором.",
@@ -274,7 +258,7 @@ impl Desk {
             }),
             _ => return,
         };
-        let tool = match tool {
+        let session = match session {
             Ok(t) => t,
             Err(e) => {
                 self.error = Some(e);
@@ -284,68 +268,50 @@ impl Desk {
         };
         self.error = None;
         self.wiki.advice.clear();
-        let embedded = matches!(tool, Tool::Embedded(_));
         self.wiki.diagram_edit = Some(Draft {
             block,
             original,
             input: Surface::Visual(Canvas {
                 before_insert,
-                tool,
+                session,
             }),
         });
         cx.notify();
-        if embedded {
-            cx.spawn_in(win, async move |this, cx| {
-                loop {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(180))
-                        .await;
-                    let Ok(true) = this.update_in(cx, |this, win, cx| {
-                        let Some(Draft {
-                            input:
-                                Surface::Visual(Canvas {
-                                    tool: Tool::Embedded(session),
-                                    ..
-                                }),
-                            ..
-                        }) = &this.wiki.diagram_edit
-                        else {
-                            return false;
-                        };
-                        match session.poll() {
-                            Ok(None) => return true,
-                            Ok(Some(raw)) if !raw.is_empty() => this.apply_canvas(raw, win, cx),
-                            outcome => {
-                                this.end_canvas();
-                                if outcome.is_err() {
-                                    this.error = Some(
-                                        "Окно редактора недоступно. Документ не изменён.".into(),
-                                    )
-                                }
-                                cx.notify();
-                            }
-                        }
-                        false
-                    }) else {
-                        break;
+        cx.spawn_in(win, async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(180))
+                    .await;
+                let Ok(true) = this.update_in(cx, |this, win, cx| {
+                    let Some(Draft {
+                        input: Surface::Visual(Canvas { session, .. }),
+                        ..
+                    }) = &this.wiki.diagram_edit
+                    else {
+                        return false;
                     };
-                }
-            })
-            .detach();
-        }
+                    match session.poll() {
+                        Ok(None) => return true,
+                        Ok(Some(raw)) if !raw.is_empty() => this.apply_canvas(raw, win, cx),
+                        outcome => {
+                            this.end_canvas();
+                            if outcome.is_err() {
+                                this.error =
+                                    Some("Окно редактора недоступно. Документ не изменён.".into())
+                            }
+                            cx.notify();
+                        }
+                    }
+                    false
+                }) else {
+                    break;
+                };
+            }
+        })
+        .detach();
     }
     fn end_canvas(&mut self) {
-        if let Some(Draft {
-            input:
-                Surface::Visual(Canvas {
-                    tool: Tool::Draw(app),
-                    ..
-                }),
-            ..
-        }) = self.wiki.diagram_edit.take()
-        {
-            app.cleanup()
-        }
+        self.wiki.diagram_edit = None;
         self.error = None;
     }
     fn apply_canvas(&mut self, raw: String, win: &mut Window, cx: &mut Context<Self>) {
@@ -370,22 +336,21 @@ impl Desk {
                 return;
             }
         };
-        let link = match &canvas.tool {
-            Tool::Embedded(session) if d.block.kind == Kind::Bpmn => {
-                session.target().and_then(|key| {
-                    let own = process_key(&e.page.id, &raw)?;
-                    let dest = self
-                        .doc
-                        .as_ref()?
-                        .wiki
-                        .as_ref()?
-                        .processes
-                        .iter()
-                        .find(|p| entry_key(p) == key && key != own)?;
-                    Some((own, key, dest.page_id.clone(), dest.page_id == e.page.id))
-                })
-            }
-            _ => None,
+        let link = if d.block.kind == Kind::Bpmn {
+            canvas.session.target().and_then(|key| {
+                let own = process_key(&e.page.id, &raw)?;
+                let dest = self
+                    .doc
+                    .as_ref()?
+                    .wiki
+                    .as_ref()?
+                    .processes
+                    .iter()
+                    .find(|p| entry_key(p) == key && key != own)?;
+                Some((own, key, dest.page_id.clone(), dest.page_id == e.page.id))
+            })
+        } else {
+            None
         };
         let changed = body.get(range.clone()) != Some(text.as_str());
         if changed {
@@ -459,8 +424,7 @@ impl Desk {
     }
     pub(super) fn canvas_panel(&self, cx: &mut Context<Self>) -> AnyElement {
         let d = self.wiki.diagram_edit.as_ref().unwrap();
-        let draw = d.block.kind == Kind::Draw;
-        let mut actions = h_flex().gap(px(8.)).child(
+        let actions = h_flex().gap(px(8.)).child(
             Button::new("canvas-cancel")
                 .ghost()
                 .label("Отмена")
@@ -469,43 +433,12 @@ impl Desk {
                     cx.notify()
                 })),
         );
-        if draw {
-            actions = actions.child(
-                Button::new("apply-draw")
-                    .primary()
-                    .label("Применить к документу")
-                    .on_click(cx.listener(|this, _, win, cx| {
-                        let Some(Draft {
-                            input:
-                                Surface::Visual(Canvas {
-                                    tool: Tool::Draw(app),
-                                    ..
-                                }),
-                            ..
-                        }) = &this.wiki.diagram_edit
-                        else {
-                            return;
-                        };
-                        match app.read() {
-                            Ok(raw) => this.apply_canvas(raw, win, cx),
-                            Err(e) => {
-                                this.error = Some(e);
-                                cx.notify()
-                            }
-                        }
-                    })),
-            );
-        }
         let mut panel = v_flex()
             .p(px(24.))
             .gap(px(14.))
             .child(text(d.block.kind.label(), 20., pal::TEXT).font_weight(FontWeight::SEMIBOLD))
             .child(text(
-                if draw {
-                    "Сохраните схему в окне draw.io (⌘S), вернитесь сюда и примените изменения."
-                } else {
-                    "Сохраните схему в окне графического редактора."
-                },
+                "Сохраните схему в окне графического редактора.",
                 15.,
                 pal::MUTED,
             ));
@@ -521,7 +454,7 @@ mod tests {
     use super::{Block, Kind, blocks, patch};
     #[test]
     fn insert_reopen_and_edit_only_selected_canvas() {
-        for kind in [Kind::Draw, Kind::Sketch, Kind::Bpmn] {
+        for kind in [Kind::Sketch, Kind::Bpmn] {
             let mut body = "Вступление\nИтог".to_owned();
             let at = "Вступление".len();
             let b = Block {
@@ -554,8 +487,11 @@ mod tests {
             code: at..at,
             range: at..at,
         };
-        for body in ["```plain\nbody\n```".to_string(), "a".repeat(128 * 1024)] {
-            assert!(patch(&body, &b, "", Some(&body), Kind::Draw.template()).is_err());
-        }
+        let nested = "```plain\nbody\n```";
+        assert!(patch(nested, &b, "", Some(nested), Kind::Draw.template()).is_err());
+        let body = "a".repeat(500 * 1024);
+        assert!(patch(&body, &b, "", Some(&body), Kind::Draw.template()).is_ok());
+        let large_diagram = "a".repeat(128 * 1024 + 1);
+        assert!(patch(&body, &b, "", Some(&body), &large_diagram).is_err());
     }
 }

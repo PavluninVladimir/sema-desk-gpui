@@ -72,7 +72,21 @@ fn main() {
         return;
     }
     watch_signals();
-    gpui_kit::application().with_assets(gpui_kit::assets::AllAssets).run(|cx: &mut App| {
+    let application = gpui_kit::application().with_assets(gpui_kit::assets::AllAssets);
+    let launch_waiting = std::rc::Rc::new(std::cell::Cell::new(None));
+    let pending = launch_waiting.clone();
+    let app = std::rc::Rc::new(std::cell::RefCell::new(None::<gpui_kit::AsyncApp>));
+    let event_app = app.clone();
+    application.on_open_urls(move |urls| {
+        if let Some(port) = urls.iter().rev().find_map(|url| view::local_waiting::parse_url(url)) {
+            let handler = event_app.borrow().clone();
+            if !handler.is_some_and(|app| app.update(|cx| view::open_menu_waiting(port, cx))) {
+                pending.set(Some(port));
+            }
+        }
+    });
+    application.run(move |cx: &mut App| {
+        app.replace(Some(cx.to_async()));
         gpui_kit::init(cx);
         #[cfg(target_os = "macos")]
         server::observe_vault_events();
@@ -94,7 +108,7 @@ fn main() {
             server::shutdown();
             async {}
         }).detach();
-        cx.on_action(|_: &Quit, cx: &mut App| cx.quit());
+        cx.on_action(|_: &Quit, cx: &mut App| view::quit(cx));
         bind_space_keys(cx);
         cx.on_action(|_: &About, cx: &mut App| view::about(cx));
         cx.on_action(|_: &OpenSettings, cx: &mut App| view::open_settings(cx));
@@ -124,7 +138,18 @@ fn main() {
             window_min_size: Some(size(px(900.), px(560.))),
             ..Default::default()
         };
-        gpui_kit::open_window(options, cx, |_, cx| cx.new(view::Workspace::new)).detach_and_log_err(cx);
+        gpui_kit::open_window(options, cx, move |win, cx| {
+            let workspace = cx.new(view::Workspace::new);
+            let owner = workspace.downgrade();
+            win.on_window_should_close(cx, move |win, cx| {
+                owner.update(cx, |workspace, cx| workspace.guard_code_close(win, false, cx))
+                    .unwrap_or(true)
+            });
+            if let Some(port) = launch_waiting.take() {
+                view::open_menu_waiting(port, cx);
+            }
+            workspace
+        }).detach_and_log_err(cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();

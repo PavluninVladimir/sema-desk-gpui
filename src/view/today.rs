@@ -79,7 +79,7 @@ fn menu_link(id: impl Into<String>, target: &str, cx: &mut Context<Desk>) -> Sta
             }
         }))
 }
-fn project_rows(doc: &dsl::Document) -> impl Iterator<Item = &dsl::PanelItem> {
+pub(super) fn project_rows(doc: &dsl::Document) -> impl Iterator<Item = &dsl::PanelItem> {
     doc.panel.iter().filter(|p| {
         p.id.starts_with(TASKS)
             && p.id.contains('@')
@@ -210,7 +210,7 @@ impl Desk {
             .filter(|_| !wiki && doc.active_panel != "memory")
             .map(|s| s.read(cx).value().trim().to_lowercase())
             .unwrap_or_default();
-        let section_id = current_section(doc);
+        let section_id = if self.openspec.open {openspec::ALL} else if self.code.open {"code"} else {current_section(doc)};
         let today = section_id == TODAY;
         let count = doc
             .components
@@ -316,7 +316,10 @@ impl Desk {
                 )
                 .when_some(count, |d, n| d.child(text(&n.to_string(), 14., ink)))
         };
+        let scoped = !(self.code.open && self.code.all_projects || self.openspec.open && self.openspec.all_projects)
+            && project_rows(doc).any(|p|active_project(doc,p));
         menu = menu
+            .child(text("Все проекты", 13., pal::MUTED).font_weight(FontWeight::SEMIBOLD).px(px(10.)).flex_none())
             .child(nav(
                 "icons/sun-moon.svg",
                 "Сегодня",
@@ -329,7 +332,7 @@ impl Desk {
                 "icons/list-checks.svg",
                 "Все задачи",
                 TASKS,
-                section_id == TASKS,
+                !scoped && section_id == TASKS,
                 None,
                 cx,
             ))
@@ -337,11 +340,28 @@ impl Desk {
                 "icons/book-open.svg",
                 "Вики",
                 WIKI,
-                section_id == WIKI,
+                !scoped && section_id == WIKI,
                 None,
                 cx,
             ))
-            .child(nav("icons/blocks.svg","Схемы",wiki::GALLERY,section_id==wiki::GALLERY,None,cx))
+            .child(div().id("wiki-open-code").focusable().tab_stop(true)
+                .role(accesskit::Role::Link).aria_label("Код").focus_visible(|d| d.underline())
+                .flex().items_center().gap(px(14.)).flex_none()
+                .rounded(px(8.)).px(px(12.)).h(px(if short {29.} else {36.})).cursor_pointer()
+                .when(self.code.open && self.code.all_projects,|d|d.bg(c(pal::ACCENT_BG)))
+                .hover(|d|d.bg(c(pal::SUBTLE))).child(icon("icons/git-branch.svg",16.))
+                .child(text("Код",15.,if self.code.open && self.code.all_projects {pal::ACCENT}else{pal::TEXT}))
+                .on_click(cx.listener(|this,_,win,cx|{
+                    if !this.busy && !(this.code.open && this.code.all_projects) {
+                        let path=this.code.all_paths().into_iter().next();
+                        this.open_project_code(path,true,win,cx)
+                    }
+                })))
+            .child(nav(
+                "icons/list-checks.svg", "Замысел", openspec::ALL,
+                self.openspec.open && self.openspec.all_projects, None, cx,
+            ))
+            .child(nav("icons/blocks.svg","Схемы",wiki::GALLERY,!scoped && section_id==wiki::GALLERY,None,cx))
             .child(nav(
                 "icons/brain.svg",
                 "Память",
@@ -362,16 +382,11 @@ impl Desk {
         let mut middle = v_flex().id("workspace-links").w_full().flex_1().min_h_0()
             .gap(px(if short { 1. } else { 4. })).overflow_y_scroll();
         let mut list = v_flex().flex_none().w_full().gap(px(if short { 1. } else { 4. }));
-        let base = dsl::PanelItem {
-            id: if section_id==wiki::GALLERY{wiki::GALLERY}else{WIKI}.into(),
-            title: if section_id==wiki::GALLERY{"Все проекты"}else{"Общая база"}.into(),
-            ..Default::default()
-        };
         list = list.child(
             h_flex()
                 .items_center()
                 .justify_between()
-                .child(section("Проекты"))
+                .child(section(&format!("Мои проекты · {}", project_rows(doc).count())))
                 .child(
                     menu_link("day-create-project", ADD, cx)
                         .aria_label("Создать проект")
@@ -381,11 +396,11 @@ impl Desk {
                         .child(icon("icons/plus.svg", 15.)),
                 ),
         );
-        for (i, p) in project_rows(doc).chain(wiki.then_some(&base)).enumerate() {
+        for (i, p) in project_rows(doc).enumerate() {
             if !p.title.to_lowercase().contains(&q) {
                 continue;
             }
-            let selected = active_project(doc, p);
+            let selected = !(self.code.open && self.code.all_projects || self.openspec.open && self.openspec.all_projects) && active_project(doc, p);
             let full_title = p.title.clone();
             list = list.child(
                 menu_link(format!("day-project-{i}"), &p.id, cx)
@@ -440,7 +455,7 @@ impl Desk {
             }
         }
         middle = middle.child(list);
-        if let Some(w) = &doc.wiki && section_id!=wiki::GALLERY {
+        if let Some(w) = &doc.wiki && section_id!=wiki::GALLERY && !self.code.open && !self.openspec.open {
             middle = middle.child(self.wiki_tree(doc, w, cx));
         }
         menu.child(middle)

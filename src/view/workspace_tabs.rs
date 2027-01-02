@@ -1,6 +1,8 @@
 //! Главное меню рабочей области и отдельный выбор статуса в задачах.
-//! Сервер задаёт набор доступных адресов. Не конструируем ссылок сами.
+//! Сервер задаёт адреса разделов. «Пароли» открываются локальной командой приложения.
 use super::*;
+
+pub(super) const PASSWORDS_TAB: &str = "local:project-passwords";
 
 const ROOT: &str = "tasks:personal";
 const TITLES: [&str; 7] = [
@@ -10,7 +12,7 @@ const TITLES: [&str; 7] = [
     "Доска",
     "Календарь",
     "Доступ",
-    "Проект",
+    "Настройки проекта",
 ];
 const STATES: [&str; 3] = ["Открытые", "В работе", "Выполненные"];
 
@@ -102,17 +104,103 @@ fn rows(doc: &dsl::Document) -> Option<Rows> {
     })
 }
 
+fn project_passwords_scope(doc: &dsl::Document) -> Option<crate::api::LocalSecrets> {
+    let (page, id) = doc.screen.split_once('@')?;
+    if page != ROOT && !page.starts_with("tasks:personal~") {
+        return None;
+    }
+    let scope = crate::api::LocalSecrets::for_project(id)?;
+    today::project_rows(doc)
+        .any(|project| project.id.split_once('@').is_some_and(|(_, key)| key == id))
+        .then_some(scope)
+}
+
+fn insert_passwords_tab(primary: &mut Vec<dsl::Filter>) {
+    let index = primary
+        .iter()
+        .position(|item| matches!(tab(&item.id), Some(Tab::Main(5))))
+        .map_or(primary.len(), |index| index + 1);
+    primary.insert(
+        index,
+        dsl::Filter {
+            id: PASSWORDS_TAB.into(),
+            title: "Пароли".into(),
+            ..Default::default()
+        },
+    );
+}
+
 impl Desk {
+    pub(super) fn current_project_passwords_scope(&self) -> Option<crate::api::LocalSecrets> {
+        if self.client.as_ref()?.secret_scope().is_some() || self.space_panel || self.dock.embedded
+        {
+            return None;
+        }
+        project_passwords_scope(self.doc.as_ref()?)
+    }
+
     pub(super) fn workspace_tabs(
         &self,
         doc: &dsl::Document,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        let passwords = self.current_project_passwords_scope();
+        let ordered = rows(doc);
+        let standard_tabs = ordered.is_some();
         let Rows {
-            primary,
-            states,
-            active,
-        } = rows(doc)?;
+            mut primary,
+            mut states,
+            mut active,
+        } = ordered.or_else(|| {
+            passwords.as_ref().map(|_| Rows {
+                primary: doc.tabs.clone(),
+                states: Vec::new(),
+                active: doc.active_tab.clone(),
+            })
+        })?;
+        if standard_tabs
+            && doc
+                .screen
+                .split_once('@')
+                .is_some_and(|(_, key)| !key.is_empty())
+            && primary.iter().any(|t| tab(&t.id) == Some(Tab::Main(6)))
+        {
+            let at = primary
+                .iter()
+                .position(|t| t.title == "Задачи")
+                .map_or(1, |i| i + 1)
+                .min(primary.len());
+            primary.insert(
+                at,
+                dsl::Filter {
+                    id: "local:project-code".into(),
+                    title: "Код".into(),
+                    ..Default::default()
+                },
+            );
+            primary.insert(
+                at + 1,
+                dsl::Filter {
+                    id: openspec::PROJECT_TAB.into(),
+                    title: "Замысел".into(),
+                    ..Default::default()
+                },
+            );
+            if self.openspec.open {
+                active = openspec::PROJECT_TAB.into();
+                states.clear();
+            } else if self.code.open {
+                active = "local:project-code".into();
+                states.clear();
+            }
+        }
+        if let Some(scope) = passwords {
+            insert_passwords_tab(&mut primary);
+            if self.local_project_secrets_visible(&scope) {
+                active = PASSWORDS_TAB.into();
+                states.clear();
+            }
+        }
         let mut strip = v_flex()
             .w_full()
             .min_w_0()
@@ -168,8 +256,13 @@ impl Desk {
 
 #[cfg(test)]
 mod tests {
-    use super::{ROOT, STATES, TITLES, rows};
-    use crate::dsl::{Document, Filter};
+    use super::{
+        PASSWORDS_TAB, ROOT, STATES, TITLES, insert_passwords_tab, project_passwords_scope, rows,
+    };
+    use crate::{
+        api::LocalSecrets,
+        dsl::{Document, Filter, PanelItem},
+    };
 
     fn document(current: &str, links: &[&str]) -> Document {
         Document {
@@ -266,6 +359,52 @@ mod tests {
                 .is_empty()
         );
     }
+    #[test]
+    fn passwords_follow_access_for_every_real_project_page() {
+        for page in [
+            "~wiki",
+            "~working",
+            "~hub:board",
+            "~hub:list",
+            "~hub:calendar",
+            "~hub:access",
+            "~hub:summary",
+            "~manage",
+            "~hub:files",
+        ] {
+            let mut doc = document(
+                &format!("{page}@Project"),
+                &[
+                    "~wiki@Project",
+                    "~hub:access@Project",
+                    "~hub:summary@Project",
+                ],
+            );
+            assert!(project_passwords_scope(&doc).is_none());
+            doc.panel.push(PanelItem {
+                id: "tasks:personal~wiki@Project".into(),
+                title: "Проект".into(),
+                group: "Проекты".into(),
+                ..Default::default()
+            });
+            assert_eq!(
+                project_passwords_scope(&doc),
+                LocalSecrets::for_project("Project")
+            );
+            let mut tabs = rows(&doc).unwrap().primary;
+            insert_passwords_tab(&mut tabs);
+            assert_eq!(
+                tabs.iter().map(|t| t.title.as_str()).collect::<Vec<_>>(),
+                ["Вики", "Доступ", "Пароли", "Настройки проекта"]
+            );
+            assert_eq!(tabs[2].id, PASSWORDS_TAB);
+            doc.screen = "tasks:personal~wiki".into();
+            assert!(project_passwords_scope(&doc).is_none());
+            doc.screen = format!("{ROOT}{page}@Other");
+            assert!(project_passwords_scope(&doc).is_none());
+        }
+    }
+
     #[test]
     fn workspace_tabs_leave_other_panels_and_unknown_options_untouched() {
         assert!(rows(&document("~wiki", &["~wiki", "~new-kind"])).is_none());

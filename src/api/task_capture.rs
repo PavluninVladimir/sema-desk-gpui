@@ -31,6 +31,7 @@ impl Client {
             .agent
             .post(&format!("{}/api/tasks/quick", self.base))
             .header("Authorization", &format!("Bearer {}", self.token))
+            .header("X-Sema-Profile-Peer", &self.profile_peer)
             .header("X-Sema-Layout", "desk")
             .header("X-Sema-TZ", &self.tz)
             .config()
@@ -38,6 +39,7 @@ impl Client {
             .timeout_global(Some(Duration::from_secs(8)))
             .build()
             .send_json(serde_json::json!({"screen":screen,"text":text,"token":token}))?;
+        check_profile_response(response.headers())?;
         let status = response.status().as_u16();
         let data: Preview = response.body_mut().with_config().limit(65536).read_json()?;
         if status != 200 || !data.error.is_empty() {

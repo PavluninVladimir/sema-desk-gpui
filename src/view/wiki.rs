@@ -1,7 +1,13 @@
 mod advice;
 mod commands;
+mod diagram_agent;
+mod diagram_objects;
+mod diagram_task;
 mod diagrams;
+mod embedded_images;
 mod gallery;
+mod inspector;
+mod snippet;
 pub(super) use gallery::GALLERY;
 mod drafts;
 mod export;
@@ -11,6 +17,7 @@ use crate::dsl::{WikiPage, WikiWorkspace};
 use gpui_kit::component::input::{
     Editor as MarkdownEditor, EditorState, InputEvent, TextDecoration,
 };
+use gpui_kit::base::Side;
 
 const ROOT: &str = "tasks:personal~wiki";
 fn scope(project: &str) -> String {
@@ -23,6 +30,21 @@ fn scope(project: &str) -> String {
 fn view(id: &str) -> String {
     format!("{ROOT}:view:{id}")
 }
+pub(in crate::view) fn delete_page_action(p: &WikiPage) -> dsl::Action {
+    dsl::Action {
+        action: "desk_wiki_delete".into(),
+        target: format!("{}~{}", p.version, p.id),
+        label: "Удалить страницу".into(),
+        style: "destructive".into(),
+        confirm: format!(
+            "Удалить страницу «{}» и её историю версий? Дочерние страницы останутся и поднимутся на уровень выше.",
+            p.title
+        ),
+        confirm_ok: "Удалить страницу".into(),
+        ..Default::default()
+    }
+}
+
 fn params(p: &WikiPage) -> HashMap<String, String> {
     HashMap::from([
         ("title".into(), p.title.clone()),
@@ -35,10 +57,14 @@ fn params(p: &WikiPage) -> HashMap<String, String> {
 #[derive(Default)]
 pub(super) struct State {
     editor: Option<Editor>,
+    image_cache: std::cell::RefCell<embedded_images::Cache>,
     search: Option<Entity<InputState>>,
     closed: HashSet<String>,
     picker: &'static str,
     extras: bool,
+    revision: usize,
+    snippet: Option<snippet::Active>,
+    link_form: Option<usize>,
     focus_mode: bool,
     expanded: bool,
     templates: bool,
@@ -48,6 +74,10 @@ pub(super) struct State {
     line_numbers: bool,
     tasks_open: bool,
     diagram_edit: Option<diagrams::Draft>,
+    draw_fullscreen: Option<diagrams::Fullscreen>,
+    draw_menu: Option<diagrams::DrawMenu>,
+    diagram_objects: diagram_objects::Objects,
+    diagram_proposal: diagram_agent::ProposalState,
     zoom: std::collections::HashMap<usize, i32>,
     show_code: HashSet<usize>,
     pub(super) new_canvas: Option<diagrams::Kind>,
@@ -92,6 +122,8 @@ impl State {
     }
     pub(super) fn leave_page(&mut self) {
         self.editor = None;
+        self.snippet = None;
+        self.image_cache.get_mut().clear();
         self.reading = false;
         self.templates = false;
         self.choice = 0;
@@ -101,10 +133,16 @@ impl State {
         self.source = false;
         self.picker = "";
         self.extras = false;
+        self.revision = 0;
+        self.link_form = None;
         self.tasks_open = false;
         self.show_code.clear();
         self.zoom.clear();
         self.diagram_edit = None;
+        self.draw_fullscreen = None;
+        self.draw_menu = None;
+        self.diagram_objects = Default::default();
+        self.diagram_proposal.clear();
         self.advice.clear();
         self.expanded = false;
         self.focus_mode = false;
@@ -116,24 +154,66 @@ impl State {
 struct Editor {
     recovery: Option<WikiPage>,
     page: WikiPage,
-    title: Entity<InputState>,
+    title: Entity<TextareaState>,
     body: Entity<EditorState>,
+    previews: Rc<embedded_images::EditorPreviews>,
     dirty: bool,
     saving: bool,
     serial: u64,
     after: Option<String>,
     error: Option<String>,
 }
+fn wiki_saved_title(title: &str) -> String {
+    title
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 impl Editor {
     fn snapshot(&self, cx: &App) -> WikiPage {
         WikiPage {
-            title: self.title.read(cx).value().trim().to_owned(),
+            title: wiki_saved_title(&self.title.read(cx).value()),
             body: self.body.read(cx).value().to_string(),
             ..self.page.clone()
         }
     }
 }
 impl Desk {
+    fn wiki_draft_root(&self) -> std::path::PathBuf {
+        let Some(peer) = self
+            .client
+            .as_ref()
+            .map(Client::profile_peer)
+            .filter(|peer| *peer != "local")
+        else {
+            return self.profile.data.clone();
+        };
+        let namespace = peer
+            .as_bytes()
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+        self.profile.data.join("server-profiles").join(namespace)
+    }
+
+    pub(super) fn preserve_profile_wiki(&self, cx: &App) -> Option<String> {
+        let editor = self
+            .wiki
+            .editor
+            .as_ref()
+            .filter(|editor| editor.dirty || editor.saving)?;
+        let draft = editor.snapshot(cx);
+        let _ = drafts::save(&self.wiki_draft_root(), &draft, &self.screen);
+        Some(format!(
+            "{}
+{}",
+            draft.title, draft.body
+        ))
+    }
+
     pub(super) fn init_wiki(
         &mut self,
         doc: &dsl::Document,
@@ -157,15 +237,26 @@ impl Desk {
             .detach();
             self.wiki.search = Some(search);
         }
+        if !doc.screen.contains("~wiki:view:") {
+            self.start_article_editor(doc, w, window, cx);
+        }
+    }
+    fn start_article_editor(
+        &mut self,
+        doc: &dsl::Document,
+        w: &WikiWorkspace,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let p = &w.current;
-        if p.id.is_empty()
-            || doc.screen.contains("~wiki:view:")
-            || self.wiki.editor.as_ref().is_some_and(|e| e.page.id == p.id)
-        {
+        if p.id.is_empty() || self.wiki.editor.as_ref().is_some_and(|e| e.page.id == p.id) {
             return;
         }
         let title = cx.new(|cx| {
-            InputState::new(window, cx)
+            TextareaState::new(window, cx)
+                .auto_grow(1, 6)
+                .soft_wrap(true)
+                .submit_on_enter(true)
                 .placeholder("Название страницы")
                 .default_value(p.title.clone())
         });
@@ -173,6 +264,8 @@ impl Desk {
             EditorState::new(window, cx)
                 .language("sema-wiki")
                 .line_number(self.wiki.line_numbers)
+                // Поля заголовка и текста начинаются с общего левого отступа.
+                .gutter_side(Side::Right)
                 .soft_wrap(true)
                 .folding(true)
                 .smart_indent(false)
@@ -189,7 +282,11 @@ impl Desk {
             })
             .map(|(_, _, at)| at);
         let section = self.wiki.section.take().filter(|(id, _)| id == &p.id);
+        let previews = embedded_images::EditorPreviews::new(&body);
         let decorations = body.update(cx, |field, cx| {
+            field.set_spacer_provider(Some(previews.clone()), cx);
+            let placeholders = previews.clone();
+            field.set_fold_placeholder_renderer(Some(Rc::new(move |row| placeholders.render(row))), cx);
             field.set_highlighter_factory(
                 std::rc::Rc::new(|_| Some(Box::new(properties::WikiLines))),
                 cx,
@@ -224,7 +321,7 @@ impl Desk {
             {
                 match ev {
                     InputEvent::Change => this.wiki_changed(cx),
-                    InputEvent::PressEnter { .. } => {
+                    InputEvent::PressEnter { shift: false, .. } => {
                         e.body.update(cx, |field, cx| field.focus(win, cx))
                     }
                     _ => {}
@@ -232,6 +329,7 @@ impl Desk {
             }
         })
         .detach();
+        let mut previous_len = p.body.len();
         let mut has_meeting = properties::document_tags(&p.body)
             .iter()
             .any(|t| t.to_lowercase() == "встреча");
@@ -242,6 +340,14 @@ impl Desk {
                 if matches!(ev, InputEvent::Change)
                     && this.wiki.editor.as_ref().is_some_and(|e| e.body == *field)
                 {
+                    let len = field.read(cx).value().len();
+                    if len > previous_len + 256
+                        && !this.wiki.source
+                        && field.read(cx).value().contains("](data:image/")
+                    {
+                        field.update(cx, |b, cx| properties::fold(b, false, cx));
+                    }
+                    previous_len = len;
                     this.wiki_changed(cx);
                     let present = properties::document_tags(&field.read(cx).value())
                         .iter()
@@ -269,7 +375,7 @@ impl Desk {
             },
         )
         .detach();
-        let recovery = drafts::load(&self.profile.data, p, &doc.screen, &w.pages);
+        let recovery = drafts::load(&self.wiki_draft_root(), p, &doc.screen, &w.pages);
         if recovery.is_none() {
             if p.title.is_empty() {
                 title.update(cx, |field, cx| field.focus(window, cx))
@@ -282,6 +388,7 @@ impl Desk {
             page: p.clone(),
             title,
             body,
+            previews,
             dirty: false,
             saving: false,
             serial: 0,
@@ -323,20 +430,34 @@ impl Desk {
                 .as_ref()
                 .is_some_and(|e| e.recovery.is_none())
         {
-            self.open_canvas(
-                diagrams::Block {
-                    kind,
-                    code: 0..0,
-                    range: 0..0,
-                },
-                kind.template().into(),
-                Some(String::new()),
-                window,
-                cx,
-            );
+            let block = diagrams::Block {
+                kind,
+                code: 0..0,
+                range: 0..0,
+            };
+            if kind == diagrams::Kind::Draw {
+                match diagrams::draw_edit::starter() {
+                    Ok(xml) => {
+                        self.start_native_diagram(block, xml, Some(String::new()), window, cx)
+                    }
+                    Err(error) => {
+                        self.error = Some(error);
+                        cx.notify();
+                    }
+                }
+            } else {
+                self.open_canvas(
+                    block,
+                    kind.template().into(),
+                    Some(String::new()),
+                    window,
+                    cx,
+                );
+            }
         }
     }
     fn wiki_changed(&mut self, cx: &mut Context<Self>) {
+        let draft_root = self.wiki_draft_root();
         let Some(e) = &mut self.wiki.editor else {
             return;
         };
@@ -348,7 +469,7 @@ impl Desk {
         e.error = None;
         let serial = e.serial;
         if e.page.version == 0 && !e.saving {
-            let _ = drafts::save(&self.profile.data, &e.snapshot(cx), &self.screen);
+            let _ = drafts::save(&draft_root, &e.snapshot(cx), &self.screen);
         }
         let id = e.title.entity_id();
         cx.spawn(async move |this, cx| {
@@ -390,6 +511,7 @@ impl Desk {
         true
     }
     fn save_wiki(&mut self, cx: &mut Context<Self>) {
+        let draft_root = self.wiki_draft_root();
         let Some(e) = &mut self.wiki.editor else {
             return;
         };
@@ -406,7 +528,7 @@ impl Desk {
             }
             p.title = "Без названия".into();
         }
-        let backed_up = drafts::save(&self.profile.data, &p, &self.screen).is_ok();
+        let backed_up = drafts::save(&draft_root, &p, &self.screen).is_ok();
         let Some(client) = self.client.clone() else {
             self.wiki.process_window = None;
             self.wiki.process_target = None;
@@ -456,7 +578,7 @@ impl Desk {
                 match result {
                     Ok(w) => {
                         if !e.dirty {
-                            drafts::clear(&this.profile.data, &p)
+                            drafts::clear(&draft_root, &p)
                         }
                         e.page.version = w.current.version;
                         e.page.updated = w.current.updated;
@@ -543,6 +665,25 @@ fn candidates(w: &WikiWorkspace, p: &WikiPage) -> Vec<(String, String)> {
     out
 }
 impl Desk {
+    pub(in crate::view) fn wiki_delete_control(
+        &self,
+        id: String,
+        action: dsl::Action,
+        unsaved: bool,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        Button::new(eid(id))
+            .small()
+            .ghost()
+            .icon(Icon::default().path(reader::TRASH))
+            .tooltip("Удалить страницу")
+            .accessibility_label("Удалить страницу")
+            .disabled(self.busy || unsaved)
+            .on_click(cx.listener(move |this, _, win, cx| {
+                this.run(action.clone(), HashMap::new(), false, win, cx)
+            }))
+    }
+
     fn wiki_nav(
         &self,
         id: String,
@@ -565,7 +706,9 @@ impl Desk {
             .role(accesskit::Role::Link)
             .aria_label(s(label))
             .focus_visible(|d| d.underline())
-            .tooltip(move |win,cx| gpui_kit::component::tooltip::Tooltip::new(full_title.clone()).build(win,cx))
+            .tooltip(move |win, cx| {
+                gpui_kit::component::tooltip::Tooltip::new(full_title.clone()).build(win, cx)
+            })
             .hover(|el| el.bg(c(pal::SURFACE)))
             .when(active, |el| el.bg(c(pal::ACCENT_BG)))
             .child(text(label, 14., if active { pal::ACCENT } else { pal::TEXT }).truncate())
@@ -573,7 +716,11 @@ impl Desk {
             .into_any_element()
     }
     fn wiki_toggle(&self, id: String, title: &str, cx: &mut Context<Self>) -> Button {
-        let action = if self.wiki.closed.contains(&id) { "Развернуть" } else { "Свернуть" };
+        let action = if self.wiki.closed.contains(&id) {
+            "Развернуть"
+        } else {
+            "Свернуть"
+        };
         Button::new(eid(format!("fold-{id}")))
             .accessibility_label(s(&format!("{action} · {title}")))
             .tooltip(action)
@@ -809,8 +956,98 @@ fn check(line: &str) -> Option<bool> {
         _ => None,
     }
 }
+fn single_diagram(body: &str) -> Option<diagrams::Block> {
+    let start = diagram_objects::body_start(body);
+    if !body[start..].contains("```") && !body[start..].contains("~~~") {
+        return None;
+    }
+    let mut blocks = diagrams::blocks(body).into_iter();
+    let block = blocks.next()?;
+    if blocks.next().is_some()
+        || !body.get(start..block.range.start)?.trim().is_empty()
+        || !body.get(block.range.end..)?.trim().is_empty()
+    {
+        return None;
+    }
+    Some(block)
+}
+
 impl Desk {
     fn wiki_markdown(
+        &self,
+        w: &WikiWorkspace,
+        raw: &str,
+        index: usize,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let images = embedded_images::standalone_images(raw);
+        if images.is_empty() {
+            return self.wiki_markdown_text(w, raw, index, cx);
+        }
+        let mut page = v_flex().min_w_0().w_full().gap(px(8.));
+        let mut at = 0;
+        for image in images {
+            if !raw[at..image.range.start].trim().is_empty() {
+                page = page.child(self.wiki_markdown_text(
+                    w,
+                    &raw[at..image.range.start],
+                    index + at,
+                    cx,
+                ));
+            }
+            let decoded =
+                self.wiki
+                    .image_cache
+                    .borrow_mut()
+                    .get(&w.current.id, w.current.version, &image);
+            at = image.range.end;
+            if let Some(decoded) = decoded {
+                let ratio = decoded.width as f32 / decoded.height as f32;
+                let width = (decoded.width as f32).min(880.).min(680. * ratio);
+                page = page.child(
+                    v_flex()
+                        .min_w_0()
+                        .gap(px(4.))
+                        .child(
+                            div()
+                                .relative()
+                                .w_full()
+                                .max_w(px(width))
+                                .aspect_ratio(ratio)
+                                .child(
+                                    gpui::img(decoded.image)
+                                        .absolute()
+                                        .inset_0()
+                                        .size_full()
+                                        .object_fit(gpui::ObjectFit::Contain),
+                                ),
+                        )
+                        .when(!image.alt.trim().is_empty(), |block| {
+                            block.child(text(&image.alt, 12., pal::MUTED).whitespace_normal())
+                        }),
+                );
+            } else {
+                page = page.child(
+                    text(
+                        if image.alt.trim().is_empty() {
+                            "Встроенное изображение недоступно."
+                        } else {
+                            &image.alt
+                        },
+                        13.,
+                        pal::MUTED,
+                    )
+                    .whitespace_normal(),
+                );
+            }
+        }
+        if !raw[at..].trim().is_empty() {
+            page = page.child(self.wiki_markdown_text(w, &raw[at..], index + at, cx));
+        }
+        page.into_any_element()
+    }
+
+    fn wiki_markdown_text(
         &self,
         w: &WikiWorkspace,
         raw: &str,
@@ -829,7 +1066,7 @@ impl Desk {
                 "wiki-{}-{}-{index}",
                 w.current.id, w.current.version
             )),
-            linked(raw, w),
+            linked(&diagrams::hide_legacy_markup(raw), w),
         )
         .selectable(true)
         .on_link_click(move |url, _, _, cx| {
@@ -867,8 +1104,11 @@ impl Desk {
     ) -> AnyElement {
         let p = &w.current;
         let mut page = v_flex()
-            .gap(px(12.))
+            .gap(px(10.))
+            .flex_none()
             .w_full()
+            .min_w_0()
+            .px(gpui_kit::component::Size::default().input_px())
             .text_size(px(18.))
             .line_height(px(30.))
             .child(
@@ -881,24 +1121,36 @@ impl Desk {
                     36.,
                     pal::TEXT,
                 )
+                .w_full()
+                .min_w_0()
+                .whitespace_normal()
                 .line_height(px(45.))
                 .font_weight(FontWeight::BOLD)
                 .mb(px(4.)),
             );
         page = page.child(self.property_panel(doc, p, false, cx));
-        if p.body[properties::end(&p.body)..].trim().is_empty() {
+        let content_start = diagram_objects::body_start(&p.body);
+        if p.body[content_start..].trim().is_empty() {
             page = page.child(text(
                 "Нажмите «Изменить», чтобы добавить текст.",
                 15.,
                 pal::FAINT,
             ))
         }
-        let mut offset = properties::end(&p.body);
+        let mut offset = content_start;
         let mut start = offset;
         let origin = offset;
         let mut marks = task_marks(&p.body[origin..]).into_iter().peekable();
+        let mut snippets = snippet::blocks(&p.body, origin).into_iter().peekable();
         let mut diagrams = diagrams::blocks(&p.body).into_iter().peekable();
         for line in p.body[offset..].split_inclusive('\n') {
+            if let Some(code) = snippets.next_if(|item| item.range.start < offset + line.len()) {
+                if start < offset {
+                    page = page.child(self.wiki_markdown(w, &p.body[start..offset], start, cx));
+                }
+                start = code.range.end;
+                page = page.child(self.article_code(code, cx));
+            }
             if let Some(block) = diagrams.next_if(|b| b.range.start < offset + line.len()) {
                 if start < offset {
                     page = page.child(self.wiki_markdown(w, &p.body[start..offset], start, cx))
@@ -962,52 +1214,62 @@ impl Desk {
         if start < p.body.len() {
             page = page.child(self.wiki_markdown(w, &p.body[start..], start, cx))
         }
-        if !w.backlinks.is_empty() {
-            page = page.child(
-                text("Обратные ссылки", 15., pal::MUTED)
-                    .mt(px(28.))
-                    .font_weight(FontWeight::SEMIBOLD),
-            );
-            for x in w.pages.iter().filter(|x| w.backlinks.contains(&x.id)) {
-                page = page.child(h_flex().child(self.wiki_nav(
-                    format!("back-{}", x.id),
-                    &format!("↗  {}", x.title),
-                    view(&x.id),
-                    false,
-                    cx,
-                )))
-            }
-        }
-        if doc.screen.starts_with("tasks:personal~wiki:view:") && doc.components.len() > 2 {
-            page = page.child(
-                h_flex()
-                    .mt(px(24.))
-                    .pt(px(12.))
-                    .border_t_1()
-                    .border_color(c(pal::BORDER))
-                    .child(
-                        Button::new("extras")
-                            .ghost()
-                            .label(if self.wiki.extras {
-                                "▾  Действия и связи"
-                            } else {
-                                "▸  Действия и связи"
-                            })
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.wiki.extras = !this.wiki.extras;
-                                cx.notify()
-                            })),
-                    ),
-            );
-            if self.wiki.extras {
-                for (i, comp) in doc.components.iter().enumerate().skip(2) {
-                    page = page.child(self.comp(comp, format!("c.{i}"), cx))
-                }
-            }
-        }
         page.into_any_element()
     }
-    fn wiki_tools(&self, e: &Editor, cx: &mut Context<Self>) -> AnyElement {
+    fn wiki_source_button(
+        &self,
+        editor: &Editor,
+        diagram_page: bool,
+        cx: &mut Context<Self>,
+    ) -> Button {
+        let body = editor.body.clone();
+        Button::new("source")
+            .tooltip("Переключить исходный текст страницы")
+            .small()
+            .ghost()
+            .label(match (self.wiki.source, diagram_page) {
+                (false, _) => "Markdown",
+                (true, true) => "Схема",
+                (true, false) => "Оформление",
+            })
+            .on_click(cx.listener(move |this, _, win, cx| {
+                let source = !this.wiki.source;
+                let portable = if source {
+                    match diagrams::portable_markdown(&body.read(cx).value()) {
+                        Ok(portable) => portable,
+                        Err(error) => {
+                            this.error = Some(error);
+                            cx.notify();
+                            return;
+                        }
+                    }
+                } else {
+                    None
+                };
+                this.wiki.source = source;
+                this.wiki.form = None;
+                this.error = None;
+                let show_diagram = diagram_page && !source;
+                body.update(cx, |b, cx| {
+                    if let Some(portable) = portable {
+                        b.set_value(portable, win, cx);
+                    }
+                    properties::fold(b, source, cx);
+                    if !show_diagram {
+                        b.focus(win, cx);
+                    }
+                });
+                cx.notify();
+            }))
+    }
+
+    fn wiki_tools(
+        &self,
+        e: &Editor,
+        diagram_page: bool,
+        legacy: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let mut tools = h_flex()
             .flex_wrap()
             .gap(px(3.))
@@ -1016,22 +1278,28 @@ impl Desk {
             .bg(c(pal::BG))
             .border_b_1()
             .border_color(c(pal::BORDER));
-        for (label, hint, left, right) in [
-            ("Заголовок", "Заголовок второго уровня", "## ", ""),
-            ("𝐁", "Полужирный", "**", "**"),
-            ("𝐼", "Курсив", "*", "*"),
-            ("S̶", "Зачёркнутый", "~~", "~~"),
-            ("• Список", "Маркированный список", "- ", ""),
-            ("☑", "Чек-лист", "- [ ] ", ""),
-            ("‹›", "Код", "`", "`"),
-            ("[[ ]]", "Ссылка на страницу", "[[", "]]"),
-            ("❝", "Цитата", "> ", ""),
+        if legacy || diagram_page && !self.wiki.source {
+            return tools
+                .child(div().flex_1())
+                .child(self.wiki_source_button(e, diagram_page, cx))
+                .into_any_element();
+        }
+        for (icon, hint, left, right) in [
+            ("icons/heading-2.svg", "Заголовок второго уровня", "## ", ""),
+            ("icons/bold.svg", "Полужирный", "**", "**"),
+            ("icons/italic.svg", "Курсив", "*", "*"),
+            ("icons/strikethrough.svg", "Зачёркнутый", "~~", "~~"),
+            ("icons/list.svg", "Маркированный список", "- ", ""),
+            ("icons/list-checks.svg", "Чек-лист", "- [ ] ", ""),
+            ("icons/code.svg", "Код", "`", "`"),
+            ("icons/link.svg", "Ссылка на страницу", "[[", "]]"),
+            ("icons/quote.svg", "Цитата", "> ", ""),
         ] {
             tools = tools.child(
                 Button::new(eid(hint))
                     .ghost()
                     .small()
-                    .label(label)
+                    .icon(Icon::default().path(icon))
                     .tooltip(hint)
                     .on_click(cx.listener(move |this, _, win, cx| {
                         if let Some(e) = &this.wiki.editor {
@@ -1064,31 +1332,12 @@ impl Desk {
                 Button::new("wiki-preview")
                     .small()
                     .ghost()
-                    .label("Просмотр")
+                    .icon(Icon::default().path("icons/eye.svg"))
+                    .tooltip("Просмотр · ⌘E")
                     .on_click(cx.listener(|this, _, win, cx| this.toggle_wiki_read(win, cx))),
             )
             .child(div().flex_1())
-            .child(
-                Button::new("source")
-                    .tooltip("Переключить исходный текст")
-                    .small()
-                    .ghost()
-                    .label(if self.wiki.source {
-                        "Оформление"
-                    } else {
-                        "Markdown"
-                    })
-                    .on_click(cx.listener(move |this, _, win, cx| {
-                        this.wiki.source = !this.wiki.source;
-                        this.wiki.form = None;
-                        body.update(cx, |b, cx| {
-                            properties::fold(b, this.wiki.source, cx);
-                            b.focus(win, cx);
-                            cx.notify()
-                        });
-                        cx.notify()
-                    })),
-            )
+            .child(self.wiki_source_button(e, diagram_page, cx))
             .child(
                 Button::new("numbers")
                     .small()
@@ -1110,48 +1359,129 @@ impl Desk {
             );
         tools.into_any_element()
     }
-    fn wiki_write(&self, doc: &dsl::Document, e: &Editor, cx: &mut Context<Self>) -> AnyElement {
+    fn legacy_page_content(
+        &self,
+        workspace: &WikiWorkspace,
+        page: &WikiPage,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let mut content = v_flex()
+            .id(eid(format!("wiki-protected-diagrams-{}", page.id)))
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .w_full()
+            .overflow_y_scroll()
+            .gap(px(8.));
+        let mut start = diagram_objects::body_start(&page.body);
+        for block in diagrams::blocks(&page.body) {
+            if let Some(prose) = page
+                .body
+                .get(start..block.range.start)
+                .filter(|text| !text.trim().is_empty())
+            {
+                content = content.child(self.wiki_markdown(workspace, prose, start, cx));
+            }
+            content = content.child(self.diagram_card(page, &block, cx));
+            start = block.range.end;
+        }
+        if let Some(prose) = page
+            .body
+            .get(start..)
+            .filter(|text| !text.trim().is_empty())
+        {
+            content = content.child(self.wiki_markdown(workspace, prose, start, cx));
+        }
+        content.into_any_element()
+    }
+
+    fn wiki_write(
+        &self,
+        doc: &dsl::Document,
+        e: &Editor,
+        page: &WikiPage,
+        workspace: &WikiWorkspace,
+        diagram: Option<&diagrams::Block>,
+        legacy: bool,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         v_flex()
             .size_full()
-            .min_h(px(0.))
+            .min_h_0()
+            .min_w_0()
             .gap(px(4.))
             .child(
-                Input::new(&e.title)
+                Textarea::new(&e.title)
                     .appearance(false)
                     .bordered(false)
-                    // Input::h задаёт высоту лишь многострочному полю.
-                    // Для однострочного заголовка задаём рамку через Styled.
+                    .aria_label("Название страницы")
+                    .w_full()
+                    .min_w_0()
                     .text_size(px(36.))
                     .font_weight(FontWeight::BOLD)
                     .line_height(px(45.))
-                    .px(px(0.))
-                    .py(px(0.))
-                    .min_h(px(52.))
+                    .p(px(0.))
                     .flex_shrink_0(),
             )
             .when(!self.wiki.source, |v| {
-                v.child(self.property_panel(doc, &e.snapshot(cx), true, cx))
+                v.child(self.property_panel(doc, page, true, cx))
             })
-            .children(self.completion_bar(cx))
-            .child(
-                div().flex_1().min_h(px(0.)).child(
-                    MarkdownEditor::new(&e.body)
-                        .gutter_style(
-                            gpui_kit::component::input::GutterStyle::default()
-                                .with_gap(px(14.))
-                                .with_line_number_font_size(px(13.))
-                                .with_line_number_color(c(pal::FAINT))
-                                .with_active_line_number_color(c(pal::ACCENT)),
-                        )
-                        .h(relative(1.))
-                        .font_family("Sema Wiki")
-                        .appearance(false)
-                        .bordered(false)
-                        .w_full()
-                        .text_size(px(18.))
-                        .line_height(px(30.)),
-                ),
-            )
+            .when(diagram.is_none() && !legacy, |view| {
+                view.children(self.completion_bar(cx))
+            })
+            .child(if legacy {
+                self.legacy_page_content(workspace, page, cx)
+            } else if let Some(block) = diagram {
+                div()
+                    .id(eid(format!("wiki-diagram-editor-{}", page.id)))
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .child(self.diagram_card(page, block, cx))
+                    .into_any_element()
+            } else {
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .min_w_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .when(!self.wiki.source, |view| {
+                        use gpui_kit::component::input::{GutterColumn, InputHitArea};
+
+                        let body = e.body.clone();
+                        let previews = e.previews.clone();
+                        view.capture_any_mouse_down(move |event, _, cx| {
+                            if event.button == MouseButton::Left
+                                && let Some(hit) = body.read(cx).hit_test(event.position)
+                                && matches!(hit.area, InputHitArea::Gutter { column: Some(GutterColumn::FoldIcons), .. })
+                                && hit.row.is_some_and(|row| previews.has_row(row))
+                            {
+                                cx.stop_propagation();
+                            }
+                        })
+                    })
+                    .child(
+                        MarkdownEditor::new(&e.body)
+                            .gutter_style(
+                                gpui_kit::component::input::GutterStyle::default()
+                                    .with_gap(px(14.))
+                                    .with_line_number_font_size(px(13.))
+                                    .with_line_number_color(c(pal::FAINT))
+                                    .with_active_line_number_color(c(pal::ACCENT)),
+                            )
+                            .h(relative(1.))
+                            .font_family("Sema Wiki")
+                            .appearance(false)
+                            .bordered(false)
+                            .w_full()
+                            .text_size(px(18.))
+                            .line_height(px(30.)),
+                    )
+                    .into_any_element()
+            })
             .into_any_element()
     }
     pub(super) fn wiki_page(
@@ -1178,7 +1508,8 @@ impl Desk {
         }
         let mut main = v_flex()
             .flex_1()
-            .min_w(px(0.))
+            .min_w_0()
+            .min_h_0()
             .h_full()
             .children(self.bars(cx));
         // Пока пользователь не выбрал версию, не монтируем поля и переключатели.
@@ -1189,7 +1520,7 @@ impl Desk {
                 .flex_1()
                 .min_h(px(0.))
                 .overflow_y_scroll()
-                .p(px(20.))
+                .p(px(8.))
                 .gap(px(12.))
                 .child(text("Несохранённый черновик", 21., pal::TEXT))
                 .child(text(
@@ -1210,7 +1541,7 @@ impl Desk {
             let actions = h_flex()
                 .flex_wrap()
                 .gap(px(8.))
-                .p(px(15.))
+                .p(px(8.))
                 .child(
                     Button::new("recover")
                         .small()
@@ -1244,10 +1575,11 @@ impl Desk {
                         .small()
                         .label("Удалить черновик")
                         .on_click(cx.listener(|this, _, _, cx| {
+                            let draft_root = this.wiki_draft_root();
                             if let Some(e) = &mut this.wiki.editor
                                 && let Some(draft) = e.recovery.take()
                             {
-                                drafts::clear(&this.profile.data, &draft);
+                                drafts::clear(&draft_root, &draft);
                                 cx.notify();
                             }
                         })),
@@ -1258,14 +1590,24 @@ impl Desk {
         }
         if self.wiki.diagram_edit.is_some() {
             return row
-                .child(main.child(self.diagram_editor(cx)))
+                .child(main.child(self.diagram_editor(
+                    width
+                        - px(if visible {
+                            320.
+                        } else if focus {
+                            0.
+                        } else {
+                            60.
+                        }),
+                    cx,
+                )))
                 .into_any_element();
         }
         let mut bar = h_flex()
             .flex_wrap()
             .gap(px(if width < px(1010.) { 1. } else { 5. }))
-            .px(px(if width < px(1010.) { 5. } else { 15. }))
-            .py(px(9.))
+            .px(px(8.))
+            .py(px(5.))
             .border_b_1()
             .border_color(c(pal::BORDER));
         if !visible && !focus {
@@ -1285,11 +1627,15 @@ impl Desk {
             .max_h(px(205.))
             .overflow_y_scroll()
             .bg(c(pal::CARD))
-            .px(px(16.));
+            .px(px(8.));
         for (kind, items, value) in [
             ("Проект", projects(doc), &p.project),
             ("Родитель", candidates(w, &p), &p.parent),
         ] {
+            if kind == "Родитель" && value.is_empty() && (edit.is_none() || self.wiki.reading)
+            {
+                continue;
+            }
             let name = items
                 .iter()
                 .find(|(id, _)| id == value)
@@ -1383,45 +1729,51 @@ impl Desk {
                         cx.listener(move |this, _, _, cx| this.wiki_update(star.clone(), cx)),
                     ),
             )
-            .child(
-                Button::new("wiki-settings")
-                    .ghost()
-                    .label("⚙")
-                    .tooltip("Настройки")
-                    .on_click(cx.listener(|this, _, win, cx| this.show_centre(win, cx))),
-            )
             .child(self.wiki_advice_button(cx))
+            .when(p.version > 0, |bar| {
+                let action = delete_page_action(&p);
+                let unsaved = edit.is_some_and(|e| e.dirty || e.saving || e.recovery.is_some());
+                bar.child(self.wiki_delete_control("wiki-delete".into(), action, unsaved, cx))
+            })
+            .when(p.version > 0, |bar| {
+                let route = inspector::route(&p.id);
+                bar.child(
+                    Button::new("wiki-history")
+                        .small()
+                        .ghost()
+                        .icon(Icon::default().path("icons/clock.svg"))
+                        .tooltip("История версий")
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| this.navigate(route.clone(), cx)),
+                        ),
+                )
+            })
             .child(
-                Button::new("wiki-export")
-                    .outline()
-                    .label(if width < px(1130.) {
-                        "Копия…"
-                    } else {
-                        "Сохранить как…"
-                    })
-                    .tooltip("Сохранить копию Markdown на диске")
+                Button::new("wiki-more")
+                    .small()
+                    .ghost()
+                    .icon(Icon::default().path("icons/ellipsis.svg"))
+                    .tooltip("Связи и действия со страницей")
                     .on_click(cx.listener(|this, _, _, cx| {
-                        let page = if let Some(e) = &this.wiki.editor {
-                            if e.recovery.is_some() {
-                                return;
-                            }
-                            e.snapshot(cx)
-                        } else if let Some(w) = this.doc.as_ref().and_then(|doc| doc.wiki.as_ref())
-                        {
-                            w.current.clone()
-                        } else {
-                            return;
-                        };
-                        this.export_wiki(page, cx);
+                        this.wiki.extras = !this.wiki.extras;
+                        this.wiki.picker = "";
+                        cx.notify()
                     })),
             )
             .child(
                 Button::new("mode")
-                    .primary()
-                    .label(if edit.is_some() && !self.wiki.reading {
-                        "Готово"
+                    .ghost()
+                    .icon(
+                        Icon::default().path(if edit.is_some() && !self.wiki.reading {
+                            "icons/book-open.svg"
+                        } else {
+                            "icons/pencil.svg"
+                        }),
+                    )
+                    .tooltip(if edit.is_some() && !self.wiki.reading {
+                        "Готово · перейти к чтению"
                     } else {
-                        "Изменить"
+                        "Изменить статью · ⌘E"
                     })
                     .on_click(cx.listener(move |this, _, win, cx| {
                         if this.wiki.reading && this.wiki.editor.is_some() {
@@ -1431,18 +1783,29 @@ impl Desk {
                         }
                     })),
             );
+        let bar = bar.on_mouse_down(
+            MouseButton::Right,
+            cx.listener(|this, _, _, cx| {
+                this.wiki.picker = "";
+                this.wiki.extras = true;
+                cx.stop_propagation();
+                cx.notify()
+            }),
+        );
         main = main.child(bar).children(self.wiki_advice_panel(cx));
         if !self.wiki.picker.is_empty() {
             main = main.child(menu)
         }
+        let diagram = edit.and_then(|_| single_diagram(&p.body));
+        let legacy = edit.is_some() && diagrams::has_legacy_blocks(&p.body);
         if let Some(e) = edit.filter(|_| !self.wiki.reading) {
-            main = main.child(self.wiki_tools(e, cx));
+            main = main.child(self.wiki_tools(e, diagram.is_some(), legacy, cx));
         }
         let mut foot = h_flex()
             .flex_wrap()
             .gap(px(9.))
-            .px(px(20.))
-            .py(px(8.))
+            .px(px(8.))
+            .py(px(5.))
             .border_t_1()
             .border_color(c(pal::BORDER));
         let content = if let Some(e) = edit {
@@ -1460,8 +1823,9 @@ impl Desk {
                             .small()
                             .label("Отменить правки")
                             .on_click(cx.listener(|this, _, _, cx| {
+                                let draft_root = this.wiki_draft_root();
                                 if let Some(e) = this.wiki.editor.take() {
-                                    drafts::clear(&this.profile.data, &e.page);
+                                    drafts::clear(&draft_root, &e.page);
                                     this.navigate(
                                         if e.page.version > 0 {
                                             view(&e.page.id)
@@ -1495,7 +1859,15 @@ impl Desk {
                 preview.current = p.clone();
                 self.wiki_read(doc, &preview, cx)
             } else {
-                self.wiki_write(doc, e, cx)
+                self.wiki_write(
+                    doc,
+                    e,
+                    &p,
+                    w,
+                    diagram.as_ref().filter(|_| !self.wiki.source),
+                    legacy,
+                    cx,
+                )
             }
         } else {
             foot = foot.child(text(&doc.subheading, 13., pal::MUTED));
@@ -1511,27 +1883,62 @@ impl Desk {
             13.,
             pal::FAINT,
         ));
-        let viewport = div()
-            .flex_1()
-            .min_h(px(0.))
-            .min_w(px(0.))
-            .w_full()
-            .when(!focus, |v| v.max_w(px(932.)))
-            .mx_auto()
-            .px(px(24.))
-            .pt(px(if width < px(1100.) { 20. } else { 42. }));
+        let viewport = div().flex_1().min_h_0().min_w_0().w_full().p(px(8.));
         main = if edit.is_some() && !self.wiki.reading {
-            main.child(viewport.child(content))
+            main.child(viewport.overflow_hidden().child(content))
         } else {
             main.child(
                 viewport
                     .id(eid(format!("wiki-doc-{}", p.id)))
                     .overflow_y_scroll()
-                    .pb(px(32.))
                     .child(content),
             )
         }
         .child(foot);
+        if self.wiki.extras {
+            let tools = h_flex()
+                .flex_wrap()
+                .gap(px(5.))
+                .child(
+                    Button::new("wiki-settings")
+                        .ghost()
+                        .icon(Icon::default().path("icons/settings.svg"))
+                        .tooltip("Настройки")
+                        .on_click(cx.listener(|this, _, win, cx| this.show_centre(win, cx))),
+                )
+                .child(
+                    Button::new("wiki-export")
+                        .ghost()
+                        .icon(Icon::default().path("icons/save.svg"))
+                        .tooltip("Сохранить копию Markdown на диске")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let page = if let Some(e) = &this.wiki.editor {
+                                if e.recovery.is_some() {
+                                    return;
+                                }
+                                e.snapshot(cx)
+                            } else if let Some(w) =
+                                this.doc.as_ref().and_then(|doc| doc.wiki.as_ref())
+                            {
+                                w.current.clone()
+                            } else {
+                                return;
+                            };
+                            this.export_wiki(page, cx);
+                        })),
+                );
+            let narrow = width < px(if visible { 1070. } else { 760. });
+            let side = self.article_panel(doc, w, tools.into_any_element(), cx);
+            if narrow {
+                return row
+                    .child(div().flex_1().min_w_0().h_full().child(side))
+                    .into_any_element();
+            }
+            return row
+                .child(main)
+                .child(div().w(px(340.)).flex_none().h_full().child(side))
+                .into_any_element();
+        }
         row.child(main).into_any_element()
     }
 }
@@ -1542,6 +1949,29 @@ mod tests {
     fn sample() -> WikiWorkspace {
         serde_json::from_str(r#"{"Project":"","Current":{"ID":"a","Version":1,"Title":"План"},"Pages":[{"ID":"a","Title":"План"},{"ID":"b","Title":"Шаг","Parent":"a"},{"ID":"c","Title":"Итог","Parent":"b"},{"ID":"d","Title":"Сводка"},{"ID":"e","Title":"Сводка","Project":"другой"}],"Backlinks":null}"#).unwrap()
     }
+    #[test]
+    fn only_a_standalone_diagram_replaces_the_visual_body_editor() {
+        let draw = "~~~drawio\n<mxGraphModel/>\n~~~";
+        let page = format!("---\ntags: [план]\n---\n\n  {draw}\n\n");
+        let block = super::single_diagram(&page).unwrap();
+        assert_eq!(block.kind, super::diagrams::Kind::Draw);
+        assert!(super::single_diagram("~~~sema\n{}\n~~~").is_some());
+        assert!(super::single_diagram(&format!("{draw}\n\nОписание")).is_none());
+        assert!(super::single_diagram(&format!("Описание\n\n{draw}")).is_none());
+        assert!(super::single_diagram(&format!("{draw}\n\n{draw}")).is_none());
+        assert!(super::single_diagram("~~~text\nЗаметка\n~~~").is_none());
+    }
+
+    #[test]
+    fn long_title_stays_a_single_logical_line_when_saved() {
+        let title = "Память кода — доступ для Codex и Pi и проверка записи";
+        assert_eq!(super::wiki_saved_title(title), title);
+        assert_eq!(
+            super::wiki_saved_title("  Память кода — доступ для Codex и Pi\r\nи проверка записи  "),
+            title
+        );
+    }
+
     #[test]
     fn editor_starts_without_line_numbers_or_open_properties() {
         let state = super::State::default();
@@ -1805,8 +2235,12 @@ impl Desk {
         let selected = self.values.get(&key).unwrap_or(&f.value);
         let mut panel = v_flex().gap(px(4.));
         let mut row = h_flex().gap(px(3.)).flex_wrap();
+        let expanded = self.more.contains("new-project/palette");
         for (i, color) in f.options.iter().enumerate() {
-            if i == 7 || (i > 7 && (i - 7) % 12 == 0) {
+            if !expanded && i >= 7 && selected != color {
+                continue;
+            }
+            if expanded && (i == 7 || (i > 7 && (i - 7) % 12 == 0)) {
                 panel = panel.child(row);
                 row = h_flex().gap(px(3.)).flex_wrap();
             }
@@ -1830,9 +2264,28 @@ impl Desk {
             }
             let (k, value) = (key.clone(), color.clone());
             row = row.child(item.on_click(cx.listener(move |this, _, _, cx| {
+                this.more.remove("new-project/palette");
                 this.values.insert(k.clone(), value.clone());
                 cx.notify()
             })));
+        }
+        if f.options.len() > 7 {
+            row = row.child(
+                Button::new("expand-palette")
+                    .ghost()
+                    .small()
+                    .label(if expanded {
+                        "Свернуть"
+                    } else {
+                        "Ещё цвета"
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if !this.more.remove("new-project/palette") {
+                            this.more.insert("new-project/palette".into());
+                        }
+                        cx.notify()
+                    })),
+            );
         }
         panel.child(row).into_any_element()
     }

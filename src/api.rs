@@ -10,6 +10,10 @@ use std::io::Read;
 use std::time::Duration;
 
 mod agenda;
+mod local_secrets;
+pub(crate) use local_secrets::{LOCAL_SECRETS_HEADER, LocalSecrets};
+pub(crate) use local_secrets::{PROJECT_SECRET_EDIT_VALUE, PROJECT_SECRET_REVEAL};
+mod openspec;
 pub(crate) mod task_capture;
 #[cfg(test)]
 mod transfer;
@@ -25,6 +29,8 @@ pub struct Client {
     token: String,
     agent: ureq::Agent,
     tz: String,
+    profile_peer: String,
+    secret_scope: Option<LocalSecrets>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -50,7 +56,36 @@ pub enum Fetched {
     Same,
 }
 
+#[derive(Debug)]
+pub(crate) struct ProfileReset(pub String);
+
+impl std::fmt::Display for ProfileReset {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Подключение пространства изменилось")
+    }
+}
+
+impl std::error::Error for ProfileReset {}
+
+pub(crate) fn check_profile_response(headers: &ureq::http::HeaderMap) -> Result<()> {
+    if headers.get("X-Sema-Profile-Reset").is_some_and(|v| v == "1") {
+        let peer = headers.get("X-Sema-Profile-Peer").and_then(|v| v.to_str().ok()).unwrap_or("local");
+        return Err(ProfileReset(peer.into()).into());
+    }
+    Ok(())
+}
+
 impl Client {
+    pub(crate) fn set_profile_peer(&mut self, peer: &str) {
+        if self.secret_scope.is_none() {
+            self.profile_peer = peer.into();
+        }
+    }
+
+    pub(crate) fn profile_peer(&self) -> &str {
+        &self.profile_peer
+    }
+
     /// Клиент встроенного Сёмы: по порту на петле или через файл-сокет.
     pub fn new(at: &Endpoint, token: impl Into<String>) -> Self {
         let config = ureq::Agent::config_builder()
@@ -71,7 +106,7 @@ impl Client {
                 ),
             ),
         };
-        Client { base, token: token.into(), agent, tz: local_timezone() }
+        Client { base, token: token.into(), agent, tz: local_timezone(), profile_peer: "local".into(), secret_scope: None }
     }
 
     /// Ссылка для браузера на путь Сёмы (`/api/...`): у браузера нет пропуска
@@ -85,6 +120,7 @@ impl Client {
             .agent
             .post(&format!("{}/api/desk/door", self.base))
             .header("Authorization", &format!("Bearer {}", self.token))
+            .header("X-Sema-Profile-Peer", &self.profile_peer)
             .send_json(serde_json::json!({ "path": path }))
             .context("Сёма не ответил на просьбу открыть ссылку в браузере")?;
         let status = resp.status().as_u16();
@@ -95,6 +131,23 @@ impl Client {
         Ok(resp.body_mut().read_json::<Door>()?.url)
     }
 
+    pub(super) fn cached_code<T: serde::de::DeserializeOwned>(
+        &self,
+        root: &str,
+        file: Option<&str>,
+    ) -> Result<T> {
+        let mut response = self
+            .agent
+            .post(&format!("{}/api/desk/full-profile/code", self.base))
+            .header("Authorization", &format!("Bearer {}", self.token))
+            .send_json(serde_json::json!({ "root": root, "file": file }))?;
+        if !response.status().is_success() {
+            return Err(anyhow!("Локальная копия кода недоступна"));
+        }
+        let body = response.body_mut().with_config().limit(BODY_LIMIT).read_to_vec()?;
+        Ok(serde_json::from_slice(&body)?)
+    }
+
     pub fn health(&self) -> Result<Health> {
         let mut resp = self
             .agent
@@ -103,6 +156,7 @@ impl Client {
             .timeout_global(Some(Duration::from_secs(2)))
             .build()
             .call()?;
+        check_profile_response(resp.headers())?;
         if !resp.status().is_success() {
             return Err(anyhow!("health: HTTP {}", resp.status()));
         }
@@ -116,13 +170,22 @@ impl Client {
     }
 
     pub fn screen_query(&self, screen: &str, filter: &str, search: &str, etag: Option<&str>) -> Result<Fetched> {
+        if let Some(scope) = &self.secret_scope {
+            anyhow::ensure!(scope.allows_screen(screen), "Этот экран не относится к открытому локальному хранилищу.");
+        } else if self.profile_peer != "local" {
+            anyhow::ensure!(!local_secrets::is_secret_route(screen), "Откройте хранилище на этом Mac.");
+        }
         let mut req = self
             .agent
             .get(&format!("{}/api/ui", self.base))
             .query("screen", screen)
             .header("X-Sema-Layout", "desk")
+            .header("X-Sema-Profile-Peer", &self.profile_peer)
             .header("Authorization", &format!("Bearer {}", self.token))
             .header("X-Sema-UI", &DICTIONARY.to_string());
+        if self.secret_scope.is_some() {
+            req = req.header(LOCAL_SECRETS_HEADER, "1").config().max_redirects(0).build();
+        }
         if !search.is_empty() {
             req = req.query("search", search);
         }
@@ -136,6 +199,7 @@ impl Client {
             req = req.header("If-None-Match", tag);
         }
         let mut resp = req.call().context("Сёма не ответил на запрос экрана")?;
+        self.check_route_response(resp.headers())?;
         let status = resp.status().as_u16();
         if status == 304 {
             return Ok(Fetched::Same);
@@ -145,17 +209,39 @@ impl Client {
             let text = resp.body_mut().read_to_string().unwrap_or_default();
             return Err(anyhow!("экран «{screen}»: HTTP {status} {}", text.trim()));
         }
-        let doc: Document = resp.body_mut().with_config().limit(BODY_LIMIT).read_json()?;
+        let mut doc: Document = resp.body_mut().with_config().limit(BODY_LIMIT).read_json()?;
+        if let Some(scope) = &self.secret_scope {
+            scope.check_document(&doc, Some(screen))?;
+            scope.limit_document(&mut doc);
+        }
         Ok(Fetched::Changed(doc, tag))
+    }
+
+    pub(crate) fn active_profile_peer(&self) -> Result<String> {
+        match self.screen("settings:agents~space-profile-peer", "", None)? {
+            Fetched::Changed(doc, _) => {
+                let state = doc.space_exchange.context("Сёма не сообщил активный профиль")?;
+                Ok(if state.profile_peer.is_empty() { "local".into() } else { state.profile_peer })
+            }
+            Fetched::Same => Err(anyhow!("Сёма не сообщил активный профиль")),
+        }
     }
 
     /// Действие человека. Сервер отвечает готовым документом экрана, на
     /// который действие увело.
     pub fn action(&self, req: &ActionRequest) -> Result<Document> {
+        if let Some(scope) = &self.secret_scope {
+            anyhow::ensure!(!req.action.starts_with('$') && scope.allows_action(req),
+                "Это действие недоступно в локальном хранилище.");
+        } else if self.profile_peer != "local" {
+            anyhow::ensure!(!local_secrets::is_secret_route(&req.screen)
+                && !local_secrets::is_secret_action(&req.action), "Откройте хранилище на этом Mac.");
+        }
         self.send_action(req)
     }
 
     pub fn action_with_files(&self, req: &ActionRequest, files: &[impl Serialize]) -> Result<Document> {
+        anyhow::ensure!(self.secret_scope.is_none(), "Прикрепление файлов недоступно в локальном хранилище.");
         #[derive(Serialize)]
         struct WithFiles<'a, F> {
             #[serde(flatten)]
@@ -208,10 +294,12 @@ impl Client {
         let mut body = head.as_bytes().chain(data.take(size)).chain(tail.as_bytes());
         let mut response = self.agent.post(&format!("{}/api/files", self.base))
             .header("Authorization", &format!("Bearer {}", self.token))
+            .header("X-Sema-Profile-Peer", &self.profile_peer)
             .header("Content-Type", &format!("multipart/form-data; boundary={boundary}"))
             .header("Content-Length", length.to_string())
             .header("Expect", "100-continue")
             .send(ureq::SendBody::from_reader(&mut body)).context("Хранилище не ответило")?;
+        check_profile_response(response.headers())?;
         if !response.status().is_success() {
             let detail = response.body_mut().with_config().limit(4096).read_to_string().unwrap_or_default();
             return Err(anyhow!("Хранилище отклонило файл: HTTP {} {}", response.status(), detail.trim()));
@@ -224,14 +312,18 @@ impl Client {
     }
 
     fn send_action(&self, req: &impl Serialize) -> Result<Document> {
-        let mut resp = self
+        let mut request = self
             .agent
             .post(&format!("{}/api/action", self.base))
             .header("X-Sema-Layout", "desk")
+            .header("X-Sema-Profile-Peer", &self.profile_peer)
             .header("Authorization", &format!("Bearer {}", self.token))
-            .header("X-Sema-UI", &DICTIONARY.to_string())
-            .send_json(req)
-            .context("Сёма не ответил на действие")?;
+            .header("X-Sema-UI", &DICTIONARY.to_string());
+        if self.secret_scope.is_some() {
+            request = request.header(LOCAL_SECRETS_HEADER, "1").config().max_redirects(0).build();
+        }
+        let mut resp = request.send_json(req).context("Сёма не ответил на действие")?;
+        self.check_route_response(resp.headers())?;
         let status = resp.status().as_u16();
         if !(200..300).contains(&status) {
             let text = resp.body_mut().with_config().limit(BODY_LIMIT).read_to_string()?;
@@ -242,13 +334,20 @@ impl Client {
             }
             return Err(anyhow!("{}", text.trim().trim_start_matches("bad request: ")));
         }
-        Ok(resp.body_mut().with_config().limit(BODY_LIMIT).read_json()?)
+        let mut doc = resp.body_mut().with_config().limit(BODY_LIMIT).read_json()?;
+        if let Some(scope) = &self.secret_scope {
+            scope.check_document(&doc, None)?;
+            scope.limit_document(&mut doc);
+        }
+        Ok(doc)
     }
 
     pub fn assist<T: serde::de::DeserializeOwned>(&self, req: &impl Serialize) -> Result<T> {
         let mut response = self.agent.post(&format!("{}/api/desk/assist", self.base))
             .header("Authorization", &format!("Bearer {}", self.token))
+            .header("X-Sema-Profile-Peer", &self.profile_peer)
             .send_json(req)?;
+        check_profile_response(response.headers())?;
         anyhow::ensure!(response.status().is_success(), "Подсказки недоступны");
         Ok(response.body_mut().with_config().limit(2 << 20).read_json()?)
     }
@@ -257,7 +356,9 @@ impl Client {
         anyhow::ensure!((path.starts_with("/api/mail-incoming/") || path.starts_with("/api/meeting-file/")) && !path.contains("..")
             && path.bytes().all(|b| b.is_ascii_alphanumeric() || b"/_-?=".contains(&b)), "Некорректное вложение");
         let mut resp = self.agent.get(&format!("{}{path}", self.base))
-            .header("Authorization", &format!("Bearer {}", self.token)).call()?;
+            .header("Authorization", &format!("Bearer {}", self.token))
+            .header("X-Sema-Profile-Peer", &self.profile_peer).call()?;
+        check_profile_response(resp.headers())?;
         anyhow::ensure!(resp.status().is_success(), "Вложение недоступно");
         Ok(resp.body_mut().with_config().limit(20 << 20).read_to_vec()?)
     }
@@ -268,7 +369,9 @@ impl Client {
             .agent
             .get(&format!("{}/api/files/{}", self.base, id))
             .header("Authorization", &format!("Bearer {}", self.token))
+            .header("X-Sema-Profile-Peer", &self.profile_peer)
             .call()?;
+        check_profile_response(resp.headers())?;
         if !resp.status().is_success() {
             return Err(anyhow!("файл {id}: HTTP {}", resp.status()));
         }
@@ -430,6 +533,19 @@ mod tests {
     /// второй запрос идёт по тому же соединению, а сломанный сервер — ошибка,
     /// а не зависание.
     #[test]
+    fn profile_reset_requires_explicit_signal() {
+        let mut headers = ureq::http::HeaderMap::new();
+        headers.insert("X-Sema-Profile-Peer", "remote-peer".parse().unwrap());
+        assert!(check_profile_response(&headers).is_ok());
+        headers.insert("X-Sema-Profile-Reset", "1".parse().unwrap());
+        let error = check_profile_response(&headers).unwrap_err();
+        assert_eq!(error.downcast_ref::<ProfileReset>().unwrap().0, "remote-peer");
+        headers.remove("X-Sema-Profile-Peer");
+        let error = check_profile_response(&headers).unwrap_err();
+        assert_eq!(error.downcast_ref::<ProfileReset>().unwrap().0, "local");
+    }
+
+    #[test]
     fn client_over_socket() {
         let dir = std::env::temp_dir().join(format!("sd-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -590,10 +706,31 @@ mod tests {
 
 impl Client {
     pub fn vault_field(&self, target: &str) -> Result<String> {
-        let mut response = self.agent.post(&format!("{}/api/desk/vault/field", self.base))
+        self.fetch_vault_field(target, None)
+    }
+
+    pub(crate) fn project_secret_field(&self, screen: &str, target: &str, editing: bool) -> Result<String> {
+        let project = self.secret_scope.as_ref()
+            .and_then(|scope| scope.project_field(screen, target, editing))
+            .context("Поле не относится к открытой записи проекта.")?;
+        self.fetch_vault_field(target, Some(project))
+    }
+
+    fn fetch_vault_field(&self, target: &str, project: Option<&str>) -> Result<String> {
+        anyhow::ensure!(self.profile_peer == "local", "Поле доступно только на локальном компьютере.");
+        let mut request = self.agent.post(&format!("{}/api/desk/vault/field", self.base))
             .header("Authorization", &format!("Bearer {}", self.token))
-            .config().max_redirects(0).timeout_global(Some(Duration::from_secs(8)))
-            .build().send_json(serde_json::json!({"target":target}))?;
+            .header("X-Sema-Layout", "desk")
+            .header("X-Sema-Profile-Peer", &self.profile_peer);
+        if self.secret_scope.is_some() {
+            request = request.header(LOCAL_SECRETS_HEADER, "1").config().max_redirects(0).build();
+        }
+        let mut response = request.config().max_redirects(0).timeout_global(Some(Duration::from_secs(8)))
+            .build().send_json(match project {
+                Some(project) => serde_json::json!({"target":target,"project":project}),
+                None => serde_json::json!({"target":target}),
+            })?;
+        self.check_route_response(response.headers())?;
         if response.status().as_u16() != 200 {
             return Err(anyhow!("Поле недоступно"));
         }

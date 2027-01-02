@@ -10,41 +10,114 @@ impl Desk {
                     .timer(Duration::from_millis(750))
                     .await;
                 let available = this.read_with(cx, |this, _| {
-                    let free = this.visible.get()
-                        && !this.busy
-                        && this.pending.is_none()
-                        && !this.centre_open
-                        && this.doc.is_some()
-                        && !this.screen.contains(":new")
-                        && !this.screen.contains("compose");
-                    free.then(|| this.profile.data.clone())
+                    this.mcp_free().then(|| this.profile.data.clone())
                 });
                 let Ok(available) = available else { break };
                 let Some(dir) = available else { continue };
-                if mcp::enabled(&dir) && let Some((title, screen)) = mcp::take(&dir) {
-                    let _ = this.update(cx, |this, cx| {
-                        this.pending = Some(Pending::Confirm {
-                            action: dsl::Action {
-                                action: "$mcp_open".into(),
-                                target: screen.to_string(),
-                                style: "primary".into(),
-                                confirm: format!("Запрос MCP. Открыть раздел «{title}»?"),
-                                confirm_ok: "Открыть".into(),
-                                ..Default::default()
-                            },
-                            params: HashMap::new(),
+                let Some(request) = mcp::take(&dir) else {
+                    continue;
+                };
+                match request {
+                    mcp::Request::View(title, screen) => {
+                        let _ = this.update(cx, |this, cx| {
+                            this.pending = Some(Pending::Confirm {
+                                action: dsl::Action {
+                                    action: "$mcp_open".into(),
+                                    target: screen.to_string(),
+                                    style: "primary".into(),
+                                    confirm: format!("Запрос MCP. Открыть раздел «{title}»?"),
+                                    confirm_ok: "Открыть".into(),
+                                    ..Default::default()
+                                },
+                                params: HashMap::new(),
+                            });
+                            cx.notify()
                         });
-                        cx.notify()
-                    });
+                    }
+                    mcp::Request::ProjectPassword(root) => {
+                        let candidate = this
+                            .read_with(cx, |desk, _| {
+                                let client = desk
+                                    .client
+                                    .as_ref()
+                                    .filter(|client| client.secret_scope().is_none())?;
+                                Some((client.clone(), desk.request_generation))
+                            })
+                            .ok()
+                            .flatten();
+                        let Some((client, generation)) = candidate else {
+                            continue;
+                        };
+                        let lookup_root = root.clone();
+                        let lookup_dir = dir.clone();
+                        let project = cx
+                            .background_executor()
+                            .spawn(async move {
+                                let scope = mcp::project_scope(&lookup_dir, &lookup_root)?;
+                                let screen = scope.create_password_screen()?;
+                                let local = client.local_secret_client(scope.clone());
+                                match local.screen(&screen, "", None).ok()? {
+                                    Fetched::Changed(doc, _) if !doc.heading.trim().is_empty() => {
+                                        Some((
+                                            scope,
+                                            doc.heading.chars().take(240).collect::<String>(),
+                                        ))
+                                    }
+                                    _ => None,
+                                }
+                            })
+                            .await;
+                        let _ = this.update(cx, |desk, cx| {
+                            if !desk.mcp_free() || generation != desk.request_generation {
+                                return;
+                            }
+                            if let Some((scope, title)) = project {
+                                desk.pending =
+                                    Some(Pending::McpProjectPassword { root, scope, title });
+                            } else {
+                                desk.info = Some(
+                                    "Папка не связана с подтверждённым проектом на этом Mac."
+                                        .into(),
+                                );
+                            }
+                            cx.notify();
+                        });
+                    }
                 }
             }
         })
         .detach();
     }
 
+    fn mcp_free(&self) -> bool {
+        self.visible.get()
+            && !self.busy
+            && self.pending.is_none()
+            && !self.centre_open
+            && self.doc.is_some()
+            && self.local_secrets_panel.is_none()
+            && !self.screen.contains(":new")
+            && !self.screen.contains("compose")
+    }
+
+    pub(super) fn accept_mcp_project_password(&mut self, win: &mut Window, cx: &mut Context<Self>) {
+        let Some(Pending::McpProjectPassword { root, scope, .. }) = self.pending.take() else {
+            return;
+        };
+        let allowed = self.mcp_free()
+            && mcp::enabled(&self.profile.data)
+            && mcp::project_scope(&self.profile.data, &root).as_ref() == Some(&scope);
+        if allowed && let Some(screen) = scope.create_password_screen() {
+            self.open_local_secrets_at(scope, screen, win, cx);
+        } else {
+            self.info =
+                Some("Привязка проекта изменилась. Запросите открытие формы заново.".into());
+        }
+        cx.notify();
+    }
+
     pub(super) fn accept_mcp(&mut self, screen: String, cx: &mut Context<Self>) {
-        if self.visible.get() && mcp::valid_target(&screen) && mcp::enabled(&self.profile.data)
-        {
+        if self.visible.get() && mcp::valid_target(&screen) && mcp::enabled(&self.profile.data) {
             self.navigate(screen, cx);
         } else {
             self.info = Some("Переход по MCP недоступен.".into());

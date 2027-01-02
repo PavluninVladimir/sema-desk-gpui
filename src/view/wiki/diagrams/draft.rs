@@ -2,15 +2,16 @@ use super::*;
 mod canvas;
 use canvas::Canvas;
 pub(in crate::view::wiki) struct Draft {
-    block: Block,
-    original: String,
-    input: Surface,
+    pub(super) block: Block,
+    pub(super) original: String,
+    pub(super) input: Surface,
 }
-enum Surface {
+pub(super) enum Surface {
+    Native(draw_edit::Draft),
     Code(Entity<EditorState>),
     Visual(Canvas),
 }
-fn valid(body: &str, block: &Block, original: &str, code: &str) -> bool {
+pub(super) fn valid(body: &str, block: &Block, original: &str, code: &str) -> bool {
     if original.is_empty()
         || body.get(block.code.clone()) != Some(original)
         || code.trim().is_empty()
@@ -71,6 +72,10 @@ impl Desk {
             return;
         };
         let original = raw.to_owned();
+        if block.kind == Kind::Draw {
+            self.start_native_diagram(block, original, None, win, cx);
+            return;
+        }
         if block.kind.visual() {
             self.open_canvas(block, original, None, win, cx);
             return;
@@ -93,10 +98,16 @@ impl Desk {
         });
         cx.notify()
     }
-    pub(in crate::view::wiki) fn diagram_editor(&self, cx: &mut Context<Self>) -> AnyElement {
+    pub(in crate::view::wiki) fn diagram_editor(
+        &self,
+        width: Pixels,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let d = self.wiki.diagram_edit.as_ref().unwrap();
-        let Surface::Code(input) = &d.input else {
-            return self.canvas_panel(cx);
+        let input = match &d.input {
+            Surface::Code(input) => input,
+            Surface::Visual(_) => return self.canvas_panel(cx),
+            Surface::Native(native) => return self.native_diagram_panel(d, native, width, cx),
         };
         let code = input.read(cx).value();
         let graph = Diagram::parse(d.block.kind, &code);

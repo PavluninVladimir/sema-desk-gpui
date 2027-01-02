@@ -5,6 +5,9 @@ use crate::spaces::{Color, Home, List, Space};
 use std::path::Path;
 
 mod agenda;
+mod desktop_folders;
+mod management;
+mod exchange;
 
 struct WorkspaceHandle(WeakEntity<Workspace>);
 impl Global for WorkspaceHandle {}
@@ -20,6 +23,42 @@ pub(super) fn return_to_current_space(cx: &mut App) {
     if let Some(handle) = cx.try_global::<WorkspaceHandle>().map(|h| h.0.clone()) {
         let _ = handle.update(cx, |workspace, cx| workspace.close_overview(cx));
     }
+}
+
+pub fn open_menu_waiting(port: u16, cx: &mut App) -> bool {
+    let Some(handle) = cx.try_global::<WorkspaceHandle>().map(|h| h.0.clone()) else {
+        return false;
+    };
+    cx.activate(true);
+    handle.update(cx, |workspace, cx| {
+        if let Some(home) = &workspace.home {
+            let mut matching = workspace.list.spaces.iter().filter(|space|
+                local_waiting::saved_port(&home.data(&space.id)) == Some(port));
+            if let Some(space) = matching.next().filter(|_| matching.next().is_none()) {
+                let id = space.id.clone();
+                workspace.select(&id, cx);
+                if workspace.list.current != id {
+                    return;
+                }
+            }
+        }
+        if let Some(desk) = workspace.active.as_ref() {
+            desk.update(cx, |desk, cx| desk.open_waiting_notifications(port, cx));
+        }
+    }).is_ok()
+}
+
+pub fn quit(cx: &mut App) {
+    cx.defer(|cx| {
+        let window = cx.windows().into_iter().find_map(|win| win.downcast::<Workspace>());
+        let allow = window.map_or(true, |handle| {
+            handle.update(cx, |workspace, win, cx| workspace.guard_code_close(win, true, cx))
+                .unwrap_or(false)
+        });
+        if allow {
+            cx.quit();
+        }
+    });
 }
 
 pub fn select_space(index: usize, cx: &mut App) {
@@ -48,6 +87,9 @@ enum Mode {
 }
 
 struct Form {
+    agent_panel: Option<Entity<Desk>>,
+    pairing: bool,
+    exchange: Option<Result<dsl::SpaceExchange, ()>>,
     mode: Mode,
     name: Entity<InputState>,
     color: Color,
@@ -68,6 +110,9 @@ pub struct Workspace {
     next_focus: Option<FocusHandle>,
     appearance: Option<Subscription>,
     form: Option<Form>,
+    managing: bool,
+    exchange_generation: u64,
+    code_close_prompt: bool,
 }
 
 impl Workspace {
@@ -86,9 +131,59 @@ impl Workspace {
             next_focus: None,
             appearance: None,
             form: None,
+            managing: false,
+            exchange_generation: 0,
+            code_close_prompt: false,
         };
         this.reload(cx);
+        Self::watch_desktop_folders(cx);
         this
+    }
+
+    pub fn guard_code_close(&mut self, win: &mut Window, quit: bool, cx: &mut Context<Self>) -> bool {
+        if self.code_close_prompt {
+            return false;
+        }
+        let mut desks = self.desks.0.values();
+        let saving = desks.clone().any(|desk| desk.read(cx).code_is_saving());
+        let dirty = desks.any(|desk| desk.read(cx).code_has_draft(cx));
+        if !dirty && !saving {
+            return true;
+        }
+
+        let (message, detail, buttons) = if saving {
+            (
+                "Идёт сохранение файла",
+                "Дождитесь, пока Сёма Агент сообщит результат сохранения.",
+                vec![PromptButton::ok("Готово")],
+            )
+        } else {
+            (
+                "Есть несохранённые правки в файлах",
+                "Вернитесь в раздел «Код», чтобы сохранить правки.",
+                vec![
+                    PromptButton::cancel("Отмена"),
+                    PromptButton::new(if quit { "Выйти без сохранения" } else { "Закрыть без сохранения" }),
+                ],
+            )
+        };
+        let answer = win.prompt(PromptLevel::Warning, message, Some(detail), &buttons, cx);
+        self.code_close_prompt = true;
+        cx.spawn_in(win, async move |this, cx| {
+            let answer = answer.await;
+            let discard = !saving && matches!(answer, Ok(1));
+            let _ = this.update_in(cx, |workspace, win, cx| {
+                workspace.code_close_prompt = false;
+                if discard {
+                    if quit {
+                        cx.quit();
+                    } else {
+                        win.remove_window();
+                    }
+                }
+            });
+        }).detach();
+        false
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) {
@@ -141,12 +236,14 @@ impl Workspace {
 
     fn activate(&mut self, list: List, cx: &mut Context<Self>) {
         let Some(home) = &self.home else { return };
+        self.managing = false;
         self.overview = None;
         if let Some(old) = &self.active {
             if self.list.current != list.current {
                 crate::server::lock_vaults();
             }
-            old.update(cx, |desk, _| {
+            old.update(cx, |desk, cx| {
+                desk.close_local_secrets(cx);
                 desk.visible.set(false);
                 desk.phrase_shown = false;
             });
@@ -187,7 +284,7 @@ impl Workspace {
         }
         #[cfg(target_os = "macos")]
         html_letter::hide(cx);
-        let actions = if self.can_manage_spaces() { 4 } else { 2 };
+        let actions = 2;
         self.menu = (0..self.list.spaces.len() + actions)
             .map(|_| cx.focus_handle())
             .collect();
@@ -205,6 +302,8 @@ impl Workspace {
     }
 
     fn open_overview(&mut self, cx: &mut Context<Self>) {
+        self.managing = false;
+        self.form = None;
         if self.overview.is_some() {
             self.close_menu(cx);
             return;
@@ -220,7 +319,8 @@ impl Workspace {
             })
             .collect();
         if let Some(active) = &self.active {
-            active.update(cx, |desk, _| {
+            active.update(cx, |desk, cx| {
+                desk.close_local_secrets(cx);
                 desk.visible.set(false);
                 desk.phrase_shown = false;
             });
@@ -234,19 +334,29 @@ impl Workspace {
         self.overview = Some(overview);
     }
 
-    fn open_agent_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_agent_sync(&mut self, screen: &'static str, window: &mut Window, cx: &mut Context<Self>) {
         let Some(active) = self.active.clone() else {
             return;
         };
-        self.close_overview(cx);
-        self.close_menu(cx);
-        active.update(cx, |desk, cx| {
-            desk.show_centre_at(Some("settings:agents~sync"), window, cx);
-        });
+        let parent = active.read(cx);
+        let Some(client) = parent.client.clone() else { return };
+        let profile = parent.profile.clone();
+        let Some(form) = self.form.as_mut() else { return };
+        let input = cx.new(|cx| InputState::new(window,cx));
+        form.agent_panel = Some(cx.new(|cx| {
+            let mut desk = Desk::blank(profile, Rc::new(Cell::new(true)), cx);
+            desk.client = Some(client);
+            desk.phase = Phase::Ready;
+            desk.centre_search = Some(input);
+            desk.space_panel = true;
+            desk.load(screen.into(),cx);
+            desk
+        }));
+        cx.notify();
     }
 
     fn close_overview(&mut self, cx: &mut Context<Self>) {
-        if self.overview.take().is_none() {
+        if self.overview.take().is_none() && !std::mem::take(&mut self.managing) {
             return;
         }
         if let Some(active) = &self.active {
@@ -284,12 +394,15 @@ impl Workspace {
         self.menu.clear();
         self.next_focus = Some(name.read(cx).focus_handle(cx));
         self.form = Some(Form {
+            exchange: None,
+            agent_panel: None, pairing:false,
             mode,
             name,
             color,
             busy: false,
             error: None,
         });
+        self.refresh_exchange(cx);
         #[cfg(target_os = "macos")]
         html_letter::hide(cx);
         cx.notify();
@@ -315,10 +428,11 @@ impl Workspace {
         let mode = form.mode.clone();
         form.busy = true;
         form.error = None;
+        let editing = matches!(mode, Mode::Rename(_));
         let task = cx.background_executor().spawn(async move {
             match mode {
                 Mode::Create => home.create(&name, color),
-                Mode::Rename(id) => home.rename(&id, &name),
+                Mode::Rename(id) => home.update_space(&id, &name, color),
             }
         });
         cx.spawn(async move |this, cx| {
@@ -328,7 +442,12 @@ impl Workspace {
                     Ok(list) => {
                         this.form = None;
                         this.error = None;
-                        this.activate(list, cx);
+                        if editing && this.managing && this.list.current == list.current {
+                            this.list = list;
+                            this.close_menu(cx);
+                        } else {
+                            this.activate(list, cx);
+                        }
                     }
                     Err(e) => {
                         if let Some(form) = &mut this.form {
@@ -349,6 +468,7 @@ impl Workspace {
         match event.keystroke.key.as_str() {
             "escape" if !self.menu.is_empty() => self.close_menu(cx),
             "escape" if self.form.is_some() => self.cancel_form(cx),
+            "escape" if self.managing => self.close_overview(cx),
             "escape" if self.overview.is_some() && !window.has_active_dialog(cx) => {
                 self.close_overview(cx);
             }
@@ -446,12 +566,6 @@ impl Workspace {
             );
         }
         let end = self.list.spaces.len();
-        let rename = self.list.current.clone();
-        let add_label = if self.list.pending.is_some() {
-            "Продолжить создание"
-        } else {
-            "Новое пространство"
-        };
         let action_icon = |icon: &'static str| {
             div()
                 .flex()
@@ -481,41 +595,13 @@ impl Workspace {
                     .on_click(cx.listener(|this, _, _, cx| this.open_overview(cx))),
             )
             .child(
-                menu_button("space-agent-sync")
+                menu_button("space-management")
                     .track_focus(&self.menu[end + 1])
-                    .disabled(
-                        self.active
-                            .as_ref()
-                            .and_then(|desk| desk.read(cx).client.as_ref())
-                            .is_none(),
-                    )
-                    .accessibility_label("Подключить через агента")
-                    .child(action_icon("icons/arrow-right.svg"))
-                    .child(text("Подключить через агента", 13., pal::TEXT).flex_1())
-                    .on_click(cx.listener(|this, _, window, cx| this.open_agent_sync(window, cx))),
-            )
-            .when(self.can_manage_spaces(), |menu| {
-                menu.child(
-                    menu_button("space-new")
-                        .track_focus(&self.menu[end + 2])
-                        .accessibility_label(add_label)
-                        .child(action_icon("icons/plus.svg"))
-                        .child(text(add_label, 13., pal::TEXT).flex_1())
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.open_form(Mode::Create, window, cx)
-                        })),
-                )
-                .child(
-                    menu_button("space-rename")
-                        .track_focus(&self.menu[end + 3])
-                        .accessibility_label("Переименовать пространство")
-                        .child(action_icon("icons/pencil.svg"))
-                        .child(text("Переименовать", 13., pal::TEXT).flex_1())
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.open_form(Mode::Rename(rename.clone()), window, cx)
-                        })),
-                )
-            });
+                    .accessibility_label("Настройки пространств")
+                    .child(action_icon("icons/settings.svg"))
+                    .child(text("Настройки пространств", 13., pal::TEXT).flex_1())
+                    .on_click(cx.listener(|this, _, _, cx| this.open_management(cx))),
+            );
         deferred(
             div()
                 .id("space-menu")
@@ -543,11 +629,20 @@ impl Workspace {
     }
 
     fn form_view(&self, form: &Form, cx: &mut Context<Self>) -> AnyElement {
+        if let Some(panel) = &form.agent_panel {
+            return v_flex().size_full().child(h_flex().p(px(12.)).gap(px(12.))
+                .child(Button::new("back-to-profile").ghost().label(format!("‹ {}",form.name.read(cx).value()))
+                    .on_click(cx.listener(|this,_,_,cx| {
+                        if let Some(f)=this.form.as_mut(){ f.agent_panel=None; }
+                        this.refresh_exchange(cx);
+                    }))).child(text("Управление пространством",16.,pal::TEXT)))
+                .child(div().flex_1().min_h_0().child(panel.clone())).into_any_element();
+        }
         let create = matches!(form.mode, Mode::Create);
         let title = if create {
             "Новое пространство"
         } else {
-            "Переименовать пространство"
+            "Настройки пространства"
         };
         let save = if create {
             "Создать пространство"
@@ -563,7 +658,7 @@ impl Workspace {
         let mut fields = v_flex()
             .flex_1()
             .min_w_0()
-            .gap(px(22.))
+            .gap(px(if create {22.} else {14.}))
             .child(text(title, 20., pal::TEXT).font_weight(FontWeight::SEMIBOLD))
             .child(
                 v_flex()
@@ -577,7 +672,7 @@ impl Workspace {
                             .disabled(form.busy),
                     ),
             );
-        if create {
+        {
             let mut colors = h_flex().gap(px(10.));
             for color in Color::ALL {
                 let (label, _) = color.swatch();
@@ -613,7 +708,7 @@ impl Workspace {
             .child(
                 Button::new("space-save")
                     .primary()
-                    .label(if form.busy {
+                    .label(if form.busy && !form.pairing {
                         "Сохраняю…"
                     } else {
                         save
@@ -633,7 +728,10 @@ impl Workspace {
             .when_some(form.error.as_ref(), |d, error| {
                 d.child(text(error, 13., pal::ALERT))
             });
-        let mut content = h_flex().w_full().items_start().gap(px(56.)).child(fields);
+        if !create {
+            fields = fields.child(self.exchange_view(form, cx));
+        }
+        let mut content = h_flex().w_full().max_w(px(if create {1020.} else {760.})).flex_none().items_start().gap(px(56.)).child(fields);
         if create {
             let preview = v_flex().flex_1().min_w_0().gap(px(12.))
                 .child(text("Что получится", 15., pal::TEXT).font_weight(FontWeight::SEMIBOLD))
@@ -650,6 +748,7 @@ impl Workspace {
             .child(
                 v_flex()
                     .id("space-form")
+                    .items_center()
                     .flex_1()
                     .min_w_0()
                     .h_full()
@@ -657,12 +756,11 @@ impl Workspace {
                     .p(px(32.))
                     .gap(px(20.))
                     .child(
-                        Button::new("space-form-back")
+                        h_flex().w_full().max_w(px(if create {1020.} else {760.})).child(Button::new("space-form-back")
                             .ghost()
-                            .self_start()
-                            .label("‹ К пространству")
+                            .label("‹ Настройки пространств")
                             .disabled(form.busy)
-                            .on_click(cx.listener(|this, _, _, cx| this.cancel_form(cx))),
+                            .on_click(cx.listener(|this, _, _, cx| this.cancel_form(cx)))),
                     )
                     .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                         if event.keystroke.key == "enter"
@@ -836,6 +934,8 @@ impl Render for Workspace {
         }
         let content = if let Some(form) = &self.form {
             self.form_view(form, cx)
+        } else if self.managing {
+            self.management_view(cx)
         } else if let Some(overview) = &self.overview {
             h_flex()
                 .size_full()
@@ -917,6 +1017,7 @@ pub(super) fn letter_hidden(cx: &App) -> bool {
         .is_some_and(|host| {
             let host = host.read(cx);
             !host.menu.is_empty()
+                || host.managing
                 || host.form.is_some()
                 || host.overview.is_some()
         })

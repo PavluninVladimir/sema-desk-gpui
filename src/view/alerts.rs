@@ -82,6 +82,11 @@ impl Alerts {
         unsafe { desk_task_signals(self.profile_id, next.as_ptr().cast(), next.len()) }
         self.schedule = Some(next);
     }
+    pub(super) fn reset_profile(&mut self) {
+        self.last = None;
+        self.sync_schedule(Some(&[]));
+    }
+
     pub(super) fn update(&mut self, doc: &mut dsl::Document, visible: bool) {
         self.sync_schedule(doc.desk_signals.as_deref());
         self.label(&mut doc.components);

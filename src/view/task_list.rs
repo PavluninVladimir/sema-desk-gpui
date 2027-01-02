@@ -193,7 +193,8 @@ impl Desk {
         path: String,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let title = if pages::screen(&self.screen) {
+        let wiki = pages::screen(&self.screen);
+        let title = if wiki {
             pages::heading(&group.title)
         } else {
             &group.title
@@ -213,7 +214,9 @@ impl Desk {
                 text(&group.children.len().to_string(), 15., pal::MUTED)
                     .font_weight(FontWeight::MEDIUM),
             );
-        let mut list = v_flex().w_full().min_w_0().flex_none().child(header);
+        let mut list = v_flex().w_full().min_w_0().flex_none().child(header)
+            .id(eid(format!("task-group-{path}")))
+            .when(wiki, |list| list.role(accesskit::Role::List).aria_label("Страницы Вики"));
         for (i, row) in group.children.iter().enumerate() {
             list = list.child(self.row(row, format!("{path}.{i}"), cx));
         }

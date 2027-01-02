@@ -114,9 +114,15 @@ impl Desk {
         let selected = section(doc, &self.screen);
         let mut list = v_flex().items_center().gap(px(if short {1.} else {6.}));
         let mut foot = v_flex().flex_none().items_center().gap(px(if short {1.} else {6.})).child(self.theme_picker(cx));
-        for scr in ordered.into_iter().chain(bell) {
+        for scr in ordered.into_iter().chain(bell)
+            .filter(|scr| scr.id != "vault" && self.can_navigate(&scr.id))
+        {
             let target = scr.id.clone();
-            let active = if self.centre_open {
+            let active = if self.local_vault_visible() {
+                false
+            } else if (self.code.open || self.openspec.open) && !self.centre_open {
+                target == "tasks:personal~wiki"
+            } else if self.centre_open {
                 target == "settings"
             } else {
                 selected.is_some_and(|s| s.id == target)
@@ -135,6 +141,7 @@ impl Desk {
                 .accessibility_label(s(&title))
                 .selected(active)
                 .on_click(cx.listener(move |this, _, win, cx| {
+                    this.close_local_secrets(cx);
                     if this.centre_open {
                         this.hide_centre(win, cx);
                         if target == "settings" || target == this.screen {
@@ -155,6 +162,33 @@ impl Desk {
             } else {
                 list = list.child(item)
             }
+        }
+        list = list.child(
+            Button::new("rail-vault-local")
+                .ghost()
+                .size(px(if short {30.} else {32.}))
+                .icon(Icon::default().path(icon("vault")).size(px(18.)))
+                .selected(self.local_vault_visible())
+                .tooltip("Хранилище · на этом Mac")
+                .accessibility_label("Хранилище на этом Mac")
+                .on_click(cx.listener(|this, _, win, cx| {
+                    this.open_local_secrets(crate::api::LocalSecrets::Vault, win, cx)
+                })),
+        );
+        if visibility.is_none()
+            && !self.centre_open
+            && doc.screen.starts_with("tasks:personal")
+        {
+            list = list.child(Button::new("rail-openspec").ghost()
+                .size(px(if short {30.} else {32.}))
+                .icon(Icon::default().path("icons/list-checks.svg").size(px(18.)))
+                .tooltip("Замысел · все проекты").accessibility_label("Замысел · все проекты")
+                .selected(self.openspec.open && self.openspec.all_projects)
+                .on_click(cx.listener(|desk, _, _, cx| {
+                    if !desk.busy && !(desk.openspec.open && desk.openspec.all_projects) {
+                        desk.open_openspec(true, cx);
+                    }
+                })));
         }
         v_flex()
             .flex_none()

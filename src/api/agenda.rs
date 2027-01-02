@@ -93,11 +93,13 @@ impl Client {
             .query("date", date.to_string())
             .query("tz", zone)
             .header("Authorization", &format!("Bearer {}", self.token))
+            .header("X-Sema-Profile-Peer", &self.profile_peer)
             .config()
             .max_redirects(0)
             .timeout_global(Some(AGENDA_TIMEOUT))
             .build()
             .call()?;
+        super::check_profile_response(response.headers())?;
         anyhow::ensure!(response.status().is_success(), "Повестка недоступна");
         Ok(response
             .body_mut()
@@ -122,6 +124,7 @@ impl Client {
             .agent
             .put(&format!("{}/api/desk/agenda", self.base))
             .header("Authorization", &format!("Bearer {}", self.token))
+            .header("X-Sema-Profile-Peer", &self.profile_peer)
             .config()
             .max_redirects(0)
             .timeout_global(Some(AGENDA_TIMEOUT))
@@ -130,6 +133,7 @@ impl Client {
             .context(
                 "Не удалось получить подтверждение от Сёмы. Проверьте настройки после обновления.",
             )?;
+        super::check_profile_response(response.headers())?;
         match response.status().as_u16() {
             409 | 412 => {
                 anyhow::bail!("Настройки изменились. Обновите повестку и повторите правку.")

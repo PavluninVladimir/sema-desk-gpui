@@ -265,7 +265,7 @@ impl Home {
         })
     }
 
-    pub fn rename(&self, id: &str, value: &str) -> Result<List> {
+    pub fn update_space(&self, id: &str, value: &str, color: Color) -> Result<List> {
         self.edit(|list| {
             let value = list.unique_name(value, id)?;
             let space = list
@@ -274,6 +274,7 @@ impl Home {
                 .find(|s| s.id == id)
                 .context("Пространство не найдено")?;
             space.name = value;
+            space.color = color;
             Ok(())
         })
     }
